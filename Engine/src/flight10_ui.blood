@@ -60,7 +60,7 @@ fn flight_dye_swatch10(idx:u32) -> u32 {
 }
 
 // Fast SIMD horizontal alpha-blended rectangle.
-priv fn glass10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,c:u32,a:u32) {
+fn glass10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,c:u32,a:u32) {
     let x0=if x<0 {0} else {x}
     let y0=if y<0 {0} else {y}
     let x1=if x+w>p.w {p.w} else {x+w}
@@ -107,7 +107,7 @@ priv fn glass10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,c:u32,a:u32) {
 // Fast rounded Bento liquid-glass capsule/container!
 // Uses 8-wide AVX2 SIMD for the horizontal body bands and exact AA rounded corners
 // with glowing crimson Fresnel edge + glossy top specular lip.
-priv fn bento_box10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,rad:i32,bg:u32,bg_a:u32,bd:u32,bd_a:u32,glow_a:u32) {
+fn bento_box10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,rad:i32,bg:u32,bg_a:u32,bd:u32,bd_a:u32,glow_a:u32) {
     let r=rad
     if r*2>h {r=h/2}
     if r*2>w {r=w/2}
@@ -256,7 +256,7 @@ priv fn vessel_seg10(mut p:Pad4,ax:f32,ay:f32,bx:f32,by:f32,r:f32,
 // Fast 3D liquid-glass blood vessel along a cubic Bezier spline!
 // Inflates with oxygenated crimson flow + traveling corpuscles when active/hovered;
 // deflates to a quiet dark resting vein when off/at rest.
-priv fn vessel10(mut p:Pad4,a:V,b:V,c:V,d:V,r0:f32,r1:f32,active:bool,hot:bool,phase:f32,segs:u64) {
+fn vessel10(mut p:Pad4,a:V,b:V,c:V,d:V,r0:f32,r1:f32,active:bool,hot:bool,phase:f32,segs:u64) {
     let prev=a
     let inv=1.0/segs.to_f32()
     let glow_a=if hot {50.0f32} else if active {30.0f32} else {0.0f32}
@@ -295,7 +295,7 @@ priv fn vessel10(mut p:Pad4,a:V,b:V,c:V,d:V,r0:f32,r1:f32,active:bool,hot:bool,p
 }
 
 // Organic glossy liquid-glass circular node valve (hubs & playhead).
-priv fn valve_node10(mut p:Pad4,cx:f32,cy:f32,r:f32,active:bool,hot:bool,beat:f32) {
+fn valve_node10(mut p:Pad4,cx:f32,cy:f32,r:f32,active:bool,hot:bool,beat:f32) {
     let rr=r+(if active {0.8*beat} else {0.0})+(if hot {1.2} else {0.0})
     if active || hot {
         disc4(mut p,cx,cy,rr+5.5,0xdc083e,if hot {66} else {38+(beat*30.0).to_u32()})
@@ -329,7 +329,7 @@ priv fn valve_node10(mut p:Pad4,cx:f32,cy:f32,r:f32,active:bool,hot:bool,beat:f3
 // Sculpted glossy liquid-glass Heart Play/Pause Organ!
 // Beats with realistic lub-dub systolic pulse, rich ruby translucency, twin wet
 // specular highlights, 16 swirling internal plasma corpuscles, and centered Play/Pause glyph.
-priv fn heart_organ10(mut p:Pad4,cx:f32,cy:f32,r:f32,playing:bool,hot:bool,beat:f32,anim_sec:f32) {
+fn heart_organ10(mut p:Pad4,cx:f32,cy:f32,r:f32,playing:bool,hot:bool,beat:f32,anim_sec:f32) {
     let rr=r+(if playing {2.6*beat} else {0.9*beat})+(if hot {2.0} else {0.0})
     let n=(rr*1.52).ceil().to_i32()+2
     let ci=cx.round().to_i32()
@@ -410,7 +410,7 @@ priv fn heart_organ10(mut p:Pad4,cx:f32,cy:f32,r:f32,playing:bool,hot:bool,beat:
 priv fn absi(v:i32) -> i32 {if v<0 {-v} else {v}}
 
 // Tiny live scrolling ECG heartbeat waveform inside the floating telemetry bento pill!
-priv fn ecg_wave10(mut p:Pad4,x:i32,cy:i32,w:i32,phase:f32,col:u32) {
+fn ecg_wave10(mut p:Pad4,x:i32,cy:i32,w:i32,phase:f32,col:u32) {
     let prev_y=cy
     for i in 0i32..w {
         let u=fract(phase-i.to_f32()*0.032)
@@ -431,7 +431,7 @@ priv fn ecg_wave10(mut p:Pad4,x:i32,cy:i32,w:i32,phase:f32,col:u32) {
 // Floating rounded Bento Blood Pill for the headerless top navigation!
 // Dynamically fills with glowing translucent crimson blood + liquid surge pulse when
 // active, clicked, or hovered!
-priv fn bento_pill10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,label:str,
+fn bento_pill10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,label:str,
                      on:bool,is_focus:bool,fill_lvl:f32,beat:f32) {
     hot4(mut p,x,y,w,h,id)
     let hover=p.hover==id
@@ -488,7 +488,7 @@ priv fn slider10(mut p:Pad4,x:i32,y:i32,w:i32,id:u32,name:str,val:f32,lo_v:f32,h
 }
 
 // Compact rounded action button inside dock/panel.
-priv fn chip10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,label:str,on:bool) {
+fn chip10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,label:str,on:bool) {
     hot4(mut p,x,y,w,h,id)
     let hover=p.hover==id
     let bg=if on {if hover {0xb0103a} else {0x7e0828}} else if hover {0x421626} else {0x220c14}

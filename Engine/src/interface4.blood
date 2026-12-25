@@ -17,127 +17,307 @@ fn panel4(mut p:Pad4,x:i32,y:i32,width:i32,h:i32) {
     card4(mut p,x,y,width,h)
 }
 fn logo4(mut p:Pad4) {
-    drop6(mut p,27,21)
-    label4(mut p,47,38,4,PAPER4,"Plasma")
-    label4(mut p,127,37,7,ROSE6,"1.0")
+    drop6(mut p,26,20)
+    label4(mut p,45,37,4,PAPER4,"Plasma")
+    label4(mut p,125,36,7,0xff3466,"1.0")
 }
-fn title4(mut p:Pad4,w:World4,ui:Deck4) {
+fn is_ancestor4(a:Actor4,node:u64,target:u64) -> bool {
+    if node==target {return true}
+    let cur=target
+    for _step in 0u64..16u64 {
+        if cur>=a.rig.rest.len() {return false}
+        let par=a.rig.rest[cur].parent.to_u64()
+        if par==255 || par>=a.rig.rest.len() {return false}
+        if par==node {return true}
+        cur=par
+    }
+    false
+}
+fn title4(mut p:Pad4,w:World4,ui:Deck4,playing:bool) {
     let width=p.w
-    let height=p.h
-    hot4(mut p,0,0,191,height-100,999)
-    rect4(mut p,0,0,191,height-100,0,0x251117,247)
-    tile4(mut p,190,0,1,height-100,0,0x48212b)
+    let pulse=studio_pulse6(ui,playing)
+    let beat=pulse.y;let flow=pulse.z
+    let nav_y=14
+    let nav_h=34
+    let nav_cy=(nav_y+nav_h/2).to_f32()
+
+    // =========================================================================
+    // 1. FLOATING SPLIT-BENTO LEFT STUDIO DOCK + INTEGRATED VASCULAR MANIFOLD
+    //    (Zero stray tentacles in viewport — every vessel feeds real controls!)
+    // =========================================================================
+    let lx=12
+    let lw=196
+    let manifold_x=(lx+14).to_f32()
+
+    // Card A: Top-Left Brand Capsule (x=12..208, y=14..48)
+    hot4(mut p,lx,nav_y,lw,nav_h,43)
+    let brand_hot=p.hover==43
+    bento_box10(mut p,lx,nav_y,lw,nav_h,14,0x14060b,214,if brand_hot {0xff4878} else {0x7e1e3a},224,22+(beat*18.0).to_u32())
     logo4(mut p)
-    hot4(mut p,0,0,190,57,43)
-    stroke4(mut p,162,30,166,34,DIM4)
-    stroke4(mut p,166,34,170,30,DIM4)
+    stroke4(mut p,186,29,190,33,DIM4)
+    stroke4(mut p,190,33,194,29,DIM4)
+
+    // Clean 8px vertical arterial conduit bridge: Brand Capsule -> Mode Manifold Card
+    vessel10(mut p,vec(manifold_x,(nav_y+nav_h-2).to_f32(),0.0),vec(manifold_x,(nav_y+nav_h+2).to_f32(),0.0),
+             vec(manifold_x,56.0,0.0),vec(manifold_x,62.0,0.0),2.6,2.8,true,brand_hot,flow,5)
+
+    // Card B: Floating Mode Manifold Bento Card (x=12..208, y=58..232)
+    let mode_y=58
+    let mode_h=174
+    hot4(mut p,lx,mode_y,lw,mode_h,999)
+    bento_box10(mut p,lx,mode_y,lw,mode_h,14,0x12050a,212,0x761c36,198,14)
+
     let names:[str;5]=["Scene","Pose","Materials","Character","Director"]
     let hints:[str;5]=["","Tab","A","C","D"]
+    // Find Y center of currently active mode so arterial pressure fills down to & through it
+    let active_cy=(mode_y+22).to_f32()
+    for j in 0u64..5u64 {
+        let mode=if j==1 {2u32} else if j==2 {3u32} else if j==3 {1u32} else {j.to_u32()}
+        if ui.mode==mode {active_cy=(mode_y+9+j.to_i32()*32+14).to_f32()}
+    }
+    let m_top=(mode_y+10).to_f32()
+    let m_bot=(mode_y+mode_h-8).to_f32()
+    // Internal vertical vascular manifold rail along left edge of Card B (x=26)
+    vessel10(mut p,vec(manifold_x,m_top,0.0),vec(manifold_x+1.5,mixf(m_top,active_cy,0.5),0.0),
+             vec(manifold_x-1.0,active_cy-4.0,0.0),vec(manifold_x,active_cy,0.0),2.9,3.1,true,false,flow,7)
+    vessel10(mut p,vec(manifold_x,active_cy,0.0),vec(manifold_x-1.0,mixf(active_cy,m_bot,0.45),0.0),
+             vec(manifold_x+1.0,m_bot-6.0,0.0),vec(manifold_x,m_bot,0.0),2.7,2.4,true,false,fract(flow+0.35),7)
+
     for j in 0u64..5u64 {
         let mode=if j==1 {2u32} else if j==2 {3u32} else if j==3 {1u32} else {j.to_u32()}
         let id=if mode<=1 {mode+1} else {1000+mode}
         let active=ui.mode==mode
+        let hover=p.hover==id
         let at=mode.to_u64()
-        let y=60+j.to_i32()*32
-        hot4(mut p,9,y,172,30,id)
-        if active || p.hover==id {tile4(mut p,9,y,172,30,6,if active {0x510e21} else {0x381725})}
-        icon6(mut p,26,y+14,mode,if active {0xff6280} else {0xe191a3})
-        label4(mut p,45,y+20,if active {2} else {1},if active {PAPER4} else {DIM4},names[at])
-        right4(mut p,169,y+19,0,if active {0xf499aa} else {FAINT4},hints[at])
+        let ry=mode_y+9+j.to_i32()*32
+        let rcy=(ry+14).to_f32()
+        // Horizontal arterial branch feeding cleanly from internal manifold (x=26) -> mode bento pill (x=40)
+        vessel10(mut p,vec(manifold_x,rcy,0.0),vec(manifold_x+5.0,rcy,0.0),vec(36.0,rcy,0.0),vec(41.0,rcy,0.0),
+                 if active {2.6} else {1.6},if active {2.1} else {1.3},active,hover,fract(flow+0.15*j.to_f32()),4)
+        if active {
+            valve_node10(mut p,manifold_x,rcy,4.4,true,hover,beat)
+        } else {
+            disc4(mut p,manifold_x,rcy,if hover {3.4} else {2.5},if hover {0xff4878} else {0x5e1b30},235)
+        }
+        // Rounded Bento Mode Pill (x=40..200)
+        hot4(mut p,40,ry,160,28,id)
+        if active || hover {
+            let bg=if active {0x740826} else {0x381322}
+            let bd=if active {0xe81c50} else {0x8e2a48}
+            bento_box10(mut p,40,ry,160,28,9,bg,232,bd,218,if active {34+(beat*16.0).to_u32()} else {16})
+        } else {
+            bento_box10(mut p,40,ry,160,28,9,0x19080f,168,0x3d1424,148,0)
+        }
+        icon6(mut p,55,ry+14,mode,if active {0xff6a8e} else if hover {0xf498ae} else {0xc47d90})
+        label4(mut p,72,ry+19,if active {2} else {1},if active || hover {0xfff6f8} else {DIM4},names[at])
+        right4(mut p,193,ry+18,0,if active {0xffa4b8} else {FAINT4},hints[at])
     }
-    let v=if width<965 {208} else if width>1210 {329} else {307}
-    hot4(mut p,201,13,67,40,43)
-    label4(mut p,212,39,2,if p.hover==43 {ROSE6} else {DIM4},"File")
-    stroke4(mut p,243,33,246,36,DIM4)
-    stroke4(mut p,246,36,249,33,DIM4)
-    let vx=if width<965 {267} else {v}
-    hot4(mut p,vx-5,13,67,40,110)
-    label4(mut p,vx,39,2,if p.hover==110 || ui.menu==6 {ROSE6} else {DIM4},"View")
-    stroke4(mut p,vx+39,33,vx+42,36,DIM4)
-    stroke4(mut p,vx+42,36,vx+45,33,DIM4)
-    if width>=944 && w.hdr {label4(mut p,vx+63,39,7,ROSE6,"HDR")}
+
+    // Clean 8px vertical arterial conduit bridge: Mode Manifold -> Skeleton/Objects Card
+    vessel10(mut p,vec(manifold_x,(mode_y+mode_h-2).to_f32(),0.0),vec(manifold_x,(mode_y+mode_h+2).to_f32(),0.0),
+             vec(manifold_x,238.0,0.0),vec(manifold_x,244.0,0.0),2.6,2.8,true,false,fract(flow+0.50),5)
+
+    // =========================================================================
+    // 2. HEADERLESS FLOATING TOP NAVIGATION PILLS + TOP-RIGHT ARTERIAL ELBOW
+    // =========================================================================
+    // Floating File & View Bento Pills (no solid header wall!)
+    let fx=218
+    let vx=292
+    hot4(mut p,fx,nav_y,66,nav_h,43)
+    let f_hot=p.hover==43 || ui.menu==5
+    bento_box10(mut p,fx,nav_y,66,nav_h,12,if f_hot {0x4a1224} else {0x14060b},204,if f_hot {0xe81c50} else {0x5c1a30},210,if f_hot {24} else {0})
+    label4(mut p,fx+13,nav_y+21,2,if f_hot {0xfff4f7} else {0xdac6cc},"File")
+    stroke4(mut p,fx+46,nav_y+15,fx+49,nav_y+18,if f_hot {ROSE6} else {DIM4})
+    stroke4(mut p,fx+49,nav_y+18,fx+52,nav_y+15,if f_hot {ROSE6} else {DIM4})
+
+    hot4(mut p,vx,nav_y,70,nav_h,110)
+    let v_hot=p.hover==110 || ui.menu==6
+    bento_box10(mut p,vx,nav_y,70,nav_h,12,if v_hot {0x4a1224} else {0x14060b},204,if v_hot {0xe81c50} else {0x5c1a30},210,if v_hot {24} else {0})
+    label4(mut p,vx+12,nav_y+21,2,if v_hot {0xfff4f7} else {0xdac6cc},"View")
+    stroke4(mut p,vx+50,nav_y+15,vx+53,nav_y+18,if v_hot {ROSE6} else {DIM4})
+    stroke4(mut p,vx+53,nav_y+18,vx+56,nav_y+15,if v_hot {ROSE6} else {DIM4})
+
+    if width>=944 && w.hdr {
+        bento_box10(mut p,vx+78,nav_y+4,44,26,10,0x340a1a,205,0xb81642,200,18)
+        center4(mut p,vx+100,nav_y+21,7,0xff6288,"HDR")
+    }
     if width>=1024 {
         let cap=short4(leaf4(ui.path),20)
-        center4(mut p,width/2-5,38,1,PAPER4,cap)
+        let cw=text_width4(p,1,cap)+28
+        bento_box10(mut p,width/2-cw/2,nav_y+2,cw,30,12,0x14060b,176,0x52182c,168,0)
+        center4(mut p,width/2,nav_y+21,1,PAPER4,cap)
     }
-    pill4(mut p,width-219,19,32,30,3,"?",false)
-    pill4(mut p,width-180,19,72,30,4,if ui.modified {"Save *"} else {"Save"},false)
-    pill4(mut p,width-101,19,81,30,5,"Export",true)
-    let y=height-140
-    if ui.fps>0 {
-        let fps=ui.fps
-        disc4(mut p,width.to_f32()-94.0,(y+18).to_f32(),3.6,ROSE6,256)
-        right4(mut p,width-26,y+22,7,PAPER4,"$fps FPS")
-    }
+
+    // Top-right circulatory artery threading through [?] -> [Save] -> [Export] -> clean 90° elbow into Right Inspector Spine!
+    let r_spine_x=(width-21).to_f32()
+    let help_x=width-234
+    let save_x=width-194
+    let exp_x=width-114
+    vessel10(mut p,vec((help_x+16).to_f32(),nav_cy,0.0),vec((save_x+36).to_f32(),nav_cy+1.0,0.0),
+             vec((exp_x+42).to_f32(),nav_cy-1.0,0.0),vec((exp_x+82).to_f32(),nav_cy,0.0),
+             2.2,3.1,true,p.hover==3 || p.hover==4 || p.hover==5,flow,8)
+    // Graceful top-right arterial elbow curving from Export right rim cleanly down into Right Inspector top valve (x=width-21, y=74)
+    vessel10(mut p,vec((exp_x+80).to_f32(),nav_cy,0.0),vec(r_spine_x+1.5,nav_cy,0.0),
+             vec(r_spine_x+2.0,54.0,0.0),vec(r_spine_x,74.0,0.0),
+             3.1,2.8,true,p.hover==5 || playing,fract(flow+0.12),7)
+
+    bento_pill10(mut p,help_x,nav_y+2,32,30,3,"?",false,p.hover==3,if p.hover==3 {0.85} else {0.0},beat)
+    bento_pill10(mut p,save_x,nav_y+2,72,30,4,if ui.modified {"Save *"} else {"Save"},ui.modified,ui.modified || p.hover==4,if ui.modified {0.85} else {0.0},beat)
+    bento_pill10(mut p,exp_x,nav_y+2,84,30,5,"Export",true,true,1.0,beat)
 }
 fn max_rows4(height:i32) -> u64 {((height-443)/28).to_u64()}
-fn list4(mut p:Pad4,w:World4,ui:Deck4) {
+fn list4(mut p:Pad4,w:World4,ui:Deck4,playing:bool) {
     let a=w.objects[w.selected]
     let pose=ui.mode==1
     let count=if pose {a.rig.names.len()} else {w.objects.len()}
     let size=max_rows4(p.h)
     let n=if size<count {size} else {count}
     let first=nx_bound(if pose {ui.scroll} else {ui.offset},0,count-n)
-    tile4(mut p,15,235,159,1,0,HAIR4)
-    label4(mut p,20,264,2,PAPER4,if pose {"Skeleton"} else {"Objects"})
-    if !pose {pill4(mut p,121,245,55,27,6,"+ Add",false)}
-    else {right4(mut p,173,264,7,ROSE6,"$count joints")}
+    let pulse=studio_pulse6(ui,playing)
+    let beat=pulse.y;let flow=pulse.z
+
+    // Card C: Floating Living Skeleton / Objects Hierarchy Bento Card (x=12..208, y=240..h-104)
+    let lx=12
+    let lw=196
+    let cy0=240
+    let c_bot=p.h-104
+    let ch=c_bot-cy0
+    if ch<120 {return}
+    hot4(mut p,lx,cy0,lw,ch,999)
+    bento_box10(mut p,lx,cy0,lw,ch,14,0x12050a,210,0x761c36,194,12)
+
+    // Header valve + title + badge
+    let hx=(lx+14).to_f32()
+    valve_node10(mut p,hx,(cy0+19).to_f32(),5.0,true,false,beat)
+    label4(mut p,lx+26,cy0+24,2,PAPER4,if pose {"Skeleton"} else {"Objects"})
+    if !pose {pill4(mut p,lx+128,cy0+7,56,25,6,"+ Add",false)}
+    else {right4(mut p,lx+184,cy0+24,7,0xff5480,"$count joints")}
+    glass10(mut p,lx+12,cy0+36,lw-24,1,0x52182c,180)
+
+    // Living Continuous Bone-Vascular Circulatory Trunk + Organic Row Branches
+    let list_top=cy0+42
+    let trunk_x=hx
+    let last_row_y=if n>0 {(list_top+(n.to_i32()-1)*28+13).to_f32()} else {(cy0+26).to_f32()}
+    let active_row_y=(cy0+28).to_f32()
     for k in 0u64..n {
         let i=k+first
-        let row=280+k.to_i32()*28
+        let rcy=(list_top+k.to_i32()*28+13).to_f32()
         let active=if pose {i==w.joint} else {i==w.selected}
+        if active {active_row_y=rcy}
+        else if pose && is_ancestor4(a,i,w.joint) && rcy>active_row_y {active_row_y=rcy}
+    }
+    if n>0 {
+        // Pressurized crimson main arterial trunk from header valve -> active bone/object
+        vessel10(mut p,vec(trunk_x,(cy0+19).to_f32(),0.0),vec(trunk_x+1.2,mixf((cy0+19).to_f32(),active_row_y,0.45),0.0),
+                 vec(trunk_x-0.8,mixf((cy0+19).to_f32(),active_row_y,0.82),0.0),vec(trunk_x,active_row_y,0.0),
+                 2.6,2.4,true,playing,fract(flow+0.55),7)
+        // Quieter venous return trunk below the active row
+        if last_row_y>active_row_y+2.0 {
+            vessel10(mut p,vec(trunk_x,active_row_y,0.0),vec(trunk_x-0.8,mixf(active_row_y,last_row_y,0.45),0.0),
+                     vec(trunk_x+0.8,mixf(active_row_y,last_row_y,0.82),0.0),vec(trunk_x,last_row_y,0.0),
+                     1.7,1.4,false,false,fract(flow+0.75),6)
+        }
+    }
+
+    for k in 0u64..n {
+        let i=k+first
+        let row=list_top+k.to_i32()*28
+        let rcy=(row+13).to_f32()
+        let active=if pose {i==w.joint} else {i==w.selected}
+        let on_path=if pose {is_ancestor4(a,i,w.joint)} else {active}
         let id=(if pose {300u32} else {200u32})+i.to_u32()
-        hot4(mut p,10,row,168,27,id)
-        if active || p.hover==id {tile4(mut p,10,row,168,27,5,if active {0x43111e} else {TILE4})}
-        let color=if active {0xffeaed} else {DIM4}
-        let line=if active {0xc71844} else {0x60303c}
+        let hover=p.hover==id
+        hot4(mut p,lx+8,row,lw-20,26,id)
+        // Row highlight pill begins right of the continuous trunk (x=33..197) so the main vessel stays crisp!
+        if active || hover {
+            bento_box10(mut p,lx+21,row,lw-33,26,8,if active {0x620a24} else {0x32111e},226,
+                        if active {0xe61c50} else {0x7c243e},210,if active {24} else {0})
+        }
+        let color=if active {0xfff4f7} else if on_path {0xf4d2db} else {DIM4}
         if pose {
             let parent=a.rig.rest[i].parent.to_u64()
-            let d=if parent==255 {0i32} else if parent==0 {6i32} else {12i32}
-            stroke4(mut p,20+d,row+4,20+d,row+14,line)
-            stroke4(mut p,20+d,row+14,26+d,row+14,line)
-            label4(mut p,33+d,row+18,1,color,short4(a.rig.names[i],15))
-            if has_key4(a,i,w.frame) {disc4(mut p,165.0,(row+14).to_f32(),3.0,ROSE6,256)}
+            let d=if parent==255 {0i32} else if parent==0 {7i32} else {14i32}
+            let node_x=(lx+27+d).to_f32()
+            // Organic horizontal vascular capillary branching from main trunk (x=26) -> depth-indented bone node
+            if on_path {
+                vessel10(mut p,vec(trunk_x,rcy,0.0),vec(mixf(trunk_x,node_x,0.45),rcy-0.8,0.0),
+                         vec(mixf(trunk_x,node_x,0.78),rcy+0.5,0.0),vec(node_x,rcy,0.0),
+                         if active {2.3} else {1.9},if active {2.0} else {1.5},true,active && hover,fract(flow+0.10*k.to_f32()),4)
+            } else {
+                line4(mut p,trunk_x,rcy,node_x,rcy,1.3,0x5a1c30,175)
+            }
+            if active {
+                valve_node10(mut p,node_x,rcy,3.8,true,hover,beat)
+            } else if on_path {
+                disc4(mut p,node_x,rcy,2.9,0xff386a,240)
+                disc4(mut p,node_x-0.6,rcy-0.6,1.1,0xffdce4,225)
+            } else {
+                disc4(mut p,node_x,rcy,2.0,0x74243c,215)
+            }
+            label4(mut p,lx+35+d,row+18,if active {2} else {1},color,short4(a.rig.names[i],13))
+            // Keyed joint ruby diamond marker
+            if has_key4(a,i,w.frame) {
+                let kx=lx+174
+                for t in 0i32..4i32 {
+                    tile4(mut p,kx-t,row+10+t,2*t+1,1,0,0xff4270)
+                    tile4(mut p,kx-t,row+16-t,2*t+1,1,0,0xff4270)
+                }
+            }
         } else {
             let it=w.objects[i]
             let c=if it.visible {color} else {FAINT4}
-            stroke4(mut p,20,row,20,row+(if k+1<n {28} else {13}),line)
-            stroke4(mut p,20,row+13,28,row+13,line)
-            disc4(mut p,28.0,(row+13).to_f32(),2.75,if active {ROSE6} else {FAINT4},256)
+            let node_x=(lx+29).to_f32()
+            if active {
+                vessel10(mut p,vec(trunk_x,rcy,0.0),vec(trunk_x+5.0,rcy,0.0),vec(node_x-3.0,rcy,0.0),vec(node_x,rcy,0.0),
+                         2.3,2.0,true,hover,fract(flow+0.25),4)
+                valve_node10(mut p,node_x,rcy,3.8,true,hover,beat)
+            } else {
+                line4(mut p,trunk_x,rcy,node_x,rcy,1.4,0x5a1c30,185)
+                disc4(mut p,node_x,rcy,2.4,FAINT4,225)
+            }
             let suffix=i+1
-            let name=short4(asset4(it),13)
-            label4(mut p,38,row+18,1,c,if it.source=="pinstripe" && count>1 {"$name  $suffix"} else {name})
-            disc4(mut p,164.0,(row+13).to_f32(),5.0,c,256)
-            disc4(mut p,164.0,(row+13).to_f32(),3.5,INK4,256)
-            if it.visible {disc4(mut p,164.0,(row+13).to_f32(),2.0,c,256)}
-            hot4(mut p,151,row,26,27,430+i.to_u32())
+            let name=short4(asset4(it),12)
+            label4(mut p,lx+39,row+18,if active {2} else {1},c,if it.source=="pinstripe" && count>1 {"$name  $suffix"} else {name})
+            disc4(mut p,(lx+174).to_f32(),rcy,4.6,c,256)
+            disc4(mut p,(lx+174).to_f32(),rcy,3.1,INK4,256)
+            if it.visible {disc4(mut p,(lx+174).to_f32(),rcy,1.8,if active {0xff4878} else {c},256)}
+            hot4(mut p,lx+160,row,26,26,430+i.to_u32())
         }
     }
     if count>n {
         let total=28*n.to_i32()
-        let y=280+first.to_i32()*total/count.to_i32()
-        tile4(mut p,183,280,3,total,1,TILE4)
-        tile4(mut p,183,y,3,n.to_i32()*total/count.to_i32(),1,ROSE6)
+        let sy=list_top+first.to_i32()*total/count.to_i32()
+        let sh=hi(18.0,(n.to_i32()*total/count.to_i32()).to_f32()).round().to_i32()
+        glass10(mut p,lx+lw-9,list_top,3,total,0x36111e,210)
+        glass10(mut p,lx+lw-9,sy,3,sh,0xe81c50,240)
     }
-    let y=291+n.to_i32()*28
+    let btn_y=list_top+n.to_i32()*28+8
     if pose {
-        pill4(mut p,14,y,77,27,7,"Previous",false)
-        pill4(mut p,96,y,80,27,8,"Next",false)
+        pill4(mut p,lx+12,btn_y,82,27,7,"Previous",false)
+        pill4(mut p,lx+100,btn_y,84,27,8,"Next",false)
     } else {
-        pill4(mut p,14,y,77,27,9,"Import",false)
-        pill4(mut p,96,y,80,27,10,"Remove",false)
+        pill4(mut p,lx+12,btn_y,82,27,9,"Import",false)
+        pill4(mut p,lx+100,btn_y,84,27,10,"Remove",false)
     }
-    if p.h-y>186 {
+    if c_bot-(btn_y+27)>=40 {
         let faces=0u64
         let visible=0u64
         for it in w.objects {if it.visible {visible+=1;faces+=it.mesh.faces.len()}}
         let k=(if w.auto8 && ui.triangles8>0 {ui.triangles8} else {faces})/1000
-        let bottom=p.h-129
-        label4(mut p,19,bottom-24,7,ROSE6,"$k k tris")
-        if w.auto8 {right4(mut p,172,bottom-24,7,BLUSH6,"AUTO")}
-        label4(mut p,19,bottom,1,DIM4,"$visible visible")
-        right4(mut p,172,bottom,7,DIM4,if ui.rate==60 {"60 Hz"} else {"25 Hz"})
+        let foot_y=c_bot-12
+        glass10(mut p,lx+12,foot_y-28,lw-24,1,0x481628,160)
+        label4(mut p,lx+14,foot_y-14,7,0xff5480,"$k k tris")
+        if w.auto8 {right4(mut p,lx+lw-14,foot_y-14,7,BLUSH6,"AUTO")}
+        label4(mut p,lx+14,foot_y+2,1,DIM4,"$visible visible")
+        right4(mut p,lx+lw-14,foot_y+2,7,DIM4,if ui.rate==60 {"60 Hz"} else {"25 Hz"})
     }
+
+    // Graceful S-curve arterial feed: Card C bottom-left exit rim (x=26) -> Sculpted Heart Play Organ!
+    let dock_top=(p.h-92).to_f32()
+    vessel10(mut p,vec(trunk_x,(c_bot-1).to_f32(),0.0),vec(trunk_x,(c_bot+9).to_f32(),0.0),
+             vec(50.0,dock_top+1.0,0.0),vec(54.0,dock_top+16.0,0.0),
+             2.8,3.4,true,playing,fract(flow+0.78),6)
+    valve_node10(mut p,trunk_x,(c_bot-1).to_f32(),3.8,true,playing,beat)
 }
 fn field4(mut p:Pad4,x:i32,y:i32,width:i32,name:str,id:u32,v:f32,c:u32,places:u8) {
     hot4(mut p,x,y,width,27,id)
@@ -154,14 +334,14 @@ fn axes4(mut p:Pad4,x:i32,y:i32,v:V,id:u32) {
     field4(mut p,x+66,y,62,"Y",id+1,v.y,ROSE6,digits)
     field4(mut p,x+132,y,62,"Z",id+2,v.z,0xfda0aa,digits)
 }
-fn inspect4(mut p:Pad4,w:World4,ui:Deck4) {
+fn inspect4(mut p:Pad4,w:World4,ui:Deck4,playing:bool) {
     let x=p.w-229
     let a=w.objects[w.selected]
     let pose=ui.mode==1
     let skinned=a.rig.rest.len()>0
     let external=a.path!=""
     let h=if pose {if skinned {314} else {164}} else {if external {356} else {320}}
-    wing6(mut p,x,h)
+    wing_live6(mut p,x,h,ui,playing)
     let name=if pose && skinned {a.rig.names[w.joint].clone()} else {asset4(a)}
     label4(mut p,x,102,4,PAPER4,short4(name,19))
     pill4(mut p,x+142,84,52,25,11,"Reset",false)
@@ -234,56 +414,102 @@ fn inspect4(mut p:Pad4,w:World4,ui:Deck4) {
 
 fn track4(mut p:Pad4,w:World4,ui:Deck4,playing:bool) {
     let width=p.w
-    let y=p.h-94
+    let y=p.h-92
+    let bh=82
     let span=width-233
     let a=w.objects[w.selected]
+    let pulse=studio_pulse6(ui,playing)
+    let anim=pulse.x;let beat=pulse.y;let flow=pulse.z
     let mid=width/2
     let l=if width<865 {mid-199} else {mid-175}
-    panel4(mut p,l,y-51,350,40)
-    pill4(mut p,l+6,y-45,63,28,31,"Orbit",ui.tool!=1)
-    pill4(mut p,l+74,y-45,60,28,32,"Move",ui.tool==1)
-    pill4(mut p,l+139,y-45,55,28,33,"Grid",w.grid)
-    pill4(mut p,l+199,y-45,63,28,34,"Bones",w.bones)
-    pill4(mut p,l+267,y-45,77,28,35,"Wire",w.wire)
-    rect4(mut p,0,y,width,94,0,0x150c10,178)
-    hot4(mut p,19,y,width-38,75,999)
-    tile4(mut p,20,y+1,width-40,1,0,HAIR4)
-    pill4(mut p,35,y+17,42,40,36,if playing {"II"} else {""},true)
-    if !playing {
-        for j in -7i32..8i32 {
-            let t=if j<0 {-j} else {j}
-            tile4(mut p,52,y+37+j,12-(t*3/2),1,0,PAPER4)
-        }
-    }
+    // Floating liquid-glass Viewport Tool Capsule above timeline
+    panel4(mut p,l,y-50,350,40)
+    pill4(mut p,l+6,y-44,63,28,31,"Orbit",ui.tool!=1)
+    pill4(mut p,l+74,y-44,60,28,32,"Move",ui.tool==1)
+    pill4(mut p,l+139,y-44,55,28,33,"Grid",w.grid)
+    pill4(mut p,l+199,y-44,63,28,34,"Bones",w.bones)
+    pill4(mut p,l+267,y-44,77,28,35,"Wire",w.wire)
+
+    // Floating Rounded Timeline Bento Dock (matches Flight Studio liquid-glass!)
+    hot4(mut p,12,y,width-24,bh,999)
+    bento_box10(mut p,12,y,width-24,bh,15,0x110509,214,0x7e1e3a,196,14)
+
+    // Sculpted Pulsing Heart Play/Pause Organ on left (receives arterial feed from Card C!)
+    let hx=56.0f32
+    let hy=(y+39).to_f32()
+    hot4(mut p,22,y+4,68,72,36)
+
     let at=w.frame
     let n=if at<10 {"0$at"} else {"$at"}
-    label4(mut p,92,y+38,5,PAPER4,n)
-    hot4(mut p,87,y+42,51,23,120)
-    label4(mut p,92,y+54,0,if p.hover==120 {ROSE6} else {DIM4},if ui.rate==60 {"60 FPS"} else {"25 FPS"})
-    hot4(mut p,143,y+9,span+19,56,37)
-    tile4(mut p,152,y+41,span,2,0,HAIR4)
+    label4(mut p,98,y+30,5,PAPER4,n)
+    hot4(mut p,92,y+34,54,22,120)
+    label4(mut p,97,y+47,0,if p.hover==120 {0xff648c} else {DIM4},if ui.rate==60 {"60 FPS"} else {"25 FPS"})
+
+    // Living Timeline Artery (exact x=152..152+span preserved for 100% scrub accuracy!)
+    hot4(mut p,143,y+10,span+19,58,37)
+    let ty_f=(y+43).to_f32()
+    let end_x=(152+span).to_f32()
+    let active_x=152+span*at.to_i32()/31
+    let cur_x=(if playing && at<31 {active_x+span*ui.phase.to_i32()/(31*12)} else {active_x}).to_f32()
+
+    // Resting dark vein ahead of playhead
+    vessel10(mut p,vec(cur_x,ty_f,0.0),vec(mixf(cur_x,end_x,0.33),ty_f+0.8,0.0),
+             vec(mixf(cur_x,end_x,0.67),ty_f-0.8,0.0),vec(end_x,ty_f,0.0),
+             2.2,2.0,false,false,flow,8)
+    // Pressurized crimson artery sweeping cleanly UNDER the frame/FPS counter from Heart apex -> Timeline rail!
+    vessel10(mut p,vec(hx+14.0,hy+14.0,0.0),vec(102.0,(y+65).to_f32(),0.0),
+             vec(136.0,(y+62).to_f32(),0.0),vec(152.0,ty_f,0.0),
+             3.4,2.9,true,playing,flow,7)
+    if cur_x>153.0 {
+        vessel10(mut p,vec(152.0,ty_f,0.0),vec(mixf(152.0,cur_x,0.35),ty_f-1.0,0.0),
+                 vec(mixf(152.0,cur_x,0.70),ty_f+1.0,0.0),vec(cur_x,ty_f,0.0),
+                 3.2,3.0,true,playing || p.hover==37,flow,10)
+    }
+
+    // Frame ticks, labels & glowing ruby diamond keyframes
     for i in 0u64..32u64 {
         let x=152+span*i.to_i32()/31
         let active=at==i
-        if i%4==0 || i==31 {center4(mut p,x,y+25,7,if active {ROSE6} else {DIM4},"$i")}
-        tile4(mut p,x-1,y+36,2,if i%4==0 {13} else {7},1,FAINT4)
+        if i%4==0 || i==31 {center4(mut p,x,y+25,7,if active {0xff6288} else {DIM4},"$i")}
+        tile4(mut p,x-1,y+37,2,if i%4==0 {12} else {6},1,if active {0xff6288} else {0x5e2838})
         let shot=has_shot6(w.director,i)
         let any=for k in a.keys {if k.at==i {break true}} else {false}
-        if shot {disc4(mut p,x.to_f32(),(y+54).to_f32(),3.0,ROSE6,256)}
+        if shot {disc4(mut p,x.to_f32(),(y+57).to_f32(),3.2,0xff4878,256)}
         if any {
-            let color=if chain_key4(a,w.joint,i,ui.tool) {ROSE6} else {BLUSH6}
+            let color=if chain_key4(a,w.joint,i,ui.tool) {0xff386a} else {0xffa4b8}
             for t in 0i32..5i32 {
-                tile4(mut p,x-t,y+37+t,2*t+1,1,0,color)
-                tile4(mut p,x-t,y+45-t,2*t+1,1,0,color)
+                tile4(mut p,x-t,y+39+t,2*t+1,1,0,color)
+                tile4(mut p,x-t,y+47-t,2*t+1,1,0,color)
             }
         }
-        if active {
-            let cursor=if playing && at<31 {x+span*ui.phase.to_i32()/(31*12)} else {x}
-            tile4(mut p,cursor-1,y+31,3,30,1,ROSE6)
-            tile4(mut p,cursor-5,y+30,11,6,2,ROSE6)
-        }
     }
-    pill4(mut p,width-62,y+19,28,35,14,"K",if ui.mode==4 {has_shot6(w.director,at)} else {chain_key4(a,w.joint,at,ui.tool)})
+    // Glowing liquid-glass Playhead Valve + hairline needle
+    line4(mut p,cur_x,(y+29).to_f32(),cur_x,(y+60).to_f32(),2.2,0xff4878,235)
+    valve_node10(mut p,cur_x,ty_f,6.2,true,playing || p.hover==37,beat)
+
+    // Draw Sculpted Heart Organ on top of aortic stem so its twin upper lobes crown the dock!
+    heart_organ10(mut p,hx,hy,24.0,playing,p.hover==36,beat,anim)
+
+    // Right-side Keyframe Bento Pill (K)
+    pill4(mut p,width-64,y+21,34,36,14,"K",if ui.mode==4 {has_shot6(w.director,at)} else {chain_key4(a,w.joint,at,ui.tool)})
+
+    // Inline Live ECG Telemetry Capsule mounted directly on the right-side circulatory return artery!
+    let ty_fps=p.h-142
+    if ui.fps>0 {
+        let fps=ui.fps
+        let badge="$fps FPS"
+        let bw=text_width4(p,7,badge)+58
+        let bx=width-bw-13
+        let r_spine_x=(width-21).to_f32()
+        bento_box10(mut p,bx,ty_fps,bw,30,13,0x14060b,216,0x761d38,214,16+(beat*14.0).to_u32())
+        let ecg_c=if fps>=45 {0x44e08a} else {0xff2c60}
+        let bp=fract(anim*(if playing {1.28} else {0.48}))
+        ecg_wave10(mut p,bx+10,ty_fps+15,30,bp,ecg_c)
+        right4(mut p,bx+bw-12,ty_fps+19,7,PAPER4,badge)
+        // Inline arterial entry & exit port valves connecting Inspector return vessel -> ECG -> Timeline Dock
+        disc4(mut p,r_spine_x,ty_fps.to_f32(),3.2,0xe61c50,240)
+        disc4(mut p,r_spine_x,(ty_fps+30).to_f32(),3.2,0xe61c50,240)
+    }
 }
 fn add_names4() -> Vec<str> {
     std.text.split_whitespace("pinstripe mannequin knot strawberry perfume marine alloy ruby glass coins")
@@ -315,48 +541,51 @@ fn overlay4(mut p:Pad4,ui:Deck4,hdr:bool) {
         pill4(mut p,mid-53,center+19,98,31,46,"Discard",false)
         pill4(mut p,mid+58,center+19,105,31,47,"Save",true)
     } else if ui.menu==6 {
-        let x=205
-        panel4(mut p,x,58,236,386)
-        label4(mut p,x+17,86,2,PAPER4,"Framing")
-        right4(mut p,x+219,86,7,DIM4,"1 - 6")
+        let x=292
+        panel4(mut p,x,54,236,386)
+        label4(mut p,x+17,82,2,PAPER4,"Framing")
+        right4(mut p,x+219,82,7,DIM4,"1 - 6")
         let names:[str;6]=["1   Full","2   Portrait","3   Head","4   Joint","5   Grip","6   Case"]
         for i in 0u64..6u64 {
             let left=x+13+(i%2).to_i32()*108
-            let y=99+(i/2).to_i32()*36
+            let y=95+(i/2).to_i32()*36
             pill4(mut p,left,y,102,31,111+i.to_u32(),names[i],false)
         }
-        tile4(mut p,x+15,214,206,1,0,HAIR4)
-        pill4(mut p,x+13,228,210,32,117,"Turntable     T",ui.spin)
-        pill4(mut p,x+13,268,210,32,118,"Smooth camera     M",ui.smooth)
-        pill4(mut p,x+13,308,210,32,119,"Studio HDR     L",hdr)
-        pill4(mut p,x+13,348,210,32,121,"Light sweep     J",ui.sweep)
-        pill4(mut p,x+13,391,210,36,120,if ui.rate==60 {"Playback     60 fps"} else {"Playback     25 fps"},ui.rate==60)
+        tile4(mut p,x+15,210,206,1,0,HAIR4)
+        pill4(mut p,x+13,224,210,32,117,"Turntable     T",ui.spin)
+        pill4(mut p,x+13,264,210,32,118,"Smooth camera     M",ui.smooth)
+        pill4(mut p,x+13,304,210,32,119,"Studio HDR     L",hdr)
+        pill4(mut p,x+13,344,210,32,121,"Light sweep     J",ui.sweep)
+        pill4(mut p,x+13,387,210,36,120,if ui.rate==60 {"Playback     60 fps"} else {"Playback     25 fps"},ui.rate==60)
     } else if ui.menu==5 {
-        panel4(mut p,20,58,177,197)
-        pill4(mut p,31,69,155,31,44,"New scene",false)
-        pill4(mut p,31,105,155,31,45,"Open scene",false)
-        pill4(mut p,31,141,155,31,48,"Save as",false)
-        pill4(mut p,31,177,155,31,9,"Import OBJ",false)
-        pill4(mut p,31,213,155,31,70,"New cast    >",false)
+        let x=218
+        panel4(mut p,x,54,177,197)
+        pill4(mut p,x+11,65,155,31,44,"New scene",false)
+        pill4(mut p,x+11,101,155,31,45,"Open scene",false)
+        pill4(mut p,x+11,137,155,31,48,"Save as",false)
+        pill4(mut p,x+11,173,155,31,9,"Import OBJ",false)
+        pill4(mut p,x+11,209,155,31,70,"New cast    >",false)
     } else if ui.menu==7 {
-        panel4(mut p,20,58,190,415)
-        label4(mut p,34,88,2,PAPER4,"New cast")
+        let x=218
+        panel4(mut p,x,54,190,415)
+        label4(mut p,x+14,84,2,PAPER4,"New cast")
         let counts:[u32;20]=[2,3,4,6,8,10,12,16,20,24,28,32,36,40,48,60,63,72,84,96]
         for k in 0u64..20u64 {
             let n=counts[k]
-            pill4(mut p,32+(k%2).to_i32()*85,101+(k/2).to_i32()*36,79,30,900+n,"$n",false)
+            pill4(mut p,x+12+(k%2).to_i32()*85,97+(k/2).to_i32()*36,79,30,900+n,"$n",false)
         }
     } else if ui.menu==1 {
         let names=add_names4()
-        panel4(mut p,27,115,175,330)
+        let x=216
+        panel4(mut p,x,240,175,330)
         for i in 0u64..names.len() {
-            pill4(mut p,37,126+i.to_i32()*31,155,28,60+i.to_u32(),names[i],false)
+            pill4(mut p,x+10,251+i.to_i32()*31,155,28,60+i.to_u32(),names[i],false)
         }
     } else if ui.menu==2 {
         let labels:[str;9]=["Viewport PNG","Loop APNG  /  60","Studio render","Animated GLB  /  60","Scene OBJ","Skeleton .rig4","Spin APNG  /  60","Light sweep  /  60","Cinema still"]
-        panel4(mut p,width-221,61,201,333)
+        panel4(mut p,width-221,54,201,333)
         for i in 0u64..9u64 {
-            pill4(mut p,width-210,72+i.to_i32()*35,179,31,80+i.to_u32(),labels[i],false)
+            pill4(mut p,width-210,65+i.to_i32()*35,179,31,80+i.to_u32(),labels[i],false)
         }
     } else {
         rect4(mut p,0,0,width,h,0,0x110609,156)
@@ -375,9 +604,9 @@ fn overlay4(mut p:Pad4,ui:Deck4,hdr:bool) {
     }
 }
 fn interface4(mut p:Pad4,w:World4,ui:Deck4,playing:bool) {
-    title4(mut p,w,ui)
-    list4(mut p,w,ui)
-    if ui.mode<2 {inspect4(mut p,w,ui)} else {inspector6(mut p,w,ui)}
+    title4(mut p,w,ui,playing)
+    list4(mut p,w,ui,playing)
+    if ui.mode<2 {inspect4(mut p,w,ui,playing)} else {inspector6(mut p,w,ui,playing)}
     track4(mut p,w,ui,playing)
     overlay4(mut p,ui,w.hdr)
 }

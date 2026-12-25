@@ -85,10 +85,7 @@ fn tile4(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,r:i32,c:u32) {
     rect4(mut p,x,y,w,h,r,c,256)
 }
 fn card4(mut p:Pad4,x:i32,y:i32,w:i32,h:i32) {
-    rect4(mut p,x-3,y+2,w+6,h+7,17,0x100308,30)
-    rect4(mut p,x-1,y+1,w+2,h+3,15,0x0f0409,54)
-    rect4(mut p,x,y,w,h,14,0x843348,92)
-    rect4(mut p,x+1,y+1,w-2,h-2,13,PANEL4,240)
+    bento_box10(mut p,x,y,w,h,14,0x13050a,218,0x7c1e3a,208,16)
 }
 fn disc4(mut p:Pad4,x:f32,y:f32,r:f32,c:u32,alpha:u32) {
     if x< -r-2.0 || y< -r-2.0 || x>p.w.to_f32()+r+2.0 || y>p.h.to_f32()+r+2.0 {return}
@@ -171,8 +168,12 @@ fn right4(mut p:Pad4,x:i32,y:i32,f:u64,c:u32,s:str) {
 fn pill4(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,s:str,active:bool) {
     hot4(mut p,x,y,w,h,id)
     let hover=p.hover==id
-    tile4(mut p,x,y,w,h,6,if active {if hover {0xcd1841} else {0xa80a32}} else if hover {0x542134} else {TILE4})
-    center4(mut p,x+w/2,y+h/2+4,2,if active {0xfff7f5} else {PAPER4},s)
+    let rad=if h>=28 {9} else {7}
+    let bg=if active {if hover {0xc41240} else {0x8e082c}} else if hover {0x4a1729} else {0x220c14}
+    let bd=if active {if hover {0xff5c88} else {0xe61c50}} else if hover {0x982e4d} else {0x52192c}
+    let glow=if active {34u32} else if hover {18u32} else {0u32}
+    bento_box10(mut p,x,y,w,h,rad,bg,228,bd,218,glow)
+    center4(mut p,x+w/2,y+h/2+4,2,if active || hover {0xfff7f8} else {0xdcc8ce},s)
 }
 fn short4(s:str,limit:u64) -> str {
     if s.len()<=limit {return s.clone()}

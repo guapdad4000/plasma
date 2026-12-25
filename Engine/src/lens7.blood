@@ -17,8 +17,8 @@ fn film_width7(w:World4,h:u64) -> u64 {
     let k=w.film.aspect
     if k==3 {h*4/5} else if k==2 {h*16/9} else if k==0 && w.objects.len()>1 {h*3/2} else {h}
 }
-fn lens_controls7(mut p:Pad4,w:World4,x:i32,aim:bool) {
-    wing6(mut p,x,390)
+fn lens_controls7(mut p:Pad4,w:World4,ui:Deck4,x:i32,aim:bool,playing:bool) {
+    wing_live6(mut p,x,390,ui,playing)
     label4(mut p,x,98,4,PAPER4,"Cinema")
     pill4(mut p,x+113,78,81,26,1090,"Director",false)
     let f=w.film

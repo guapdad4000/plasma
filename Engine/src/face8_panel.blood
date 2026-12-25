@@ -7,9 +7,9 @@ fn face_preset8(i:u32) -> Expression8 {
     else {Expression8 {}}
 }
 
-fn face_panel8(mut p:Pad4,w:World4,x:i32) {
+fn face_panel8(mut p:Pad4,w:World4,ui:Deck4,x:i32,playing:bool) {
     let f=w.objects[w.selected].face
-    wing6(mut p,x,375)
+    wing_live6(mut p,x,375,ui,playing)
     label4(mut p,x,98,4,PAPER4,"Face")
     pill4(mut p,x+109,78,85,26,1200,"Character",false)
     let names:[str;4]=["Neutral","Smile","Stern","Curious"]

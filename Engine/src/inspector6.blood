@@ -1,24 +1,60 @@
 namespace plasma
 
 fn wing6(mut p:Pad4,x:i32,h:i32) {
-    hot4(mut p,x-16,64,240,h+14,999)
-    rect4(mut p,x-16,64,238,h+14,10,0x180d11,219)
-    let a=(x-16).to_f32()
-    line4(mut p,a,90.0,a,h.to_f32()+55.0,1.2,0x78203a,184)
-    disc4(mut p,a,91.0,6.8,0x76132c,240)
-    disc4(mut p,a,91.0,4.9,0xe81544,246)
-    disc4(mut p,a-1.2,89.7,1.5,0xffb2b3,226)
+    wing_live6(mut p,x,h,Deck4 {},false)
+}
+fn wing_live6(mut p:Pad4,x:i32,h:i32,ui:Deck4,playing:bool) {
+    let bx=x-16
+    let by=60
+    let bw=232
+    let bh=h+20
+    let pulse=studio_pulse6(ui,playing)
+    let beat=pulse.y;let flow=pulse.z
+    hot4(mut p,bx,by,bw,bh,999)
+    // Floating liquid-glass bento inspector card with integrated RIGHT-EDGE vascular spine!
+    let spine_x=(bx+bw-8).to_f32()
+    let top_y=(by+14).to_f32()
+    let bot_y=(by+bh-14).to_f32()
+    let dock_y=(p.h-92).to_f32()
+    // Return capillary dropping cleanly from bottom-right of inspector into ECG sensor -> Timeline Dock
+    if bot_y+8.0<dock_y {
+        vessel10(mut p,vec(spine_x,bot_y+4.0,0.0),vec(spine_x+1.5,mixf(bot_y,dock_y,0.42),0.0),
+                 vec(spine_x-1.0,mixf(bot_y,dock_y,0.78),0.0),vec(spine_x,dock_y+2.0,0.0),
+                 2.4,2.0,playing,false,fract(flow+0.42),7)
+    }
+    bento_box10(mut p,bx,by,bw,bh,14,0x12050a,212,0x7c1e3a,196,14+(beat*12.0).to_u32())
+    // Integrated right-edge crimson arterial rail running cleanly along the inspector rim
+    vessel10(mut p,vec(spine_x,top_y,0.0),vec(spine_x+2.0,mixf(top_y,bot_y,0.35),0.0),
+             vec(spine_x-1.5,mixf(top_y,bot_y,0.70),0.0),vec(spine_x,bot_y,0.0),
+             2.9,2.1,true,playing,fract(flow+0.20),10)
+    // Top-right header organ valve + subtle mid-spine pulse tap + bottom exit node
+    valve_node10(mut p,spine_x,top_y+18.0,5.6,true,playing,beat)
+    let mid_y=mixf(top_y+30.0,bot_y-12.0,0.52)
+    disc4(mut p,spine_x,mid_y,3.2,0xc81446,232)
+    disc4(mut p,spine_x-0.6,mid_y-0.6,1.2,0xffc8d6,210)
+    disc4(mut p,spine_x,bot_y-2.0,3.4,0xb0123e,225)
+    // Subtle left accent meniscus bar
+    glass10(mut p,bx+1,by+18,2,28,0xe61c50,210)
 }
 fn meter6(mut p:Pad4,x:i32,y:i32,id:u32,caption:str,v:f32,norm:f32,digits:u8) {
     let s=""
     std.text.push_f32(mut s,v,digits)
-    label4(mut p,x,y,1,PAPER4,caption)
-    right4(mut p,x+194,y,7,if p.hover==id {ROSE6} else {BLUSH6},s)
+    let hot=p.hover==id
+    label4(mut p,x,y,1,if hot {PAPER4} else {0xead6dc},caption)
+    right4(mut p,x+194,y,7,if hot {0xff8aa6} else {BLUSH6},s)
     let k=(sat(norm)*194.0).round().to_i32()
-    tile4(mut p,x,y+11,194,3,1,HAIR4)
-    tile4(mut p,x,y+11,k,3,1,0xce103e)
-    disc4(mut p,(x+k).to_f32(),(y+12).to_f32(),if p.hover==id {6.5} else {5.0},ROSE6,256)
-    disc4(mut p,(x+k-1).to_f32(),(y+11).to_f32(),2.0,0xffccc8,225)
+    let ty=y+10
+    glass10(mut p,x,ty,194,4,0x2a0b16,232)
+    glass10(mut p,x,ty+1,194,2,0x441426,210)
+    if k>2 {
+        glass10(mut p,x,ty-1,k,6,0x860628,110)
+        glass10(mut p,x,ty,k,4,if hot {0xff3c6e} else {0xdc1044},248)
+        glass10(mut p,x,ty,k,1,0xffaac0,140)
+    }
+    let tx=(x+k).to_f32();let tyf=(ty+2).to_f32()
+    if hot {disc4(mut p,tx,tyf,7.2,0xff2458,92)}
+    disc4(mut p,tx,tyf,if hot {5.2} else {4.3},if hot {0xff4878} else {ROSE6},256)
+    disc4(mut p,tx-0.8,tyf-0.9,1.7,0xffebf0,238)
     hot4(mut p,x-5,y+2,205,22,id)
 }
 fn orb6(mut p:Pad4,x:i32,y:i32,coat:Coat6,light:f32) {
@@ -34,7 +70,7 @@ fn orb6(mut p:Pad4,x:i32,y:i32,coat:Coat6,light:f32) {
         }
     }
 }
-fn material_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
+fn material_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32,playing:bool) {
     let a=w.objects[w.selected]
     let part=active_part6(a,ui)
     let c=a.look.parts[part]
@@ -46,7 +82,7 @@ fn material_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
     let base=top+if pin {65} else {22}
     let y=base+115+skip
     let h=y+137+skip*2-64
-    wing6(mut p,x,h)
+    wing_live6(mut p,x,h,ui,playing)
     label4(mut p,x,98,4,PAPER4,"Materials")
     pill4(mut p,x+141,79,53,25,1044,"Reset",false)
     label4(mut p,x,top-8,1,DIM4,if pin {"Pick on model"} else {"Object surface"})
@@ -95,11 +131,11 @@ fn material_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
     if c.kind>0 {meter6(mut p,x,y+109+skip*2,1101,"Roughness",c.rough,c.rough,2)}
     else {label4(mut p,x,y+110+skip*2,1,DIM4,"Choose a finish for roughness.")}
 }
-fn tailor_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
+fn tailor_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32,playing:bool) {
     let a=w.objects[w.selected]
     let pin=a.source=="pinstripe"
     let step=if p.h<670 {39} else {48}
-    wing6(mut p,x,if pin {205+5*step} else {145})
+    wing_live6(mut p,x,if pin {205+5*step} else {145},ui,playing)
     label4(mut p,x,98,4,PAPER4,"Character")
     if !pin {
         label4(mut p,x,132,1,DIM4,"Choose a Pinstripe actor")
@@ -132,11 +168,11 @@ fn tailor_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
     pill4(mut p,x+150,y+72,44,29,1083,"Auto",w.auto8)
 
 }
-fn director_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
+fn director_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32,playing:bool) {
     let d=w.director
     let count=d.keys.len()
     let keyed=has_shot6(d,w.frame)
-    wing6(mut p,x,390)
+    wing_live6(mut p,x,390,ui,playing)
     label4(mut p,x,98,4,PAPER4,"Director")
     right4(mut p,x+194,98,7,ROSE6,"$count keys")
     label4(mut p,x,132,2,DIM4,"Camera + light")
@@ -157,13 +193,13 @@ fn director_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
     pill4(mut p,x,406,94,29,1085,shadow,w.shadow8!=0)
     pill4(mut p,x+100,406,94,29,1090,"Lens    >",false)
 }
-fn inspector6(mut p:Pad4,w:World4,ui:Deck4) {
+fn inspector6(mut p:Pad4,w:World4,ui:Deck4,playing:bool) {
     let x=p.w-229
-    if ui.mode==2 {material_panel6(mut p,w,ui,x)}
-    if ui.mode==3 && ui.facePanel && w.objects[w.selected].source=="pinstripe" {face_panel8(mut p,w,x)}
-    else if ui.mode==3 {tailor_panel6(mut p,w,ui,x)}
-    if ui.mode==4 && ui.lens {lens_controls7(mut p,w,x,ui.aim)}
-    else if ui.mode==4 {director_panel6(mut p,w,ui,x)}
+    if ui.mode==2 {material_panel6(mut p,w,ui,x,playing)}
+    if ui.mode==3 && ui.facePanel && w.objects[w.selected].source=="pinstripe" {face_panel8(mut p,w,ui,x,playing)}
+    else if ui.mode==3 {tailor_panel6(mut p,w,ui,x,playing)}
+    if ui.mode==4 && ui.lens {lens_controls7(mut p,w,ui,x,ui.aim,playing)}
+    else if ui.mode==4 {director_panel6(mut p,w,ui,x,playing)}
 }
 
 // Arbitrary sRGB colors remain available behind the last palette button.
