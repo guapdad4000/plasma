@@ -1,0 +1,2223 @@
+namespace plasma
+
+// =============================================================================
+// Plasma 1.0 V6 Core Systems (100% Pure Blood):
+//   1. Pure-Blood Binary `.pimg` Brand Bible Logo Loader, Bilinear Compositor
+//      (premultiplied alpha, optical glow, horizontal comet wipe) & 3D Emissive
+//      GUAP.DAD Cream/Signal-Yellow CRT Boot Screen + Pixel Guap!
+//   2. Full 19-Bone Articulated Skeletal Guapagatchi Rig (DQS Skinning):
+//      Pelvis, Spine, Chest, Neck, Head, Clavicle/UpperArm/Forearm/MiniHand.L/R,
+//      Thigh/Shin/Boot.L/R — sleek non-bulbous miniature 90s boxy pinstripe suit,
+//      white V-collar, silk tie, crisp tubular sleeves, white cuffs, sculpted
+//      articulated mini-hands (open/fist/chop), straight trousers, glossy boots,
+//      canonical smooth Laplacian head + 12 thick cornrows + 6 animated braids!
+//   3. Exact Pure-Blood Furniture & Prop OBB/Sphere Mesh Colliders
+//      (`FurnitureColliders`) + Backrest/Armrest Grip Helpers + Sleeve-Cuff
+//      Wrist Socket Lock (`intro_append_stylized_hand_cuffed`)!
+//   4. Decoupled Floating Shadowy Blur Veil (`intro_apply_face_shadow_blur`) +
+//      World-to-Pixel Projection (`intro_project_world_to_px`)!
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 1. Pure-Blood Binary RGBA `.pimg` Loader, Compositor & GUAP.DAD CRT Screen
+// -----------------------------------------------------------------------------
+
+struct IntroImage {
+    w: u32 = 0,
+    h: u32 = 0,
+    rgba: Vec<u8> = []
+}
+
+fn intro_load_pimg(path: str) -> IntroImage
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw_b = std.sys.Fs.read_regular_bounded(path, 16777216)?
+    let raw = raw_b.view_of()
+    if raw.len() < 12 { fail std.Malformed { at: 0 } }
+    // Magic "PIMG" = 80, 73, 77, 71
+    if raw[0] != 80 || raw[1] != 73 || raw[2] != 77 || raw[3] != 71 {
+        fail std.Malformed { at: 0 }
+    }
+    let w = std.bytes.load_u32_le(raw, 4)
+    let h = std.bytes.load_u32_le(raw, 8)
+    let expected = 12u64 + w.to_u64() * h.to_u64() * 4u64
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || raw.len() != expected {
+        fail std.Malformed { at: 4 }
+    }
+    let nbytes = w.to_u64() * h.to_u64() * 4u64
+    let rgba = Vec.with_capacity(nbytes)
+    for i in 0u64..nbytes {
+        rgba.push(raw[12u64 + i])
+    }
+    IntroImage { w, h, rgba: move rgba }
+}
+
+// Bilinear premultiplied-alpha sampler for IntroImage -> (straight_rgb_01, alpha_01)
+// Interpolating premultiplied RGB eliminates dark fringes around bright logos on dark skies!
+priv fn intro_pimg_sample(img: IntroImage, u: f32, v: f32) -> (V, f32) {
+    if img.w == 0 || img.h == 0 || u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+        return (V {}, 0.0)
+    }
+    let wf = img.w.to_f32()
+    let hf = img.h.to_f32()
+    let fx = lo(hi(u * wf - 0.5, 0.0), wf - 1.0001)
+    let fy = lo(hi(v * hf - 0.5, 0.0), hf - 1.0001)
+    let x0 = fx.floor().to_u64()
+    let y0 = fy.floor().to_u64()
+    let x1 = if x0 + 1 < img.w.to_u64() { x0 + 1 } else { img.w.to_u64() - 1 }
+    let y1 = if y0 + 1 < img.h.to_u64() { y0 + 1 } else { img.h.to_u64() - 1 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let iw = img.w.to_u64()
+    let data = img.rgba.view_of()
+
+    let i00 = (y0 * iw + x0) * 4; let i10 = (y0 * iw + x1) * 4
+    let i01 = (y1 * iw + x0) * 4; let i11 = (y1 * iw + x1) * 4
+
+    let inv255 = 1.0 / 255.0
+    let a00 = data[i00 + 3].to_f32() * inv255
+    let a10 = data[i10 + 3].to_f32() * inv255
+    let a01 = data[i01 + 3].to_f32() * inv255
+    let a11 = data[i11 + 3].to_f32() * inv255
+
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+
+    let a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11
+    if a <= 0.001 { return (V {}, 0.0) }
+    let pr = (data[i00].to_f32() * a00 * w00 + data[i10].to_f32() * a10 * w10 +
+              data[i01].to_f32() * a01 * w01 + data[i11].to_f32() * a11 * w11) * inv255
+    let pg = (data[i00 + 1].to_f32() * a00 * w00 + data[i10 + 1].to_f32() * a10 * w10 +
+              data[i01 + 1].to_f32() * a01 * w01 + data[i11 + 1].to_f32() * a11 * w11) * inv255
+    let pb = (data[i00 + 2].to_f32() * a00 * w00 + data[i10 + 2].to_f32() * a10 * w10 +
+              data[i01 + 2].to_f32() * a01 * w01 + data[i11 + 2].to_f32() * a11 * w11) * inv255
+    let inv_a = 1.0 / a
+    (vec(sat(pr * inv_a), sat(pg * inv_a), sat(pb * inv_a)), sat(a))
+}
+
+@inline(always)
+priv fn intro_pimg_wipe_mask(u: f32, u_min: f32, u_max: f32, feather: f32) -> f32 {
+    if u_min <= 0.0 && u_max >= 1.0 { return 1.0 }
+    if u_max <= u_min { return 0.0 }
+    let f = hi(0.001, feather)
+    let lo_m = if u_min <= 0.0 { 1.0 } else { smooth(u_min - f, u_min + f, u) }
+    let hi_m = if u_max >= 1.0 { 1.0 } else { 1.0 - smooth(u_max - f, u_max + f, u) }
+    sat(lo_m * hi_m)
+}
+
+// High-quality bilinear RGBA `.pimg` compositor with optional tint, soft 12-tap optical glow halo,
+// and horizontal comet/wipe reveal mask (`u_min..u_max` with soft `feather`)!
+fn intro_blit_pimg(
+    mut rgb: Vec<u8>, w: u64, h: u64,
+    img: IntroImage,
+    cx_px: f32, cy_px: f32, dst_w: f32, dst_h: f32,
+    opacity: f32, tint: V, glow_col: V, glow_str: f32,
+    u_min: f32, u_max: f32, feather: f32
+) {
+    if img.w == 0 || img.h == 0 || dst_w <= 1.0 || dst_h <= 1.0 || opacity <= 0.001 { return }
+    let op = sat(opacity)
+    let do_glow = glow_str > 0.002
+    let pad = if do_glow { hi(6.0, dst_h * 0.14) } else { 1.5 }
+    let left = cx_px - dst_w * 0.5
+    let top = cy_px - dst_h * 0.5
+    let x0 = hi(0.0, (left - pad).floor()).to_i64()
+    let x1 = lo((w - 1).to_f32(), (left + dst_w + pad).ceil()).to_i64()
+    let y0 = hi(0.0, (top - pad).floor()).to_i64()
+    let y1 = lo((h - 1).to_f32(), (top + dst_h + pad).ceil()).to_i64()
+    if x0 > x1 || y0 > y1 { return }
+
+    let inv_dw = 1.0 / dst_w
+    let inv_dh = 1.0 / dst_h
+    let gx_r = pad * 0.45 * inv_dw
+    let gy_r = pad * 0.45 * inv_dh
+    let taps_x: [f32; 8] = [1.0, 0.707, 0.0, -0.707, -1.0, -0.707, 0.0, 0.707]
+    let taps_y: [f32; 8] = [0.0, 0.707, 1.0,  0.707,  0.0, -0.707, -1.0, -0.707]
+
+    for y in y0..(y1 + 1) {
+        let v = (y.to_f32() + 0.5 - top) * inv_dh
+        for x in x0..(x1 + 1) {
+            let u = (x.to_f32() + 0.5 - left) * inv_dw
+            let w_mask = intro_pimg_wipe_mask(u, u_min, u_max, feather)
+            if w_mask <= 0.001 { continue }
+
+            // 1. Optional additive optical glow aura (2-ring 16-tap smooth radial halo)
+            if do_glow {
+                let g_acc = 0.0f32
+                for ti in 0u64..8u64 {
+                    let (_, a1) = intro_pimg_sample(img, u + taps_x[ti] * gx_r * 0.65, v + taps_y[ti] * gy_r * 0.65)
+                    let (_, a2) = intro_pimg_sample(img, u + taps_x[ti] * gx_r * 1.45, v + taps_y[ti] * gy_r * 1.45)
+                    g_acc += a1 * 0.082 + a2 * 0.043
+                }
+                if g_acc > 0.003 {
+                    intro_blend_px(mut rgb, w, h, x, y, glow_col, sat(g_acc * glow_str * op * w_mask), true)
+                }
+            }
+
+            // 2. Crisp bilinear premultiplied logo body
+            if u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 {
+                let (c, a) = intro_pimg_sample(img, u, v)
+                let eff_a = sat(a * op * w_mask)
+                if eff_a > 0.002 {
+                    let col = vec(sat(c.x * tint.x), sat(c.y * tint.y), sat(c.z * tint.z))
+                    intro_blend_px(mut rgb, w, h, x, y, col, eff_a, false)
+                }
+            }
+        }
+    }
+}
+
+// Returns exact `(screen_front_center, crt_basis, half_w, half_h)` for the Field Desk CRT glass
+// matching `intro_build_desk_ensemble(origin, yaw_deg, sc, ...)` to the exact millimeter!
+fn intro_desk_crt_frame(desk_o: V, desk_yaw_deg: f32, sc: f32) -> (V, Basis, f32, f32) {
+    let drot = euler(0.0, rad(desk_yaw_deg), rad(-2.0))
+    let top_h = 0.76 * sc
+    let crt_o = intro_xform(desk_o, drot, vec(-0.41 * sc, top_h, -0.09 * sc))
+    let crt_r = euler(0.0, rad(desk_yaw_deg + 18.0), rad(-2.0))
+    let center = intro_xform(crt_o, crt_r, vec(0.0, 0.198 * sc, 0.145 * sc))
+    (center, crt_r, 0.114 * sc, 0.088 * sc)
+}
+
+// Emits a crisp 3D curved emissive retro GUAP.DAD cream/signal-yellow (`#FFF3C2`/`#FFDD57`) CRT boot screen
+// with the official `GuapDadLogo.pimg` wordmark + tiny `PixelGuap.pimg` sprite right on the desk monitor glass!
+// Because it is real 3D geometry (`INTRO_KIND_EMISSIVE`), it respects perspective, occlusion, and reflections!
+fn intro_draw_guapdad_crt_screen(
+    mut dst: Mesh,
+    assets: IntroAssets,
+    crt_center: V,
+    crt_basis: Basis,
+    half_w: f32,
+    half_h: f32,
+    brightness: f32,
+    time: f32
+) {
+    if half_w <= 0.001 || half_h <= 0.001 || brightness <= 0.001 { return }
+    let nx = 44u32
+    let ny = 34u32
+    let cols = nx + 1
+    let rows = ny + 1
+    let cream = srgb(0xfff3c2)
+    let yellow = srgb(0xffdd57)
+    let bg_col = vec(0.022, 0.026, 0.020)
+    let blink = if ((time * 2.4).floor().to_i64() & 1) == 0 { 1.0f32 } else { 0.25f32 }
+    let fwd = basis_mul(crt_basis, vec(0.0, 0.0, 1.0))
+
+    // Emit crisp per-cell flat-colored curved CRT phosphor mosaic (zero blurry vertex bleed between pixels!)
+    for iy in 0u32..ny {
+        let v0 = iy.to_f32() / ny.to_f32()
+        let v1 = (iy + 1).to_f32() / ny.to_f32()
+        let vc = (v0 + v1) * 0.5
+        let scan = if (iy % 2) == 0 { 1.0f32 } else { 0.86f32 }
+        for ix in 0u32..nx {
+            let u0 = ix.to_f32() / nx.to_f32()
+            let u1 = (ix + 1).to_f32() / nx.to_f32()
+            let uc = (u0 + u1) * 0.5
+
+            // CRT bezel vignette
+            let du = uc * 2.0 - 1.0
+            let dv = vc * 2.0 - 1.0
+            let vig = sat(1.0 - 0.30 * (du * du + dv * dv))
+
+            let col = bg_col
+            // Subtle cream terminal border box
+            let on_border = (ix == 1 || ix == nx - 2 || iy == 1 || iy == ny - 2) && ix >= 1 && ix <= nx - 2 && iy >= 1 && iy <= ny - 2
+            if on_border {
+                col = scale(cream, 0.42)
+            }
+            // Top signal-yellow boot rule line
+            if iy == 3 && ix >= 3 && ix <= nx - 4 {
+                col = scale(yellow, 0.65)
+            }
+            // Upper banner: Official `GuapDadLogo.pimg` tinted crisp cream/signal-yellow!
+            if uc >= 0.09 && uc <= 0.91 && vc >= 0.15 && vc <= 0.44 {
+                let lu = (uc - 0.09) / 0.82
+                let lv = (vc - 0.15) / 0.29
+                let (lc, la) = intro_pimg_sample(assets.logo_guapdad, lu, lv)
+                if la > 0.12 {
+                    let l_lum = 0.299 * lc.x + 0.587 * lc.y + 0.114 * lc.z
+                    let logo_tint = mix(yellow, cream, smooth(0.25, 0.85, l_lum))
+                    col = mix(col, scale(logo_tint, 1.08), sat(la * 1.15))
+                }
+            }
+            // Lower-left twist: Official tiny `PixelGuap.pimg` mascot sprite!
+            if uc >= 0.12 && uc <= 0.42 && vc >= 0.49 && vc <= 0.89 {
+                let pu = (uc - 0.12) / 0.30
+                let pv = (vc - 0.49) / 0.40
+                let (pc, pa) = intro_pimg_sample(assets.logo_pixel_guap, pu, pv)
+                if pa > 0.18 {
+                    let warm_pg = add(scale(pc, 0.72), scale(cream, 0.22))
+                    col = mix(col, warm_pg, sat(pa))
+                }
+            }
+            // Lower-right subtle retro boot status bars & blinking signal-yellow cursor!
+            if ix >= 21 && ix <= 38 {
+                if iy == 19 && ix <= 36 { col = scale(cream, 0.72) }
+                if iy == 22 && ix <= 34 { col = scale(yellow, 0.68) }
+                if iy == 25 && ix <= 30 { col = scale(cream, 0.62) }
+                if iy == 28 && ix >= 21 && ix <= 23 { col = scale(yellow, 0.95 * blink) }
+            }
+
+            let lit = scale(col, brightness * scan * vig)
+            // Convex CRT screen glass curve matching intro_pillow bulge (`+0.003` clean offset)
+            let z00 = 0.003 * half_w * (1.0 - 0.5 * (sq(u0 * 2.0 - 1.0) + sq(v0 * 2.0 - 1.0)))
+            let z10 = 0.003 * half_w * (1.0 - 0.5 * (sq(u1 * 2.0 - 1.0) + sq(v0 * 2.0 - 1.0)))
+            let z11 = 0.003 * half_w * (1.0 - 0.5 * (sq(u1 * 2.0 - 1.0) + sq(v1 * 2.0 - 1.0)))
+            let z01 = 0.003 * half_w * (1.0 - 0.5 * (sq(u0 * 2.0 - 1.0) + sq(v1 * 2.0 - 1.0)))
+            let p00 = intro_xform(crt_center, crt_basis, vec((u0 * 2.0 - 1.0) * half_w, (1.0 - v0 * 2.0) * half_h, z00))
+            let p10 = intro_xform(crt_center, crt_basis, vec((u1 * 2.0 - 1.0) * half_w, (1.0 - v0 * 2.0) * half_h, z10))
+            let p11 = intro_xform(crt_center, crt_basis, vec((u1 * 2.0 - 1.0) * half_w, (1.0 - v1 * 2.0) * half_h, z11))
+            let p01 = intro_xform(crt_center, crt_basis, vec((u0 * 2.0 - 1.0) * half_w, (1.0 - v1 * 2.0) * half_h, z01))
+            let b = dst.points.len().to_u32()
+            dst.points.push(Vertex { p: p00, n: fwd, local: lit, attr: vec(u0, v0, 0.0) })
+            dst.points.push(Vertex { p: p10, n: fwd, local: lit, attr: vec(u1, v0, 0.0) })
+            dst.points.push(Vertex { p: p11, n: fwd, local: lit, attr: vec(u1, v1, 0.0) })
+            dst.points.push(Vertex { p: p01, n: fwd, local: lit, attr: vec(u0, v1, 0.0) })
+            quad(mut dst, b, b + 1, b + 2, b + 3, INTRO_KIND_EMISSIVE)
+        }
+    }
+    let _ = (cols, rows)
+}
+
+// -----------------------------------------------------------------------------
+// 2. FULL 19-BONE ARTICULATED SKELETAL GUAPAGATCHI RIG (Exact DQS Skinning!)
+// -----------------------------------------------------------------------------
+
+const GATCHI_PELVIS: u64 = 0
+const GATCHI_SPINE: u64 = 1
+const GATCHI_CHEST: u64 = 2
+const GATCHI_NECK: u64 = 3
+const GATCHI_HEAD: u64 = 4
+const GATCHI_CLAV_L: u64 = 5
+const GATCHI_UARM_L: u64 = 6
+const GATCHI_FARM_L: u64 = 7
+const GATCHI_HAND_L: u64 = 8
+const GATCHI_CLAV_R: u64 = 9
+const GATCHI_UARM_R: u64 = 10
+const GATCHI_FARM_R: u64 = 11
+const GATCHI_HAND_R: u64 = 12
+const GATCHI_THIGH_L: u64 = 13
+const GATCHI_SHIN_L: u64 = 14
+const GATCHI_BOOT_L: u64 = 15
+const GATCHI_THIGH_R: u64 = 16
+const GATCHI_SHIN_R: u64 = 17
+const GATCHI_BOOT_R: u64 = 18
+
+const GATCHI_HAND_OPEN: u32 = 0
+const GATCHI_HAND_FIST: u32 = 1
+const GATCHI_HAND_CHOP: u32 = 2
+
+// Explicit articulated multi-bone pose in Z-up character space (facing -Y):
+// Every V joint angle is `(pitch_x_deg, roll_y_deg, yaw_z_deg)`:
+//   +X pitch tilts upper body / raises thigh/arm forward toward -Y!
+//   +Y roll leans sideways (+X is Guapagatchi's Left, -X is Guapagatchi's Right)
+//   +Z yaw twists counter-clockwise around vertical Z axis
+struct GatchiPose {
+    pelvis_offset: V = V {},
+    pelvis: V = V {},
+    spine: V = V {},
+    chest: V = V {},
+    neck: V = V {},
+    head: V = V {},
+    clavicle_l: V = V {},
+    upper_arm_l: V = V {},
+    forearm_l: V = V {},
+    hand_l: V = V {},
+    clavicle_r: V = V {},
+    upper_arm_r: V = V {},
+    forearm_r: V = V {},
+    hand_r: V = V {},
+    thigh_l: V = V {},
+    shin_l: V = V {},
+    boot_l: V = V {},
+    thigh_r: V = V {},
+    shin_r: V = V {},
+    boot_r: V = V {},
+    hand_l_mode: u32 = 0,
+    hand_r_mode: u32 = 0,
+    sunglasses: bool = false,
+    braid_phase: f32 = 0.0,
+    lens_glow: f32 = 0.0
+}
+
+fn intro_gatchi_pose_neutral() -> GatchiPose {
+    GatchiPose {}
+}
+
+// Crisp rhythmic anime CD surfer dance (1A, 3H): alternating knee bounce, dynamic arms, swaying braids — ZERO body morphing!
+fn intro_gatchi_pose_dance(phase: f32, surf_tilt: f32) -> GatchiPose {
+    let s1 = phase.sin()
+    let c1 = phase.cos()
+    let s2 = (phase * 2.0).sin()
+    let bounce = -0.022 * (0.5 + 0.5 * s2)
+    GatchiPose {
+        pelvis_offset: vec(0.022 * s1, 0.0, bounce),
+        pelvis: vec(4.0, surf_tilt * 0.55 + 7.0 * s1, 10.0 * s1),
+        spine: vec(3.0, -4.0 * s1, -6.0 * s1),
+        chest: vec(4.0, 5.0 * c1, 12.0 * s1),
+        neck: vec(-3.0, -3.0 * s1, -6.0 * s1),
+        head: vec(-4.0 + 4.0 * s2, -6.0 * s1 - surf_tilt * 0.35, -10.0 * s1),
+        clavicle_l: vec(0.0, 6.0 + 8.0 * s1, 4.0 * c1),
+        upper_arm_l: vec(26.0 + 28.0 * s1, 48.0 + 18.0 * c1, 14.0 * s1),
+        forearm_l: vec(46.0 + 26.0 * c1, 12.0 * s1, -18.0),
+        hand_l: vec(10.0 * s1, 0.0, 0.0),
+        clavicle_r: vec(0.0, -6.0 + 8.0 * s1, -4.0 * c1),
+        upper_arm_r: vec(26.0 - 28.0 * s1, -48.0 + 18.0 * c1, -14.0 * s1),
+        forearm_r: vec(46.0 - 26.0 * c1, -12.0 * s1, 18.0),
+        hand_r: vec(-10.0 * s1, 0.0, 0.0),
+        thigh_l: vec(18.0 + 14.0 * s1, 10.0 + 4.0 * c1, 8.0),
+        shin_l: vec(-28.0 - 18.0 * s1, 0.0, 0.0),
+        boot_l: vec(10.0 + 4.0 * s1, -8.0, 0.0),
+        thigh_r: vec(18.0 - 14.0 * s1, -10.0 - 4.0 * c1, -8.0),
+        shin_r: vec(-28.0 + 18.0 * s1, 0.0, 0.0),
+        boot_r: vec(10.0 - 4.0 * s1, 8.0, 0.0),
+        hand_l_mode: GATCHI_HAND_OPEN,
+        hand_r_mode: GATCHI_HAND_OPEN,
+        sunglasses: false,
+        braid_phase: phase * 1.15,
+        lens_glow: 0.0
+    }
+}
+
+// Razor-sharp heroic Super Sentai martial arts power stance (4D desk climax & 4A flare burst!):
+// Sleek non-bulbous boxy pinstripe blazer, wide athletic bent-knee stance, flat planted boots,
+// sharp forward chest twist, clenched right power fist cocked low-forward, left arm sweeping heroically wide-up!
+fn intro_gatchi_pose_sentai(t: f32) -> GatchiPose {
+    let breath = (t * 4.5).sin()
+    GatchiPose {
+        pelvis_offset: vec(0.0, 0.0, -0.056 + 0.004 * breath),
+        pelvis: vec(8.0, -4.0, -14.0),
+        spine: vec(10.0, 4.0, 12.0),
+        chest: vec(8.0, 5.0, 18.0),
+        neck: vec(-8.0, -2.0, -10.0),
+        head: vec(-10.0 + 2.0 * breath, -5.0, -14.0),
+        clavicle_l: vec(0.0, 14.0, -6.0),
+        upper_arm_l: vec(34.0, 74.0 + 4.0 * breath, 22.0),
+        forearm_l: vec(42.0, 18.0, -20.0),
+        hand_l: vec(8.0, 0.0, -12.0),
+        clavicle_r: vec(6.0, -8.0, 10.0),
+        upper_arm_r: vec(48.0, -34.0, -26.0),
+        forearm_r: vec(72.0, -14.0, 28.0),
+        hand_r: vec(12.0, 0.0, 10.0),
+        thigh_l: vec(44.0, 24.0, 18.0),
+        shin_l: vec(-62.0, -4.0, 0.0),
+        boot_l: vec(18.0, -18.0, -6.0),
+        thigh_r: vec(34.0, -24.0, -16.0),
+        shin_r: vec(-52.0, 4.0, 0.0),
+        boot_r: vec(18.0, 18.0, 6.0),
+        hand_l_mode: GATCHI_HAND_CHOP,
+        hand_r_mode: GATCHI_HAND_FIST,
+        sunglasses: false,
+        braid_phase: t * 6.5,
+        lens_glow: 0.0
+    }
+}
+
+// Sleek confident standing pose (2F, 4E)
+fn intro_gatchi_pose_stand_cool(t: f32) -> GatchiPose {
+    let sw = (t * 2.0).sin()
+    GatchiPose {
+        pelvis_offset: vec(0.0, 0.0, -0.006),
+        pelvis: vec(0.0, 2.5 * sw, -6.0),
+        spine: vec(2.0, -1.5 * sw, 3.0),
+        chest: vec(2.0, -1.5 * sw, 5.0),
+        neck: vec(0.0, 0.0, -2.0),
+        head: vec(-2.0, -3.0 * sw, -4.0),
+        clavicle_l: vec(0.0, 2.0, 0.0),
+        upper_arm_l: vec(8.0, 14.0, 4.0),
+        forearm_l: vec(18.0, 4.0, -6.0),
+        hand_l: V {},
+        clavicle_r: vec(0.0, -2.0, 0.0),
+        upper_arm_r: vec(10.0, -14.0, -4.0),
+        forearm_r: vec(20.0, -4.0, 6.0),
+        hand_r: V {},
+        thigh_l: vec(4.0, 6.0, 6.0),
+        shin_l: vec(-8.0, 0.0, 0.0),
+        boot_l: vec(4.0, -6.0, 0.0),
+        thigh_r: vec(4.0, -6.0, -6.0),
+        shin_r: vec(-8.0, 0.0, 0.0),
+        boot_r: vec(4.0, 6.0, 0.0),
+        hand_l_mode: GATCHI_HAND_FIST,
+        hand_r_mode: GATCHI_HAND_FIST,
+        sunglasses: false,
+        braid_phase: t * 2.4,
+        lens_glow: 0.0
+    }
+}
+
+priv struct GatchiSkel {
+    joints: [Joint; 19],
+    dqs: [IntroDualQuat; 19]
+}
+
+const GATCHI_S: f32 = 1.0 / 356.0
+
+@derive(Copy)
+priv struct GatchiSlice {
+    p: V = V {},
+    r: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct GatchiSweep {
+    p: V = V {},
+    a: V = V {},
+    b: V = V {},
+    r: f32 = 0.0
+}
+
+priv fn gatchi_spow(x: f32, e: f32) -> f32 {
+    let a = absf(x)
+    if a <= 1.0e-7 { return 0.0 }
+    let v = a.pow(e)
+    if x < 0.0 { -v } else { v }
+}
+
+// Exact canonical `reference/Prisma/Source/mini.hpp` blazer width(z) & thick(z) profiles (in 356-unit design space)!
+priv fn gatchi_width(z: f32) -> f32 {
+    curve(z, [
+        vec(-56.0,  0.0, 0.0), vec(-54.0, 53.0, 0.0), vec(-49.0, 67.0, 0.0), vec(-27.0, 62.0, 0.0),
+        vec(-11.0, 62.0, 0.0), vec( 17.0, 69.0, 0.0), vec( 36.0, 66.0, 0.0), vec( 55.0, 45.0, 0.0),
+        vec( 62.0, 23.0, 0.0), vec( 64.0,  0.0, 0.0)
+    ])
+}
+
+priv fn gatchi_thick(z: f32) -> f32 {
+    curve(z, [
+        vec(-56.0,  0.0, 0.0), vec(-54.0, 31.0, 0.0), vec(-50.0, 42.0, 0.0), vec(-28.0, 40.0, 0.0),
+        vec( 15.0, 45.0, 0.0), vec( 34.0, 41.0, 0.0), vec( 56.0, 28.0, 0.0), vec( 65.0,  0.0, 0.0)
+    ])
+}
+
+priv fn gatchi_front_u(x: f32, z: f32, over_off: f32) -> V {
+    let d = x / hi(0.3, gatchi_width(z))
+    let y = -gatchi_thick(z) * hi(0.001, 1.0 - d * d).sqrt() - over_off
+    vec(x * GATCHI_S, y * GATCHI_S, (144.0 + z) * GATCHI_S)
+}
+
+// Compute 19-bone FK hierarchy + 19 Dual Quaternions in exact canonical `mini.hpp` Z-up space (`height = 1.0`)!
+// Intuitive anime joint convention:
+//   - Spine/Head (0..4, +Z): +x leans forward (-Y), +y tilts toward Left (+X), +z twists CCW
+//   - Limbs (5..18, -Z):     +x swings forward (-Y), +y swings toward Left (+X; so L=+out, R=-out), +z twists CCW!
+priv fn intro_gatchi_eval_skel(pose: GatchiPose) -> GatchiSkel {
+    let parents: [i32; 19] = [
+        -1, 0, 1, 2, 3,
+        2, 5, 6, 7,
+        2, 9, 10, 11,
+        0, 13, 14,
+        0, 16, 17
+    ]
+    // Exact canonical `mini.hpp` joint centers normalized by `GATCHI_S = 1 / 356.0` (sole at z=0, crown at z=1)!
+    let s = GATCHI_S
+    let origins: [V; 19] = [
+        vec(  0.0 * s,  0.0 * s, 104.0 * s), // 0 Pelvis (bc.z - 40)
+        vec(  0.0 * s,  0.0 * s, 134.0 * s), // 1 Spine
+        vec(  0.0 * s,  0.0 * s, 164.0 * s), // 2 Chest
+        vec(  0.0 * s,  0.0 * s, 196.0 * s), // 3 Neck (bc.z + 52)
+        vec(  0.0 * s,  0.0 * s, 212.0 * s), // 4 Head (chin=192, hc=274, crown=356)
+        vec( 24.0 * s,  0.0 * s, 176.0 * s), // 5 Clavicle.L
+        vec( 57.0 * s,  1.0 * s, 174.0 * s), // 6 UpperArm.L (mini.hpp C({57, 1, 30}))
+        vec( 77.0 * s, -2.0 * s, 131.0 * s), // 7 Forearm.L
+        vec( 79.0 * s, -5.0 * s,  76.0 * s), // 8 MiniHand.L
+        vec(-24.0 * s,  0.0 * s, 176.0 * s), // 9 Clavicle.R
+        vec(-57.0 * s,  1.0 * s, 174.0 * s), // 10 UpperArm.R
+        vec(-77.0 * s, -2.0 * s, 131.0 * s), // 11 Forearm.R
+        vec(-79.0 * s, -5.0 * s,  76.0 * s), // 12 MiniHand.R
+        vec( 31.0 * s,  0.0 * s, 104.0 * s), // 13 Thigh.L (mini.hpp C({31, 0, -40}))
+        vec( 36.0 * s, -1.0 * s,  64.0 * s), // 14 Shin.L
+        vec( 38.0 * s,  1.0 * s,  23.0 * s), // 15 Boot.L (outsole base = -23 -> z=0.000!)
+        vec(-31.0 * s,  0.0 * s, 104.0 * s), // 16 Thigh.R
+        vec(-36.0 * s, -1.0 * s,  64.0 * s), // 17 Shin.R
+        vec(-38.0 * s,  1.0 * s,  23.0 * s)  // 18 Boot.R
+    ]
+    let eulers: [V; 19] = [
+        pose.pelvis, pose.spine, pose.chest, pose.neck, pose.head,
+        pose.clavicle_l, pose.upper_arm_l, pose.forearm_l, pose.hand_l,
+        pose.clavicle_r, pose.upper_arm_r, pose.forearm_r, pose.hand_r,
+        pose.thigh_l, pose.shin_l, pose.boot_l,
+        pose.thigh_r, pose.shin_r, pose.boot_r
+    ]
+
+    let joints = [Joint {}; 19]
+    let dqs = [IntroDualQuat {}; 19]
+    for bi in 0u64..19u64 {
+        let eu = eulers[bi]
+        // Negate pitch & roll on downward-hanging limb chains (5..18) so +x = swing forward (-Y) and +y = swing Left (+X)!
+        let sgn = if bi >= 5 { -1.0f32 } else { 1.0f32 }
+        let loc_r = compose(euler(0.0, 0.0, rad(eu.z)), compose(euler(0.0, rad(eu.y * sgn), 0.0), euler(rad(eu.x * sgn), 0.0, 0.0)))
+        let par = parents[bi]
+        if par < 0 {
+            let p_pos = add(origins[bi], pose.pelvis_offset)
+            joints[bi] = Joint { origin: origins[bi], pos: p_pos, rotation: loc_r }
+        } else {
+            let pj = joints[par.to_u64()]
+            let w_pos = add(pj.pos, basis_mul(pj.rotation, sub(origins[bi], pj.origin)))
+            let w_rot = compose(pj.rotation, loc_r)
+            joints[bi] = Joint { origin: origins[bi], pos: w_pos, rotation: w_rot }
+        }
+        dqs[bi] = intro_joint_to_dq(joints[bi])
+    }
+    // Auto-ground canonical Oxford outsole bottoms (`z = -23*S`, heel `+32*S`, toe `-56*S`) cleanly to `z = 0.000`!
+    let rot_bl = compose(joints[GATCHI_BOOT_L].rotation, euler(0.0, 0.0, rad(7.0)))
+    let rot_br = compose(joints[GATCHI_BOOT_R].rotation, euler(0.0, 0.0, rad(-7.0)))
+    let bl_h = add(joints[GATCHI_BOOT_L].pos, basis_mul(rot_bl, vec(0.0,  32.0 * s, -23.0 * s))).z
+    let bl_t = add(joints[GATCHI_BOOT_L].pos, basis_mul(rot_bl, vec(0.0, -56.0 * s, -23.0 * s))).z
+    let br_h = add(joints[GATCHI_BOOT_R].pos, basis_mul(rot_br, vec(0.0,  32.0 * s, -23.0 * s))).z
+    let br_t = add(joints[GATCHI_BOOT_R].pos, basis_mul(rot_br, vec(0.0, -56.0 * s, -23.0 * s))).z
+    let min_sole = lo(lo(bl_h, bl_t), lo(br_h, br_t))
+    if absf(min_sole) > 0.0005 && pose.pelvis_offset.z <= 0.01 {
+        let lift = -min_sole
+        for bi in 0u64..19u64 {
+            joints[bi].pos.z += lift
+            dqs[bi] = intro_joint_to_dq(joints[bi])
+        }
+    }
+    GatchiSkel { joints, dqs }
+}
+
+// Exact 2-bone DQS point & normal evaluation on our 19-bone Guapagatchi skeleton!
+priv fn intro_gatchi_dqs_pt(sk: GatchiSkel, p: V, n: V, b0: u64, w0: f32, b1: u64, w1: f32) -> (V, V) {
+    if w1 <= 0.0001 || b0 == b1 {
+        let j = sk.joints[b0]
+        return (place(j, p), unit(basis_mul(j.rotation, n)))
+    }
+    let q0 = sk.dqs[b0]
+    let q1 = sk.dqs[b1]
+    let sgn = if (q0.rw * q1.rw + q0.rx * q1.rx + q0.ry * q1.ry + q0.rz * q1.rz) < 0.0 { -1.0f32 } else { 1.0f32 }
+    let s1 = w1 * sgn
+    let rw = q0.rw * w0 + q1.rw * s1
+    let rx = q0.rx * w0 + q1.rx * s1
+    let ry = q0.ry * w0 + q1.ry * s1
+    let rz = q0.rz * w0 + q1.rz * s1
+    let dw = q0.dw * w0 + q1.dw * s1
+    let dx = q0.dx * w0 + q1.dx * s1
+    let dy = q0.dy * w0 + q1.dy * s1
+    let dz = q0.dz * w0 + q1.dz * s1
+    let rlen = hi(1.0e-7, (rw * rw + rx * rx + ry * ry + rz * rz).sqrt())
+    let inv = 1.0 / rlen
+    rw *= inv; rx *= inv; ry *= inv; rz *= inv
+    dw *= inv; dx *= inv; dy *= inv; dz *= inv
+    let rd = rw * dw + rx * dx + ry * dy + rz * dz
+    dw -= rw * rd; dx -= rx * rd; dy -= ry * rd; dz -= rz * rd
+    let qv = vec(rx, ry, rz)
+    let dv = vec(dx, dy, dz)
+    let p_rot = add(p, scale(cross(qv, add(cross(qv, p), scale(p, rw))), 2.0))
+    let t_vec = scale(add(sub(scale(dv, rw), scale(qv, dw)), cross(qv, dv)), 2.0)
+    let n_rot = add(n, scale(cross(qv, add(cross(qv, n), scale(n, rw))), 2.0))
+    (add(p_rot, t_vec), unit(n_rot))
+}
+
+// Smooth 2-bone DQS torso weight assignment along `Pelvis(104) -> Spine(134) -> Chest(164) -> Neck(196)`!
+priv fn intro_gatchi_torso_dqs(sk: GatchiSkel, p: V) -> V {
+    let z = p.z / GATCHI_S
+    let (b0, w0, b1, w1) = if z <= 104.0 {
+        (GATCHI_PELVIS, 1.0f32, GATCHI_PELVIS, 0.0f32)
+    } else if z <= 134.0 {
+        let t = ease(104.0, 134.0, z)
+        (GATCHI_PELVIS, 1.0 - t, GATCHI_SPINE, t)
+    } else if z <= 164.0 {
+        let t = ease(134.0, 164.0, z)
+        (GATCHI_SPINE, 1.0 - t, GATCHI_CHEST, t)
+    } else if z <= 190.0 {
+        (GATCHI_CHEST, 1.0f32, GATCHI_CHEST, 0.0f32)
+    } else {
+        let t = ease(190.0, 208.0, z)
+        (GATCHI_CHEST, 1.0 - t, GATCHI_NECK, t)
+    }
+    let (dp, _) = intro_gatchi_dqs_pt(sk, p, vec(0.0, -1.0, 0.0), b0, w0, b1, w1)
+    dp
+}
+
+// Emit any parametric grid in canonical Z-up space with exact finite-difference smooth normals -> world Y-up space!
+priv fn intro_gatchi_emit_grid_auto(
+    mut dst: Mesh,
+    pts: [V],
+    cols_v: [V],
+    attrs: [V],
+    nu: u32,
+    nv: u32,
+    wrap_u: bool,
+    flip: bool,
+    pos: V,
+    rot_w: Basis,
+    sc: f32,
+    kind: u32
+) {
+    let base = dst.points.len().to_u32()
+    let stride = (nu + 1).to_u64()
+    let rows = (nv + 1).to_u64()
+    for j in 0u64..rows {
+        let jd = if j > 0 { j - 1 } else { j }
+        let ju = if j + 1 < rows { j + 1 } else { j }
+        for i in 0u64..stride {
+            let il = if i > 0 { i - 1 } else if wrap_u && stride > 2 { stride - 2 } else { i }
+            let ir = if i + 1 < stride { i + 1 } else if wrap_u && stride > 2 { 1 } else { i }
+            let k = j * stride + i
+            let du = sub(pts[j * stride + ir], pts[j * stride + il])
+            let dv = sub(pts[ju * stride + i], pts[jd * stride + i])
+            let cr = cross(du, dv)
+            let nz = if length(cr) > 1.0e-9 { unit(cr) } else { vec(0.0, -1.0, 0.0) }
+            if flip { nz = neg(nz) }
+            let wp = intro_zup_to_world(pts[k], pos, rot_w, sc)
+            let wn = unit(basis_mul(rot_w, vec(nz.x, nz.z, -nz.y)))
+            dst.points.push(Vertex { p: wp, n: wn, local: cols_v[k], attr: attrs[k] })
+        }
+    }
+    let st32 = nu + 1
+    for j in 0u32..nv {
+        for i in 0u32..nu {
+            let a = base + j * st32 + i
+            let b = a + 1
+            let c = a + st32 + 1
+            let d = a + st32
+            if flip {
+                mesh_face(mut dst, a, d, c, kind)
+                mesh_face(mut dst, c, b, a, kind)
+            } else {
+                mesh_face(mut dst, a, b, c, kind)
+                mesh_face(mut dst, c, d, a, kind)
+            }
+        }
+    }
+}
+
+// Canonical `mini.hpp` orb emitter directly in posed Z-up space!
+priv fn intro_gatchi_orb_posed(
+    mut dst: Mesh,
+    center: V, rads: V, loc_rot: Basis,
+    nu: u32, nv: u32, col: V, mat_id: u32,
+    pos: V, rot_w: Basis, sc: f32, kind: u32
+) {
+    let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+    let pts: Vec<V> = Vec.with_capacity(n_pts)
+    let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+    let attrs: Vec<V> = Vec.with_capacity(n_pts)
+    for j in 0u32..(nv + 1) {
+        let v = j.to_f32() / nv.to_f32()
+        let b = PI * (v - 0.5)
+        let cb = b.cos(); let sb = b.sin()
+        for i in 0u32..(nu + 1) {
+            let u = i.to_f32() / nu.to_f32()
+            let a = TAU * u
+            let q = vec(a.cos() * cb * rads.x, a.sin() * cb * rads.y, sb * rads.z)
+            pts.push(add(center, basis_mul(loc_rot, q)))
+            cols_v.push(col)
+            attrs.push(vec(u, v, mat_id.to_f32()))
+        }
+    }
+    intro_gatchi_emit_grid_auto(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(),
+                                nu, nv, true, false, pos, rot_w, sc, kind)
+}
+
+// Canonical `mini.hpp:42-65` Catmull-Rom + parallel-transport sweep frame generator!
+priv fn intro_gatchi_build_sweep(k: [GatchiSlice], n: u32, init_ref: V) -> Vec<GatchiSweep> {
+    let kn = k.len()
+    let steps = (n.to_u64() * (kn - 1))
+    let s: Vec<GatchiSweep> = Vec.filled(steps + 1, GatchiSweep {})
+    let nf = n.to_f32()
+    for j in 0u64..(steps + 1) {
+        let i_raw = j / n.to_u64()
+        let i = if i_raw > kn - 2 { kn - 2 } else { i_raw }
+        let f = j.to_f32() / nf - i.to_f32()
+        let ia = if i > 0 { i - 1 } else { 0 }
+        let ib = i
+        let ic = i + 1
+        let id = if i + 2 < kn { i + 2 } else { kn - 1 }
+        let a = k[ia]; let b = k[ib]; let c = k[ic]; let d = k[id]
+        let ef = ease(0.0, 1.0, f)
+        let k_cr = 0.5 * f * (1.0 - f)
+        let p = add(mix(b.p, c.p, ef), scale(sub(scale(sub(c.p, a.p), 1.0 - f), scale(sub(d.p, b.p), f)), k_cr))
+        let r_raw = mixf(b.r, c.r, ef) + k_cr * ((c.r - a.r) * (1.0 - f) - (d.r - b.r) * f)
+        s.items.set(j, GatchiSweep { p, a: V {}, b: V {}, r: hi(0.0001, r_raw) })
+    }
+    let ref_v = init_ref
+    for j in 0u64..(steps + 1) {
+        let j_prev = if j > 0 { j - 1 } else { 0 }
+        let j_next = if j < steps { j + 1 } else { steps }
+        let dv = sub(s[j_next].p, s[j_prev].p)
+        let d = if length(dv) > 1.0e-7 { unit(dv) } else { vec(0.0, 0.0, -1.0) }
+        let proj = sub(ref_v, scale(d, dot(ref_v, d)))
+        if length(proj) < 0.05 {
+            let alt = if absf(d.z) < 0.85 { vec(0.0, 0.0, 1.0) } else { vec(1.0, 0.0, 0.0) }
+            proj = sub(alt, scale(d, dot(alt, d)))
+        }
+        ref_v = unit(proj)
+        let sw = s[j]
+        sw.a = ref_v
+        sw.b = cross(d, ref_v)
+        s.items.set(j, sw)
+    }
+    s
+}
+
+// Canonical `mini.hpp` pipe emitter along posed Z-up path (for lapel welts, hip flaps, center seam & 3 Oxford laces!)
+priv fn intro_gatchi_pipe(
+    mut dst: Mesh,
+    path: [V], radius: f32, sides: u32, col: V, mat_id: u32,
+    pos: V, rot_w: Basis, sc: f32, kind: u32
+) {
+    let pn = path.len()
+    if pn < 2 { return }
+    let slices: Vec<GatchiSlice> = Vec.with_capacity(pn)
+    for i in 0u64..pn {
+        slices.push(GatchiSlice { p: path[i], r: radius })
+    }
+    let sw = intro_gatchi_build_sweep(slices.view_of(), 2, vec(0.0, -1.0, 0.0))
+    let nv = (sw.len() - 1).to_u32()
+    let n_pts = ((sides + 1) * (nv + 1)).to_u64()
+    let pts: Vec<V> = Vec.with_capacity(n_pts)
+    let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+    let attrs: Vec<V> = Vec.with_capacity(n_pts)
+    for j in 0u32..(nv + 1) {
+        let a = sw[j.to_u64()]
+        let v = j.to_f32() / nv.to_f32()
+        for i in 0u32..(sides + 1) {
+            let u = i.to_f32() / sides.to_f32()
+            let t = TAU * u
+            let dir = add(scale(a.a, t.cos()), scale(a.b, t.sin()))
+            pts.push(add(a.p, scale(dir, a.r)))
+            cols_v.push(col)
+            attrs.push(vec(u, v, mat_id.to_f32()))
+        }
+    }
+    intro_gatchi_emit_grid_auto(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(),
+                                sides, nv, true, false, pos, rot_w, sc, kind)
+}
+
+// Canonical `mini.hpp:248-257` + `ride.hpp:17-24` plush striped sleeve & trouser loft with authentic creases!
+priv fn intro_gatchi_sleeve_loft(
+    mut dst: Mesh,
+    slices: [GatchiSlice], cut: f32, cloth: V, taper_arm: bool,
+    pos: V, rot_w: Basis, sc: f32, kind: u32
+) {
+    let sides = 26u32
+    let n_sub = 4u32
+    let sw = intro_gatchi_build_sweep(slices, n_sub, vec(0.0, -1.0, 0.0))
+    let nv = (sw.len() - 1).to_u32()
+    let n_pts = ((sides + 1) * (nv + 1)).to_u64()
+    let pts: Vec<V> = Vec.with_capacity(n_pts)
+    let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+    let attrs: Vec<V> = Vec.with_capacity(n_pts)
+    for j in 0u32..(nv + 1) {
+        let a_sw = sw[j.to_u64()]
+        let v = j.to_f32() / nv.to_f32()
+        // Gentle `ride.hpp` sleeve taper while keeping canonical chunky chibi silhouette!
+        let r_scale = if taper_arm { 0.90 + 0.05 * ease(0.44, 0.89, v) } else { 1.0f32 }
+        let crease = 0.62 * bell((v - 0.49) / 0.16) + 0.23 * bell((v - 0.67) / 0.062)
+        for i in 0u32..(sides + 1) {
+            let u = i.to_f32() / sides.to_f32()
+            let ang = TAU * u
+            let fold = (58.0 * v + 2.7 * ang.sin()).sin() * crease
+            let col = scale(cloth, 1.0 + 0.22 * fold + 0.10 * (ang * 4.0 - 8.0 * v).cos())
+            let size = a_sw.r * r_scale * (1.0 + 0.068 * fold - 0.035 * (2.0 * ang).cos() + 0.015 * (6.0 * v + 3.0 * ang).sin())
+            let dir = add(scale(a_sw.a, ang.cos()), scale(a_sw.b, ang.sin()))
+            pts.push(add(a_sw.p, scale(dir, size)))
+            cols_v.push(col)
+            attrs.push(vec(cut * u, v * 0.18, MAT_STRIPE.to_f32()))
+        }
+    }
+    intro_gatchi_emit_grid_auto(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(),
+                                sides, nv, true, false, pos, rot_w, sc, kind)
+}
+
+// Canonical `mini.hpp:222-233` front blazer panel (Bib, Tie, Lapels, Collars) smoothly DQS-skinned to spine!
+priv fn intro_gatchi_panel_line(
+    mut dst: Mesh, sk: GatchiSkel,
+    mat_id: u32, col: V, rows: [V], steps: u32, over_off: f32,
+    pos: V, rot_w: Basis, sc: f32, kind: u32
+) {
+    let n_seg = (rows.len() - 1).to_u32()
+    let nu = 12u32
+    let nv = n_seg * steps
+    let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+    let pts: Vec<V> = Vec.with_capacity(n_pts)
+    let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+    let attrs: Vec<V> = Vec.with_capacity(n_pts)
+    let flip = rows[0].x > rows[0].y
+    for j in 0u32..(nv + 1) {
+        let vf = (j.to_f32() / nv.to_f32()) * n_seg.to_f32()
+        let idx = if vf.to_u64() >= rows.len() - 1 { rows.len() - 2 } else { vf.to_u64() }
+        let frac = vf - idx.to_f32()
+        let v1 = rows[idx]
+        let v2 = rows[idx + 1]
+        for i in 0u32..(nu + 1) {
+            let u = i.to_f32() / nu.to_f32()
+            let x = mixf(mixf(v1.x, v1.y, u), mixf(v2.x, v2.y, u), frac)
+            let z = mixf(v1.z, v2.z, frac)
+            let p_bind = gatchi_front_u(x, z, over_off + 1.56 * (PI * u).sin())
+            let p_posed = intro_gatchi_torso_dqs(sk, p_bind)
+            let shade = 0.74 + 0.25 * ease(0.0, 0.12, u) * ease(1.0, 0.88, u) + 0.18 * bell((u - 0.10) * 19.0)
+            pts.push(p_posed)
+            cols_v.push(scale(col, shade))
+            attrs.push(vec(u, j.to_f32() / nv.to_f32(), mat_id.to_f32()))
+        }
+    }
+    intro_gatchi_emit_grid_auto(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(),
+                                nu, nv, false, flip, pos, rot_w, sc, kind)
+}
+
+// Canonical `mini.hpp:274-280` cute chunky chibi hand mounted cleanly on wrist bone `bone`!
+priv fn intro_gatchi_emit_mini_hand(
+    mut dst: Mesh, sk: GatchiSkel, bone: u64, side: f32, mode: u32,
+    pos: V, rot_w: Basis, sc: f32, kind: u32
+) {
+    let skin = vec(0.245, 0.218, 0.212)
+    let j = sk.joints[bone]
+    let s = GATCHI_S
+    let w0 = j.origin
+    let sx = side // +1 = Left, -1 = Right
+
+    if mode == GATCHI_HAND_FIST {
+        // Plump clenched chibi fist (canonical `mini.hpp` proportions!)
+        let pc = place(j, add(w0, vec(0.0, 0.0, -12.0 * s)))
+        intro_gatchi_orb_posed(mut dst, pc, vec(17.5 * s, 17.0 * s, 19.0 * s), j.rotation, 14, 8, skin, MAT_SKIN, pos, rot_w, sc, kind)
+        let qs: [f32; 4] = [-1.5, -0.5, 0.5, 1.5]
+        for qi in 0u64..4u64 {
+            let q = qs[qi]
+            let fc = place(j, add(w0, vec(q * 6.2 * s, -11.5 * s, -16.0 * s)))
+            intro_gatchi_orb_posed(mut dst, fc, vec(4.8 * s, 9.0 * s, (9.5 - absf(q) * 1.0) * s), j.rotation, 10, 6, skin, MAT_SKIN, pos, rot_w, sc, kind)
+        }
+        let tc = place(j, add(w0, vec(-sx * 8.0 * s, -14.0 * s, -11.5 * s)))
+        intro_gatchi_orb_posed(mut dst, tc, vec(7.5 * s, 8.5 * s, 11.5 * s), j.rotation, 12, 6, skin, MAT_SKIN, pos, rot_w, sc, kind)
+    } else if mode == GATCHI_HAND_CHOP {
+        // Crisp chibi Sentai karate-chop blade hand
+        let pc = place(j, add(w0, vec(0.0, 0.0, -12.0 * s)))
+        intro_gatchi_orb_posed(mut dst, pc, vec(17.0 * s, 12.5 * s, 21.5 * s), j.rotation, 14, 8, skin, MAT_SKIN, pos, rot_w, sc, kind)
+        let qs: [f32; 4] = [-1.5, -0.5, 0.5, 1.5]
+        for qi in 0u64..4u64 {
+            let q = qs[qi]
+            let fc = place(j, add(w0, vec(q * 6.4 * s, -1.0 * s, -21.0 * s)))
+            intro_gatchi_orb_posed(mut dst, fc, vec(4.65 * s, 7.5 * s, (13.5 - absf(q) * 1.7) * s), j.rotation, 10, 6, skin, MAT_SKIN, pos, rot_w, sc, kind)
+        }
+        let tc = place(j, add(w0, vec(-sx * 10.5 * s, -8.0 * s, -11.0 * s)))
+        intro_gatchi_orb_posed(mut dst, tc, vec(6.5 * s, 7.8 * s, 11.5 * s), j.rotation, 12, 6, skin, MAT_SKIN, pos, rot_w, sc, kind)
+    } else {
+        // EXACT `mini.hpp:274-280` open chibi hand: Palm orb + 4 cute plump fingers + Thumb orb!
+        let pc = place(j, add(w0, vec(0.0, 0.0, -12.0 * s)))
+        intro_gatchi_orb_posed(mut dst, pc, vec(17.0 * s, 16.0 * s, 22.0 * s), j.rotation, 14, 8, skin, MAT_SKIN, pos, rot_w, sc, kind)
+        let qs: [f32; 4] = [-1.5, -0.5, 0.5, 1.5]
+        for qi in 0u64..4u64 {
+            let q = qs[qi]
+            let fc = place(j, add(w0, vec(q * 7.0 * s, -1.0 * s, -19.0 * s)))
+            intro_gatchi_orb_posed(mut dst, fc, vec(4.65 * s, 10.0 * s, (12.0 - absf(q) * 1.7) * s), j.rotation, 10, 6, skin, MAT_SKIN, pos, rot_w, sc, kind)
+        }
+        let tc = place(j, add(w0, vec(-sx * 8.5 * s, -12.0 * s, -10.5 * s)))
+        intro_gatchi_orb_posed(mut dst, tc, vec(7.0 * s, 9.0 * s, 12.0 * s), j.rotation, 12, 6, skin, MAT_SKIN, pos, rot_w, sc, kind)
+    }
+}
+
+// Canonical `mini.hpp:313-338` iconic 3-lace glossy Oxford shoe (Outsole + Welt + Vamp + 3 curved Lace tubes)!
+priv fn intro_gatchi_emit_oxford_layer(
+    mut dst: Mesh, ankle: V, foot_rot: Basis,
+    mat_id: u32, col: V, base_z: f32, top_z: f32, width: f32, deep: f32,
+    nu: u32, nv: u32, pos: V, rot_w: Basis, sc: f32, kind: u32
+) {
+    let s = GATCHI_S
+    let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+    let pts: Vec<V> = Vec.with_capacity(n_pts)
+    let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+    let attrs: Vec<V> = Vec.with_capacity(n_pts)
+    let is_leather = mat_id == MAT_LEATHER
+    for j in 0u32..(nv + 1) {
+        let v = j.to_f32() / nv.to_f32()
+        let b = PI * (v - 0.5)
+        let r = gatchi_spow(hi(0.0, b.cos()), 0.36)
+        let sb = gatchi_spow(b.sin(), 0.74)
+        for i in 0u32..(nu + 1) {
+            let u = i.to_f32() / nu.to_f32()
+            let a = TAU * u
+            let y = -r * gatchi_spow(a.cos(), 0.82)
+            let w = width * (1.0 - 0.147 * y - 0.14 * bell((y - 0.23) / 0.31))
+            let z = mixf(base_z, top_z, 0.5 + 0.5 * sb)
+            if is_leather {
+                z += 11.0 * ease(-0.7, 0.21, y) * ease(0.25, 0.9, v)
+            }
+            let p_loc = vec(r * w * gatchi_spow(a.sin(), 0.82) * s, (-12.0 + y * deep) * s, z * s)
+            pts.push(add(ankle, basis_mul(foot_rot, p_loc)))
+            cols_v.push(col)
+            attrs.push(vec(u, v, mat_id.to_f32()))
+        }
+    }
+    intro_gatchi_emit_grid_auto(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(),
+                                nu, nv, true, false, pos, rot_w, sc, kind)
+}
+
+priv fn intro_gatchi_emit_oxford(
+    mut dst: Mesh, ankle: V, foot_rot: Basis,
+    pos: V, rot_w: Basis, sc: f32, kind: u32
+) {
+    let s = GATCHI_S
+    intro_gatchi_emit_oxford_layer(mut dst, ankle, foot_rot, MAT_RUBBER,  srgb(0x1a1a1a), -23.0, -15.0, 27.0, 44.0, 24, 12, pos, rot_w, sc, kind)
+    intro_gatchi_emit_oxford_layer(mut dst, ankle, foot_rot, MAT_LEATHER, srgb(0x393034), -20.0, -12.0, 27.5, 44.5, 24, 12, pos, rot_w, sc, kind)
+    intro_gatchi_emit_oxford_layer(mut dst, ankle, foot_rot, MAT_LEATHER, srgb(0x241e21), -19.0,   6.0, 26.6, 43.5, 28, 16, pos, rot_w, sc, kind)
+    // 3 iconic curved shoelace tubes across the vamp (`mini.hpp:330-337`)!
+    let lace_col = srgb(0x171215)
+    for j in 0i32..3 {
+        let jf = j.to_f32()
+        let path: Vec<V> = Vec.with_capacity(11)
+        for i in -5i32..6 {
+            let a = i.to_f32() / 5.0
+            let lp = vec(14.0 * a * s, (-33.0 + 5.0 * jf - 2.0 * (1.0 - a * a)) * s, (8.6 + 1.56 * jf - 2.1 * a * a) * s)
+            path.push(add(ankle, basis_mul(foot_rot, lp)))
+        }
+        intro_gatchi_pipe(mut dst, path.view_of(), 1.1 * s, 8, lace_col, MAT_LEATHER, pos, rot_w, sc, kind)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// CANONICAL SYMMETRICAL `mini.hpp:72-200` HEAD BUILDER (Z-up normalized, S = 1/356)
+// Exact broad forehead, chubby porcelain cheeks, compact chin, inset mouth + lip,
+// symmetrical ears + silver studs, thick beveled black acetate glasses + diagonal
+// lens highlights + temples + bridge, 12 chunky sculpted cornrows + 6 animated
+// flaring beaded side braid tails! ZERO Flight tilt/smirk/cheek-speck artifacts!
+// -----------------------------------------------------------------------------
+
+priv fn gatchi_skull_u(lat: f32, lon: f32) -> V {
+    let t = gatchi_spow(lat.sin(), 0.87)
+    let a = gatchi_spow(hi(0.0, lat.cos()), 0.79)
+    let taper = 1.0 - 0.088 * ease(-0.38, -0.94, t)
+    vec(95.0 * a * gatchi_spow(lon.sin(), 0.88) * taper,
+        82.0 * a * gatchi_spow(-lon.cos(), 0.85) + 3.0 * t,
+        82.0 * t)
+}
+
+priv fn gatchi_shell_u(u_dir: V) -> V {
+    let zc = lo(1.0, hi(-1.0, u_dir.z))
+    gatchi_skull_u(zc.asin(), u_dir.x.atan2(-u_dir.y))
+}
+
+priv fn gatchi_rect_end(q: i32, f: f32, w: f32, h: f32, radius: f32) -> V {
+    let th = (q.to_f32() + f) * PI * 0.5
+    let cx = if q == 0 || q == 3 { w } else { -w }
+    let cz = if q < 2 { h } else { -h }
+    vec(cx + radius * th.cos(), 0.0, cz + radius * th.sin())
+}
+
+priv fn gatchi_rect_u(u: f32, w: f32, h: f32, radius: f32) -> V {
+    let a = u * 4.0
+    let qi = if a >= 3.0 { 3i32 } else if a >= 2.0 { 2i32 } else if a >= 1.0 { 1i32 } else { 0i32 }
+    let k = a - qi.to_f32()
+    if k <= 0.75 {
+        gatchi_rect_end(qi, k / 0.75, w, h, radius)
+    } else {
+        mix(gatchi_rect_end(qi, 1.0, w, h, radius), gatchi_rect_end((qi + 1) % 4, 0.0, w, h, radius), (k - 0.75) * 4.0)
+    }
+}
+
+// Local Z-up grid appender (stores canonical Z-up coordinates & normals directly into `head_mesh`)!
+priv fn gatchi_head_emit_grid(
+    mut dst: Mesh, pts: [V], cols_v: [V], attrs: [V],
+    nu: u32, nv: u32, wrap_u: bool, flip: bool
+) {
+    let base = dst.points.len().to_u32()
+    let stride = (nu + 1).to_u64()
+    let rows = (nv + 1).to_u64()
+    for j in 0u64..rows {
+        let jd = if j > 0 { j - 1 } else { j }
+        let ju = if j + 1 < rows { j + 1 } else { j }
+        for i in 0u64..stride {
+            let il = if i > 0 { i - 1 } else if wrap_u && stride > 2 { stride - 2 } else { i }
+            let ir = if i + 1 < stride { i + 1 } else if wrap_u && stride > 2 { 1 } else { i }
+            let k = j * stride + i
+            let du = sub(pts[j * stride + ir], pts[j * stride + il])
+            let dv = sub(pts[ju * stride + i], pts[jd * stride + i])
+            let cr = cross(du, dv)
+            let nz = if length(cr) > 1.0e-9 { unit(cr) } else { vec(0.0, -1.0, 0.0) }
+            if flip { nz = neg(nz) }
+            dst.points.push(Vertex { p: pts[k], n: nz, local: cols_v[k], attr: attrs[k] })
+        }
+    }
+    let st32 = nu + 1
+    for j in 0u32..nv {
+        for i in 0u32..nu {
+            let a = base + j * st32 + i
+            let b = a + 1
+            let c = a + st32 + 1
+            let d = a + st32
+            if flip {
+                mesh_face(mut dst, a, d, c, INTRO_KIND_CHAR)
+                mesh_face(mut dst, c, b, a, INTRO_KIND_CHAR)
+            } else {
+                mesh_face(mut dst, a, b, c, INTRO_KIND_CHAR)
+                mesh_face(mut dst, c, d, a, INTRO_KIND_CHAR)
+            }
+        }
+    }
+}
+
+priv fn gatchi_head_orb(mut dst: Mesh, c_u: V, rad_u: V, rot: Basis, nu: u32, nv: u32, col: V, mat_id: u32) {
+    let s = GATCHI_S
+    let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+    let pts: Vec<V> = Vec.with_capacity(n_pts)
+    let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+    let attrs: Vec<V> = Vec.with_capacity(n_pts)
+    for j in 0u32..(nv + 1) {
+        let v = j.to_f32() / nv.to_f32()
+        let b = PI * (v - 0.5)
+        let cb = b.cos(); let sb = b.sin()
+        for i in 0u32..(nu + 1) {
+            let u = i.to_f32() / nu.to_f32()
+            let a = TAU * u
+            let q = vec(a.cos() * cb * rad_u.x, a.sin() * cb * rad_u.y, sb * rad_u.z)
+            pts.push(scale(add(c_u, basis_mul(rot, q)), s))
+            cols_v.push(col)
+            attrs.push(vec(u, v, mat_id.to_f32()))
+        }
+    }
+    gatchi_head_emit_grid(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(), nu, nv, true, false)
+}
+
+priv fn gatchi_head_pipe(mut dst: Mesh, path_u: [V], rad_u: f32, sides: u32, col: V, mat_id: u32) {
+    let s = GATCHI_S
+    let pn = path_u.len()
+    let slices: Vec<GatchiSlice> = Vec.with_capacity(pn)
+    for i in 0u64..pn { slices.push(GatchiSlice { p: scale(path_u[i], s), r: rad_u * s }) }
+    let sw = intro_gatchi_build_sweep(slices.view_of(), 2, vec(0.0, 0.0, 1.0))
+    let nv = (sw.len() - 1).to_u32()
+    let n_pts = ((sides + 1) * (nv + 1)).to_u64()
+    let pts: Vec<V> = Vec.with_capacity(n_pts)
+    let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+    let attrs: Vec<V> = Vec.with_capacity(n_pts)
+    for j in 0u32..(nv + 1) {
+        let swj = sw[j.to_u64()]
+        let v = j.to_f32() / nv.to_f32()
+        for i in 0u32..(sides + 1) {
+            let u = i.to_f32() / sides.to_f32()
+            let t = TAU * u
+            let dir = add(scale(swj.a, t.cos()), scale(swj.b, t.sin()))
+            pts.push(add(swj.p, scale(dir, swj.r)))
+            cols_v.push(col)
+            attrs.push(vec(u, v, mat_id.to_f32()))
+        }
+    }
+    gatchi_head_emit_grid(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(), sides, nv, true, false)
+}
+
+priv fn gatchi_head_add_side_braid(mut dst: Mesh, p0: V, p1: V, p2: V, r0: f32, r1: f32) {
+    let segs = 9u32
+    let sides = 10u32
+    let n_pts = ((sides + 1) * (segs + 1)).to_u64()
+    let pts: Vec<V> = Vec.with_capacity(n_pts)
+    let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+    let attrs: Vec<V> = Vec.with_capacity(n_pts)
+    let dark = vec(0.011, 0.009, 0.011)
+    for j in 0u32..(segs + 1) {
+        let t = j.to_f32() / segs.to_f32()
+        let omt = 1.0 - t
+        let c = add(add(scale(p0, omt * omt), scale(p1, 2.0 * omt * t)), scale(p2, t * t))
+        let tan = unit(add(scale(sub(p1, p0), 2.0 * omt), scale(sub(p2, p1), 2.0 * t)))
+        let up = if absf(tan.z) < 0.85 { vec(0.0, 0.0, 1.0) } else { vec(0.0, 1.0, 0.0) }
+        let ax_a = unit(cross(up, tan))
+        let ax_b = cross(tan, ax_a)
+        let rad_b = mixf(r0, r1, t) * (1.0 + 0.14 * (t * PI * 7.0).sin())
+        for i in 0u32..(sides + 1) {
+            let u = i.to_f32() / sides.to_f32()
+            let ang = TAU * u
+            let dir = add(scale(ax_a, ang.cos()), scale(ax_b, ang.sin()))
+            pts.push(add(c, scale(dir, rad_b)))
+            cols_v.push(dark)
+            attrs.push(vec(u, 10.0 + t, HAIR.to_f32()))
+        }
+    }
+    gatchi_head_emit_grid(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(), sides, segs, true, false)
+    // Glossy dark rounded braid-end bead (`attr.y = 11.0`)
+    let bead_r = 0.020f32
+    let nu = 10u32; let nv = 6u32
+    let bn = ((nu + 1) * (nv + 1)).to_u64()
+    let bpts: Vec<V> = Vec.with_capacity(bn)
+    let bcols: Vec<V> = Vec.with_capacity(bn)
+    let battrs: Vec<V> = Vec.with_capacity(bn)
+    let bcol = vec(0.018, 0.016, 0.020)
+    for j in 0u32..(nv + 1) {
+        let v = j.to_f32() / nv.to_f32()
+        let b = PI * (v - 0.5)
+        let cb = b.cos(); let sb = b.sin()
+        for i in 0u32..(nu + 1) {
+            let u = i.to_f32() / nu.to_f32()
+            let a = TAU * u
+            bpts.push(add(p2, scale(vec(a.cos() * cb, a.sin() * cb, sb), bead_r)))
+            bcols.push(bcol)
+            battrs.push(vec(u, 11.0, HAIR.to_f32()))
+        }
+    }
+    gatchi_head_emit_grid(mut dst, bpts.view_of(), bcols.view_of(), battrs.view_of(), nu, nv, true, false)
+}
+
+fn intro_build_canonical_gatchi_head() -> Mesh {
+    let dst = mesh_new()
+    let s = GATCHI_S
+    let hc = vec(0.0, 0.0, 274.0)
+    let skin = vec(0.245, 0.218, 0.212)
+    let charcoal = srgb(0x1c181b)
+    let frame_col = srgb(0x181419)
+    let dark_hair = vec(0.012, 0.010, 0.012)
+    let root_col = srgb(0x575055)
+
+    // 1. Exact `mini.hpp:80-87` Porcelain Head Skull (silky smooth superellipsoid, dead-symmetrical!)
+    {
+        let nu = 60u32; let nv = 36u32
+        let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+        let pts: Vec<V> = Vec.with_capacity(n_pts)
+        let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+        let attrs: Vec<V> = Vec.with_capacity(n_pts)
+        for j in 0u32..(nv + 1) {
+            let v = j.to_f32() / nv.to_f32()
+            let lat = PI * (v - 0.5)
+            for i in 0u32..(nu + 1) {
+                let u = i.to_f32() / nu.to_f32()
+                let lon = TAU * (u - 0.5)
+                let p = gatchi_skull_u(lat, lon)
+                let root = ease(0.36, 0.70, p.z / 82.0 + ease(-40.0, 80.0, p.y) * 0.68 + 0.39 * absf(lon.sin()).pow(6.0))
+                let shd = ease(-25.0, -84.0, p.z) * 0.14
+                let c = mix(scale(skin, 1.0 - shd), root_col, root * 0.35)
+                pts.push(scale(add(hc, p), s))
+                cols_v.push(c)
+                attrs.push(vec(u, v, MAT_SKIN.to_f32()))
+            }
+        }
+        gatchi_head_emit_grid(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(), nu, nv, true, false)
+    }
+
+    // 2. Exact `mini.hpp:89-95` Cute Inset Mouth + Lit Lower Lip Edge!
+    {
+        let nu = 22u32; let nv = 10u32
+        let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+        let pts: Vec<V> = Vec.with_capacity(n_pts)
+        let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+        let attrs: Vec<V> = Vec.with_capacity(n_pts)
+        for j in 0u32..(nv + 1) {
+            let v = j.to_f32() / nv.to_f32()
+            let b = PI * (v - 0.5)
+            let r = gatchi_spow(hi(0.0, b.cos()), 0.55)
+            let sb = gatchi_spow(b.sin(), 0.70)
+            for i in 0u32..(nu + 1) {
+                let u = i.to_f32() / nu.to_f32()
+                let a = TAU * u
+                let p = vec(12.5 * r * gatchi_spow(a.cos(), 0.42),
+                            -79.6 + 1.95 * r * gatchi_spow(a.sin(), 0.65),
+                            -32.0 + 2.95 * sb)
+                pts.push(scale(add(hc, p), s))
+                cols_v.push(charcoal)
+                attrs.push(vec(u, v, INK.to_f32()))
+            }
+        }
+        gatchi_head_emit_grid(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(), nu, nv, true, false)
+        gatchi_head_pipe(mut dst, [
+            add(hc, vec(-9.0, -81.15, -32.6)),
+            add(hc, vec( 0.0, -81.30, -32.6)),
+            add(hc, vec( 9.0, -81.15, -32.6))
+        ], 0.82, 6, srgb(0x505050), LIP.to_u32())
+    }
+
+    // 3. Exact `mini.hpp:96-109` Symmetrical Ears + Concha + Tragus + Silver Stud Earrings!
+    let sides2: [f32; 2] = [-1.0, 1.0]
+    for si in 0u64..2u64 {
+        let sd = sides2[si]
+        let e = add(hc, vec(sd * 94.0, -8.0, -19.0))
+        let b = euler(rad(5.0), rad(sd * 18.0), rad(sd * 42.0))
+        gatchi_head_orb(mut dst, e, vec(14.0, 10.0, 20.0), b, 18, 9, skin, MAT_SKIN)
+        gatchi_head_orb(mut dst, add(e, basis_mul(b, vec(-sd * 6.0, -11.0, -1.0))), vec(3.0, 2.0, 5.0), b, 10, 6, skin, MAT_SKIN)
+        gatchi_head_orb(mut dst, add(e, basis_mul(b, vec(0.0, -8.0, -12.0))), vec(4.35, 2.5, 4.35), b, 12, 6, srgb(0xb5b5b5), METAL.to_u32())
+        gatchi_head_orb(mut dst, add(e, basis_mul(b, vec(0.0, -9.55, -12.0))), vec(3.16, 2.31, 3.15), b, 10, 6, srgb(0xd6e1f6), GLINT.to_u32())
+    }
+
+    // 4. Exact `mini.hpp:111-163` Iconic Thick Beveled Black Rectangular Shades + Diagonal Highlights + Temples + Bridge!
+    for si in 0u64..2u64 {
+        let sd = sides2[si]
+        let pivot = add(hc, vec(sd * 37.0, -82.0, 4.0))
+        let r_side = euler(0.0, 0.0, rad(sd * 10.0))
+        // Thick beveled black Acetate frame
+        {
+            let nu = 32u32; let nv = 12u32
+            let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+            let pts: Vec<V> = Vec.with_capacity(n_pts)
+            let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+            let attrs: Vec<V> = Vec.with_capacity(n_pts)
+            for j in 0u32..(nv + 1) {
+                let v = j.to_f32() / nv.to_f32()
+                let a = TAU * v
+                let rad_r = 6.5 + 3.6 * gatchi_spow(a.cos(), 0.55)
+                let py = -3.0 - 5.5 * gatchi_spow(a.sin(), 0.55)
+                for i in 0u32..(nu + 1) {
+                    let u = i.to_f32() / nu.to_f32()
+                    let rp = gatchi_rect_u(u, 24.0, 13.5, rad_r)
+                    let p = add(pivot, basis_mul(r_side, vec(rp.x, py, rp.z)))
+                    pts.push(scale(p, s))
+                    cols_v.push(scale(frame_col, 1.0 + 0.13 * (TAU * u).cos()))
+                    attrs.push(vec(u, v, MAT_LEATHER.to_f32()))
+                }
+            }
+            gatchi_head_emit_grid(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(), nu, nv, true, false)
+        }
+        // Smooth rectangular Looking Glass lens (`flip = true` exact `mini.hpp:139`!)
+        {
+            let nu = 36u32; let nv = 18u32
+            let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+            let pts: Vec<V> = Vec.with_capacity(n_pts)
+            let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+            let attrs: Vec<V> = Vec.with_capacity(n_pts)
+            for j in 0u32..(nv + 1) {
+                let v = j.to_f32() / nv.to_f32()
+                let a = (v - 0.5) * PI
+                let cs = gatchi_spow(hi(0.0, a.cos()), 0.39)
+                let py = -4.0 + 2.45 * gatchi_spow(a.sin(), 0.65)
+                for i in 0u32..(nu + 1) {
+                    let u = i.to_f32() / nu.to_f32()
+                    let rp = scale(gatchi_rect_u(u, 24.0, 13.5, 4.3), cs)
+                    let p_l = vec(rp.x, py, rp.z)
+                    let k = p_l.x - 0.86 * p_l.z
+                    let glint = 0.12 * bell((k + 4.0) / 7.0) + 0.17 * bell((k + 15.0) / 4.0) + 0.12 * bell((k - 19.0) / 3.0)
+                    let tint = mix(srgb(0xbab2ae), srgb(0xe5d9c5), 0.5 + p_l.z * 0.024)
+                    pts.push(scale(add(pivot, basis_mul(r_side, p_l)), s))
+                    cols_v.push(add(tint, scale(vec(1.0, 0.89, 0.73), glint)))
+                    attrs.push(vec(u, v, EYE.to_f32()))
+                }
+            }
+            gatchi_head_emit_grid(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(), nu, nv, true, true)
+        }
+        // 4 crisp diagonal anime reflection bands across each lens (`attr.x = 7.0` tagged for sleek dark-shade glint!)
+        let bx0s: [f32; 4] = [-16.0, -10.0, -4.0, 16.0]
+        let bws: [f32; 4] = [3.0, 1.0, 7.0, 2.0]
+        for bi in 0u64..4u64 {
+            let x0 = bx0s[bi]; let bw = bws[bi]
+            let nu = 4u32; let nv = 8u32
+            let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+            let pts: Vec<V> = Vec.with_capacity(n_pts)
+            let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+            let attrs: Vec<V> = Vec.with_capacity(n_pts)
+            for j in 0u32..(nv + 1) {
+                let v = j.to_f32() / nv.to_f32()
+                let z = 26.0 * v - 13.0
+                for i in 0u32..(nu + 1) {
+                    let u = i.to_f32() / nu.to_f32()
+                    let x = lo(25.0, hi(-25.0, x0 + 0.82 * z + (u - 0.5) * bw))
+                    let f = hi(absf(x) / 28.0, absf(z) / 17.0)
+                    let p_l = vec(x, -6.9 + 1.0 * f.pow(6.0), z)
+                    let col_h = mix(srgb(0xd8d2ce), srgb(0xfff5e4), 0.45 + 0.50 * (u * PI).sin())
+                    pts.push(scale(add(pivot, basis_mul(r_side, p_l)), s))
+                    cols_v.push(col_h)
+                    attrs.push(vec(7.0, v, EYE.to_f32()))
+                }
+            }
+            gatchi_head_emit_grid(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(), nu, nv, false, false)
+        }
+        // Bright corner Hinge + sleek upswept Temple arm wrapping cleanly over each ear!
+        gatchi_head_orb(mut dst, add(pivot, basis_mul(r_side, vec(sd * 34.0, 0.0, 1.0))), vec(2.4, 4.7, 4.6), Basis {}, 10, 6, srgb(0x808080), METAL.to_u32())
+        let tm_sw = intro_gatchi_build_sweep([
+            GatchiSlice { p: scale(add(hc, vec(sd * 72.0, -77.0,   7.0)), s), r: 4.6 * s },
+            GatchiSlice { p: scale(add(hc, vec(sd * 90.0, -54.0,   6.0)), s), r: 4.6 * s },
+            GatchiSlice { p: scale(add(hc, vec(sd * 97.0, -31.0,   3.0)), s), r: 4.6 * s },
+            GatchiSlice { p: scale(add(hc, vec(sd * 99.0,  -5.0,   0.0)), s), r: 4.6 * s },
+            GatchiSlice { p: scale(add(hc, vec(sd * 97.0,  14.0,  -5.0)), s), r: 4.6 * s },
+            GatchiSlice { p: scale(add(hc, vec(sd * 94.0,  22.0, -11.0)), s), r: 4.6 * s }
+        ], 3, vec(0.0, 0.0, 1.0))
+        let tm_sides = 10u32
+        let tm_nv = (tm_sw.len() - 1).to_u32()
+        let tm_n = ((tm_sides + 1) * (tm_nv + 1)).to_u64()
+        let tm_pts: Vec<V> = Vec.with_capacity(tm_n)
+        let tm_cols: Vec<V> = Vec.with_capacity(tm_n)
+        let tm_attrs: Vec<V> = Vec.with_capacity(tm_n)
+        for j in 0u32..(tm_nv + 1) {
+            let swj = tm_sw[j.to_u64()]
+            let v = j.to_f32() / tm_nv.to_f32()
+            for i in 0u32..(tm_sides + 1) {
+                let u = i.to_f32() / tm_sides.to_f32()
+                let t = TAU * u
+                let d = add(scale(swj.a, t.cos()), scale(swj.b, t.sin()))
+                let shft = add(scale(d, 0.57), vec(0.0, 0.0, 0.56 * d.z))
+                tm_pts.push(add(swj.p, scale(shft, swj.r * (1.0 - 0.41 * v))))
+                tm_cols.push(frame_col)
+                tm_attrs.push(vec(u, v, MAT_LEATHER.to_f32()))
+            }
+        }
+        gatchi_head_emit_grid(mut dst, tm_pts.view_of(), tm_cols.view_of(), tm_attrs.view_of(), tm_sides, tm_nv, true, false)
+    }
+    // Thick glasses Bridge pipe
+    gatchi_head_pipe(mut dst, [
+        add(hc, vec(-10.0, -90.0, 4.0)),
+        add(hc, vec(  0.0, -91.0, 6.0)),
+        add(hc, vec( 10.0, -90.0, 4.0))
+    ], 4.75, 12, frame_col, MAT_LEATHER)
+
+    // 5. Exact `mini.hpp:164-200` 12 Chunky Sculpted Cornrow Scalp Ribbons + Clean Back Braid Tails!
+    for row in 0i32..12 {
+        let side = (row.to_f32() - 5.5) / 5.5
+        let edge = absf(side)
+        let x = 0.954 * side
+        let begin_a = 0.524 - 0.094 * edge - 0.24 * edge.pow(7.0)
+        let end_a = 3.95 + 0.17 * edge
+        let slices: Vec<GatchiSlice> = Vec.with_capacity(44)
+        for i in 0i32..31 {
+            let u = i.to_f32() / 30.0
+            let a = mixf(begin_a, end_a, u)
+            let q = x * (1.0 - 0.53 * ease(2.17, 4.14, a))
+            let d = hi(0.0001, 1.0 - q * q).sqrt()
+            let p_raw = gatchi_shell_u(vec(q, -d * a.cos(), d * a.sin()))
+            let p = add(p_raw, scale(unit(p_raw), 2.8))
+            // Plump 1.40x canonical cornrow width sitting proudly over forehead & crown (matching ORIG & V5!)
+            let w = (8.6 - 1.05 * edge) * mixf(0.62, 1.0, ease(0.0, 0.065, u)) * (1.0 - 0.30 * ease(0.67, 1.0, u))
+            slices.push(GatchiSlice { p: scale(add(hc, p), s), r: w * s })
+        }
+        let tail_p = slices[slices.len() - 1].p
+        for k in 1i32..7 {
+            let t = k.to_f32() / 6.0
+            // Clean backward-hanging canonical neutral tails (`+3*t` behind head, ZERO cheek poking!)
+            let d_off = scale(vec(4.0 * side * t, 4.0 * t, -t * (29.0 + 7.0 * edge)), s)
+            let r_t = (5.0 - 0.75 * edge) * (1.0 - 0.52 * t.pow(6.0)) * s
+            slices.push(GatchiSlice { p: add(tail_p, d_off), r: r_t })
+        }
+        let tip_p = slices[slices.len() - 1].p
+        let sw = intro_gatchi_build_sweep(slices.view_of(), 2, vec(1.0, 0.0, 0.0))
+        let c_sides = 12u32
+        let c_nv = (sw.len() - 1).to_u32()
+        let c_n = ((c_sides + 1) * (c_nv + 1)).to_u64()
+        let c_pts: Vec<V> = Vec.with_capacity(c_n)
+        let c_cols: Vec<V> = Vec.with_capacity(c_n)
+        let c_attrs: Vec<V> = Vec.with_capacity(c_n)
+        for j in 0u32..(c_nv + 1) {
+            let swj = sw[j.to_u64()]
+            let v = j.to_f32() / c_nv.to_f32()
+            for i in 0u32..(c_sides + 1) {
+                let u = i.to_f32() / c_sides.to_f32()
+                let t = TAU * u
+                let side_a = t.sin()
+                let cross_a = t.cos()
+                let phase = TAU * (v * mixf(32.0, 21.0, edge * edge) + 0.69 * absf(cross_a) + 0.20 * ease(-0.26, 0.26, cross_a))
+                let bump = phase.sin()
+                let ripples = 0.84 + 0.14 * bump + 0.042 * (phase * 2.0 + 1.4).cos()
+                let n_dir = add(scale(swj.a, cross_a), scale(swj.b, side_a))
+                c_pts.push(add(swj.p, scale(n_dir, swj.r * (ripples + 0.18 * absf(side_a)))))
+                let gleam = bell((absf(cross_a) - 0.44) / 0.35) * bell((bump - 0.78) / 0.36)
+                c_cols.push(mix(scale(dark_hair, 1.12 + 0.55 * bump + 0.18 * side_a), srgb(0x4a4444), 0.55 * gleam))
+                c_attrs.push(vec(u, v, HAIR.to_f32()))
+            }
+        }
+        gatchi_head_emit_grid(mut dst, c_pts.view_of(), c_cols.view_of(), c_attrs.view_of(), c_sides, c_nv, true, false)
+        gatchi_head_orb(mut dst, scale(tip_p, 356.0), vec(2.4, 2.4, 2.4), Basis {}, 8, 5, dark_hair, HAIR.to_u32())
+    }
+
+    // 6. Symmetrical 6 Animated Flaring Beaded Side Braid Tails behind both ears (`attr.y = 10..11`)!
+    for si in 0u64..2u64 {
+        let sd = sides2[si]
+        gatchi_head_add_side_braid(mut dst,
+            vec(sd * 0.205, 0.072, 0.778),
+            vec(sd * 0.300, 0.060, 0.742),
+            vec(sd * 0.365, 0.042, 0.702), 0.022, 0.016)
+        gatchi_head_add_side_braid(mut dst,
+            vec(sd * 0.196, 0.092, 0.744),
+            vec(sd * 0.285, 0.080, 0.704),
+            vec(sd * 0.344, 0.060, 0.666), 0.022, 0.0155)
+        gatchi_head_add_side_braid(mut dst,
+            vec(sd * 0.180, 0.110, 0.712),
+            vec(sd * 0.254, 0.098, 0.676),
+            vec(sd * 0.305, 0.078, 0.646), 0.021, 0.015)
+    }
+    dst
+}
+
+// Returns exact world-space glasses bridge position of the canonical rigged Guapagatchi (for 2F & 4A lock!)
+fn intro_gatchi_rigged_glasses_center(
+    pose: GatchiPose, pos: V, yaw_deg: f32, pitch_deg: f32, roll_deg: f32, target_height: f32
+) -> V {
+    let sk = intro_gatchi_eval_skel(pose)
+    let rot_w = euler(rad(pitch_deg), rad(yaw_deg), rad(roll_deg))
+    let p_z = place(sk.joints[GATCHI_HEAD], vec(0.0, -0.228, 0.748))
+    intro_zup_to_world(p_z, pos, rot_w, target_height)
+}
+
+// FULL 19-BONE ARTICULATED CANONICAL `mini.hpp` + `ride.hpp` GUAPAGATCHI APPENDER:
+// Exact chunky-cute designer-chibi Blazer, Bib, Tie, Knot, Lapels, Collars, Welts, Flaps, Button, Seam,
+// Swept Plush Pinstripe Sleeves, White Cuffs, Cute Chibi Hands, Swept Plush Trousers & 3-Lace Oxford Shoes!
+fn intro_add_gatchi_rigged(
+    mut dst: Mesh,
+    assets: IntroAssets,
+    pose: GatchiPose,
+    pos: V,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
+    target_height: f32,
+    kind: u32
+) {
+    let sk = intro_gatchi_eval_skel(pose)
+    let rot_w = euler(rad(pitch_deg), rad(yaw_deg), rad(roll_deg))
+    let sc = target_height
+    let s = GATCHI_S
+    let skin_col = vec(0.245, 0.218, 0.212)
+    let cloth = srgb(0x39353a)
+    let lapel_col = srgb(0x3d393e)
+    let white = srgb(0xe8dccc)
+    let charcoal = srgb(0x1c181b)
+    let welt_dark = srgb(0x201d22)
+
+    // -------------------------------------------------------------------------
+    // A. CANONICAL `mini.hpp:212-247` CHUNKY CHIBI BLAZER + SHIRT BIB + TIE + LAPELS + COLLARS + SEAT
+    // -------------------------------------------------------------------------
+    {
+        // Neck orb smoothly mounted on Neck bone (zero gap during head tilts!)
+        let j_nk = sk.joints[GATCHI_NECK]
+        let nk_c = place(j_nk, vec(0.0, 0.0, (144.0 + 55.0) * s))
+        intro_gatchi_orb_posed(mut dst, nk_c, vec(26.0 * s, 26.0 * s, 25.0 * s), j_nk.rotation, 16, 8, skin_col, MAT_SKIN, pos, rot_w, sc, kind)
+
+        // Plush Seat orb on Pelvis bone (watertight cute hem even in 3E upside-down headplant!)
+        let j_pl = sk.joints[GATCHI_PELVIS]
+        let seat_c = place(j_pl, vec(0.0, 0.0, (144.0 - 48.0) * s))
+        intro_gatchi_orb_posed(mut dst, seat_c, vec(59.0 * s, 38.0 * s, 26.0 * s), j_pl.rotation, 22, 11, cloth, MAT_CLOTH, pos, rot_w, sc, kind)
+
+        // Main Blazer (`64 × 28` grid, exact `mini.hpp:214-221` width/thick curves & 37 pinstripes!)
+        let nu = 64u32
+        let nv = 28u32
+        let n_pts = ((nu + 1) * (nv + 1)).to_u64()
+        let pts: Vec<V> = Vec.with_capacity(n_pts)
+        let cols_v: Vec<V> = Vec.with_capacity(n_pts)
+        let attrs: Vec<V> = Vec.with_capacity(n_pts)
+        for j in 0u32..(nv + 1) {
+            let v = j.to_f32() / nv.to_f32()
+            let z = mixf(-56.0, 64.0, v)
+            let w = gatchi_width(z)
+            let th = gatchi_thick(z)
+            let shade = 0.84 + 0.16 * ease(-57.0, -46.0, z)
+            for i in 0u32..(nu + 1) {
+                let u = i.to_f32() / nu.to_f32()
+                let a = (u - 0.5) * TAU
+                let x = w * a.sin()
+                let vent = 2.4 * ease(-14.0, -47.0, z) * bell(x / 6.0) * ease(1.0, 0.4, absf(a))
+                let z_p = z + 5.0 * ease(-13.0, -40.0, z) * bell(x / 11.0) * ease(1.0, 0.4, absf(a))
+                let p_bind = vec(x * s, (-th * a.cos() + vent) * s, (144.0 + z_p) * s)
+                pts.push(intro_gatchi_torso_dqs(sk, p_bind))
+                cols_v.push(scale(cloth, shade))
+                attrs.push(vec(u * 37.0, z * s * 0.38, MAT_STRIPE.to_f32()))
+            }
+        }
+        intro_gatchi_emit_grid_auto(mut dst, pts.view_of(), cols_v.view_of(), attrs.view_of(),
+                                    nu, nv, true, false, pos, rot_w, sc, kind)
+
+        // Exact `mini.hpp:234-246` Shirt Bib, Tie, Knot, Lapels, Collars (offset 4.15!), Lapel Welts, Hip Flaps, Button & Seam!
+        intro_gatchi_panel_line(mut dst, sk, MAT_SHIRT, white, [
+            vec(-1.0, 1.0, -21.0), vec(-11.0, 11.0, 1.0), vec(-22.0, 22.0, 29.0),
+            vec(-25.0, 25.0, 43.0), vec(-21.0, 21.0, 55.0), vec(-9.0, 9.0, 58.0)
+        ], 4, 1.1, pos, rot_w, sc, kind)
+
+        intro_gatchi_panel_line(mut dst, sk, MAT_TIE, charcoal, [
+            vec(-1.0, 1.0, -18.0), vec(-9.0, 9.0, 8.0), vec(-6.0, 6.0, 24.0), vec(-4.0, 4.0, 35.0)
+        ], 5, 3.7, pos, rot_w, sc, kind)
+
+        let knot_c = intro_gatchi_torso_dqs(sk, gatchi_front_u(0.0, 33.0, 6.0))
+        intro_gatchi_orb_posed(mut dst, knot_c, vec(8.0 * s, 5.6 * s, 8.3 * s), sk.joints[GATCHI_CHEST].rotation, 14, 7, charcoal, MAT_TIE, pos, rot_w, sc, kind)
+
+        let sides_s: [f32; 2] = [-1.0, 1.0]
+        for si in 0u64..2u64 {
+            let sd = sides_s[si]
+            intro_gatchi_panel_line(mut dst, sk, MAT_CLOTH, lapel_col, [
+                vec(sd * 0.4, sd * 1.1, -20.0), vec(sd * 11.0, sd * 24.0, 2.0),
+                vec(sd * 19.0, sd * 41.0, 24.0), vec(sd * 21.0, sd * 34.0, 30.0),
+                vec(sd * 22.0, sd * 40.0, 31.0), vec(sd * 26.0, sd * 39.0, 42.0),
+                vec(sd * 21.0, sd * 27.0, 55.0)
+            ], 3, 4.15, pos, rot_w, sc, kind)
+
+            intro_gatchi_panel_line(mut dst, sk, MAT_SHIRT, white, [
+                vec(sd * 17.0, sd * 17.6, 22.0), vec(sd * 6.0, sd * 21.0, 34.0),
+                vec(sd * 2.0, sd * 23.0, 41.0), vec(sd * 22.0, sd * 24.0, 54.0)
+            ], 3, 4.15, pos, rot_w, sc, kind)
+
+            intro_gatchi_pipe(mut dst, [
+                intro_gatchi_torso_dqs(sk, gatchi_front_u( 1.0 * sd, -19.0, 4.8)),
+                intro_gatchi_torso_dqs(sk, gatchi_front_u(11.0 * sd,   2.0, 4.8)),
+                intro_gatchi_torso_dqs(sk, gatchi_front_u(19.0 * sd,  24.0, 4.8)),
+                intro_gatchi_torso_dqs(sk, gatchi_front_u(22.0 * sd,  31.0, 4.8)),
+                intro_gatchi_torso_dqs(sk, gatchi_front_u(26.0 * sd,  42.0, 4.8))
+            ], 0.65 * s, 6, welt_dark, MAT_CLOTH, pos, rot_w, sc, kind)
+
+            let hf_path: Vec<V> = Vec.with_capacity(9)
+            for hi_i in 0i32..9 {
+                let x_hf = sd * (33.0 + 2.875 * hi_i.to_f32())
+                hf_path.push(intro_gatchi_torso_dqs(sk, gatchi_front_u(x_hf, -29.0, 1.0)))
+            }
+            intro_gatchi_pipe(mut dst, hf_path.view_of(), 1.8 * s, 6, lapel_col, MAT_CLOTH, pos, rot_w, sc, kind)
+        }
+        let btn_c = intro_gatchi_torso_dqs(sk, gatchi_front_u(0.0, -24.0, 2.5))
+        intro_gatchi_orb_posed(mut dst, btn_c, vec(3.3 * s, 1.7 * s, 3.3 * s), sk.joints[GATCHI_SPINE].rotation, 10, 6, charcoal, MAT_BUTTON, pos, rot_w, sc, kind)
+
+        intro_gatchi_pipe(mut dst, [
+            intro_gatchi_torso_dqs(sk, gatchi_front_u(0.0, -22.0, 2.0)),
+            intro_gatchi_torso_dqs(sk, gatchi_front_u(0.0, -30.0, 1.0)),
+            intro_gatchi_torso_dqs(sk, gatchi_front_u(0.0, -50.0, 0.0))
+        ], 0.63 * s, 6, charcoal, MAT_CLOTH, pos, rot_w, sc, kind)
+    }
+
+    // -------------------------------------------------------------------------
+    // B. CANONICAL `ride.hpp:10-28` + `mini.hpp:258-280` SWEPT CHUNKY SLEEVES + CUFFS + CHIBI HANDS
+    // -------------------------------------------------------------------------
+    for side_i in 0u64..2u64 {
+        let sx = if side_i == 0 { 1.0f32 } else { -1.0f32 }
+        let b_ua = if side_i == 0 { GATCHI_UARM_L } else { GATCHI_UARM_R }
+        let b_fa = if side_i == 0 { GATCHI_FARM_L } else { GATCHI_FARM_R }
+        let b_ha = if side_i == 0 { GATCHI_HAND_L } else { GATCHI_HAND_R }
+        let h_mode = if side_i == 0 { pose.hand_l_mode } else { pose.hand_r_mode }
+
+        let sh = sk.joints[b_ua].pos
+        let el = sk.joints[b_fa].pos
+        let w = sk.joints[b_ha].pos
+        let u_se = unit(sub(el, sh))
+        let ax = unit(sub(w, el))
+        let end = sub(w, scale(ax, 10.0 * s))
+
+        intro_gatchi_sleeve_loft(mut dst, [
+            GatchiSlice { p: sub(sh, scale(u_se, 21.0 * s)), r:  0.8 * s },
+            GatchiSlice { p: sub(sh, scale(u_se, 14.0 * s)), r: 19.0 * s },
+            GatchiSlice { p: sh,                             r: 28.0 * s },
+            GatchiSlice { p: mix(sh, el, 0.55),              r: 28.0 * s },
+            GatchiSlice { p: el,                             r: 25.4 * s },
+            GatchiSlice { p: mix(el, end, 0.46),             r: 24.4 * s },
+            GatchiSlice { p: sub(end, scale(ax, 5.0 * s)),   r: 25.5 * s },
+            GatchiSlice { p: end,                            r: 26.3 * s },
+            GatchiSlice { p: add(end, scale(ax, 0.95 * s)),  r: 22.0 * s },
+            GatchiSlice { p: add(end, scale(ax, 1.80 * s)),  r:  0.1 * s }
+        ], 20.0, cloth, true, pos, rot_w, sc, kind)
+
+        // Crisp canonical white shirt cuff (`ride.hpp:25-27`)!
+        let cf_sw = intro_gatchi_build_sweep([
+            GatchiSlice { p: sub(end, scale(ax, 8.0 * s)), r: 19.0 * 0.88 * s },
+            GatchiSlice { p: end,                          r: 21.0 * 0.88 * s },
+            GatchiSlice { p: sub(w, scale(ax, 3.0 * s)),   r: 20.0 * 0.88 * s },
+            GatchiSlice { p: sub(w, scale(ax, 1.6 * s)),   r: 19.0 * 0.88 * s },
+            GatchiSlice { p: w,                            r:  1.0 * 0.88 * s }
+        ], 2, vec(0.0, -1.0, 0.0))
+        let cf_sides = 22u32
+        let cf_nv = (cf_sw.len() - 1).to_u32()
+        let cf_n = ((cf_sides + 1) * (cf_nv + 1)).to_u64()
+        let cf_pts: Vec<V> = Vec.with_capacity(cf_n)
+        let cf_cols: Vec<V> = Vec.with_capacity(cf_n)
+        let cf_attrs: Vec<V> = Vec.with_capacity(cf_n)
+        for j in 0u32..(cf_nv + 1) {
+            let swj = cf_sw[j.to_u64()]
+            let v = j.to_f32() / cf_nv.to_f32()
+            let shd = 0.66 + 0.34 * ease(0.13, 0.67, v)
+            for i in 0u32..(cf_sides + 1) {
+                let u = i.to_f32() / cf_sides.to_f32()
+                let t = TAU * u
+                let dir = add(scale(swj.a, t.cos()), scale(swj.b, t.sin()))
+                cf_pts.push(add(swj.p, scale(dir, swj.r)))
+                cf_cols.push(scale(white, shd))
+                cf_attrs.push(vec(u, v, MAT_SHIRT.to_f32()))
+            }
+        }
+        intro_gatchi_emit_grid_auto(mut dst, cf_pts.view_of(), cf_cols.view_of(), cf_attrs.view_of(),
+                                    cf_sides, cf_nv, true, false, pos, rot_w, sc, kind)
+
+        // Cute chunky chibi hand mounted cleanly inside cuff!
+        intro_gatchi_emit_mini_hand(mut dst, sk, b_ha, sx, h_mode, pos, rot_w, sc, kind)
+    }
+
+    // -------------------------------------------------------------------------
+    // C. CANONICAL `ride.hpp:29-35` + `mini.hpp:313-359` SWEPT CHUNKY TROUSERS + 3-LACE OXFORDS
+    // -------------------------------------------------------------------------
+    for side_i in 0u64..2u64 {
+        let sx = if side_i == 0 { 1.0f32 } else { -1.0f32 }
+        let b_th = if side_i == 0 { GATCHI_THIGH_L } else { GATCHI_THIGH_R }
+        let b_sh = if side_i == 0 { GATCHI_SHIN_L } else { GATCHI_SHIN_R }
+        let b_bt = if side_i == 0 { GATCHI_BOOT_L } else { GATCHI_BOOT_R }
+
+        let hip = sk.joints[b_th].pos
+        let knee = sk.joints[b_sh].pos
+        let ankle = sk.joints[b_bt].pos
+        let u_hk = unit(sub(knee, hip))
+        let ax = unit(sub(ankle, knee))
+        let hem = sub(ankle, scale(ax, 2.0 * s))
+
+        intro_gatchi_sleeve_loft(mut dst, [
+            GatchiSlice { p: sub(hip, scale(u_hk, 17.0 * s)), r: 14.0 * s },
+            GatchiSlice { p: hip,                             r: 29.0 * s },
+            GatchiSlice { p: mix(hip, knee, 0.54),            r: 32.0 * s },
+            GatchiSlice { p: knee,                            r: 33.0 * s },
+            GatchiSlice { p: mix(knee, ankle, 0.38),          r: 30.0 * s },
+            GatchiSlice { p: sub(ankle, scale(ax, 10.0 * s)), r: 29.0 * s },
+            GatchiSlice { p: hem,                             r: 30.0 * s },
+            GatchiSlice { p: add(hem, scale(ax, 1.0 * s)),    r: 27.0 * s },
+            GatchiSlice { p: hem,                             r:  4.0 * s }
+        ], 24.0, cloth, false, pos, rot_w, sc, kind)
+
+        // Iconic canonical 3-lace glossy Oxford shoe rigidly mounted on `Boot.L/R`!
+        let foot_rot = compose(sk.joints[b_bt].rotation, euler(0.0, 0.0, rad(7.0 * sx)))
+        intro_gatchi_emit_oxford(mut dst, ankle, foot_rot, pos, rot_w, sc, kind)
+    }
+
+    // -------------------------------------------------------------------------
+    // D. CANONICAL FULL 1.00x SMOOTH ROUND LAPLACIAN HEAD + 12 THICK CORNROWS +
+    //    6 ANIMATED SWAYING BEADED SIDE BRAID TAILS + THICK BLACK GLASSES RIMS & LENSES!
+    // -------------------------------------------------------------------------
+    let h_src = assets.guapagatchi.head_mesh
+    let j_head = sk.joints[GATCHI_HEAD]
+    let h_base = dst.points.len().to_u32()
+    let ph = pose.braid_phase
+    for v in h_src.points {
+        let p_loc = v.p
+        let n_loc = v.n
+        let col = v.local
+        let attr = v.attr
+        let k = (attr.z + 0.5).to_i32()
+        // Animate the 6 chunky beaded side braid tails smoothly with `pose.braid_phase`!
+        if attr.y >= 9.5 && attr.y <= 11.5 {
+            let tail_t = sat(attr.y - 10.0)
+            let sgn = if p_loc.x >= 0.0 { 1.0f32 } else { -1.0f32 }
+            let sw = tail_t * tail_t * 0.028 * (ph + p_loc.x * 16.0).sin()
+            let flare = tail_t * 0.016 * (0.5 + 0.5 * (ph * 0.7).cos())
+            p_loc = vec(p_loc.x + sgn * flare, p_loc.y + sw * 0.45, p_loc.z + sw * 0.90)
+        }
+        // Glasses lens & diagonal highlight styling: mirror-smooth white shades OR sleek glossy sunglasses!
+        if k == EYE || k == IRIS {
+            let is_hl = attr.x > 6.5
+            n_loc = unit(vec(n_loc.x * 0.16, -0.985, n_loc.z * 0.16))
+            if pose.sunglasses {
+                col = if is_hl { vec(0.055, 0.060, 0.078) } else { vec(0.012, 0.013, 0.019) }
+                attr = vec(attr.x, attr.y, MAT_LEATHER.to_f32())
+            } else {
+                let gl = 1.0 + pose.lens_glow * 2.2
+                col = if is_hl { vec(1.00 * gl, 0.99 * gl, 0.96 * gl) } else { vec(0.92 * gl, 0.94 * gl, 0.97 * gl) }
+                attr = vec(attr.x, attr.y, if pose.lens_glow > 0.1 { GLINT.to_f32() } else { MAT_EYE.to_f32() })
+            }
+        }
+        let p_z = place(j_head, p_loc)
+        let n_z = unit(basis_mul(j_head.rotation, n_loc))
+        let wp = intro_zup_to_world(p_z, pos, rot_w, sc)
+        let wn = unit(basis_mul(rot_w, vec(n_z.x, n_z.z, -n_z.y)))
+        dst.points.push(Vertex { p: wp, n: wn, local: col, attr })
+    }
+    for f in h_src.faces {
+        dst.faces.push(Face { a: h_base + f.a, b: h_base + f.b, c: h_base + f.c, kind })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. PURE-BLOOD FURNITURE & PROP OBB/SPHERE MESH COLLIDERS + SLEEVE-CUFF LOCK
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+struct IntroObbCollider {
+    center: V = V {},
+    rot: Basis = Basis {},
+    half: V = V {},
+    bevel: f32 = 0.0
+}
+
+struct FurnitureColliders {
+    chair_backrest: IntroObbCollider = IntroObbCollider {},
+    chair_seat: IntroObbCollider = IntroObbCollider {},
+    chair_arm_l: IntroObbCollider = IntroObbCollider {},
+    chair_arm_r: IntroObbCollider = IntroObbCollider {},
+    desk_top: IntroObbCollider = IntroObbCollider {},
+    desk_body: IntroObbCollider = IntroObbCollider {},
+    phone_base: IntroObbCollider = IntroObbCollider {},
+    radio_box: IntroObbCollider = IntroObbCollider {},
+    crt_box: IntroObbCollider = IntroObbCollider {},
+    cabinet_box: IntroObbCollider = IntroObbCollider {},
+    globe_center: V = V {},
+    globe_radius: f32 = 0.0
+}
+
+// Exact rounded-OBB signed distance (`< 0` inside, `> 0` outside) + outward unit surface normal!
+fn intro_obb_sdf_normal(p: V, obb: IntroObbCollider) -> (f32, V) {
+    if obb.half.x <= 0.0001 || obb.half.y <= 0.0001 || obb.half.z <= 0.0001 {
+        return (1.0e6, vec(0.0, 1.0, 0.0))
+    }
+    let d = sub(p, obb.center)
+    let lx = dot(d, obb.rot.x)
+    let ly = dot(d, obb.rot.y)
+    let lz = dot(d, obb.rot.z)
+    let bx = hi(0.001, obb.half.x - obb.bevel)
+    let by = hi(0.001, obb.half.y - obb.bevel)
+    let bz = hi(0.001, obb.half.z - obb.bevel)
+    let qx = absf(lx) - bx
+    let qy = absf(ly) - by
+    let qz = absf(lz) - bz
+    let ox = hi(qx, 0.0); let oy = hi(qy, 0.0); let oz = hi(qz, 0.0)
+    let out_len = (ox * ox + oy * oy + oz * oz).sqrt()
+    let in_d = lo(hi(qx, hi(qy, qz)), 0.0)
+    let sdf = out_len + in_d - obb.bevel
+
+    let n_loc = V {}
+    if out_len > 1.0e-5 {
+        n_loc = vec(
+            (if lx >= 0.0 { 1.0 } else { -1.0 }) * ox / out_len,
+            (if ly >= 0.0 { 1.0 } else { -1.0 }) * oy / out_len,
+            (if lz >= 0.0 { 1.0 } else { -1.0 }) * oz / out_len
+        )
+    } else if qy >= qx && qy >= qz {
+        n_loc = vec(0.0, if ly >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+    } else if qz >= qx {
+        n_loc = vec(0.0, 0.0, if lz >= 0.0 { 1.0 } else { -1.0 })
+    } else {
+        n_loc = vec(if lx >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+    }
+    (sdf, unit(basis_mul(obb.rot, n_loc)))
+}
+
+// Exact Swivel Chair OBB colliders matching `intro_build_swivel_chair` millimeter-for-millimeter!
+fn intro_chair_colliders(
+    chair_pos: V, chair_yaw_deg: f32, chair_pitch_deg: f32, chair_roll_deg: f32, sc: f32
+) -> (IntroObbCollider, IntroObbCollider, IntroObbCollider, IntroObbCollider) {
+    let cr = euler(rad(chair_pitch_deg), rad(chair_yaw_deg), rad(chair_roll_deg))
+    let back_r = compose(cr, euler(rad(-9.0), 0.0, 0.0))
+    let seat = IntroObbCollider {
+        center: intro_xform(chair_pos, cr, vec(0.0, 0.486 * sc, 0.02 * sc)),
+        rot: cr, half: vec(0.326 * sc, 0.054 * sc, 0.248 * sc), bevel: 0.018 * sc
+    }
+    let backrest = IntroObbCollider {
+        center: intro_xform(chair_pos, cr, vec(0.0, 0.785 * sc, -0.205 * sc)),
+        rot: back_r, half: vec(0.328 * sc, 0.230 * sc, 0.060 * sc), bevel: 0.022 * sc
+    }
+    let arm_l = IntroObbCollider {
+        center: intro_xform(chair_pos, cr, vec(-0.350 * sc, 0.670 * sc, 0.015 * sc)),
+        rot: cr, half: vec(0.028 * sc, 0.018 * sc, 0.155 * sc), bevel: 0.008 * sc
+    }
+    let arm_r = IntroObbCollider {
+        center: intro_xform(chair_pos, cr, vec(0.350 * sc, 0.670 * sc, 0.015 * sc)),
+        rot: cr, half: vec(0.028 * sc, 0.018 * sc, 0.155 * sc), bevel: 0.008 * sc
+    }
+    (backrest, seat, arm_l, arm_r)
+}
+
+// Complete Field Desk + Swivel Chair + Prop OBB/Sphere colliders matching `intro_build_desk_ensemble`!
+fn intro_desk_colliders(
+    desk_o: V, desk_yaw_deg: f32, sc: f32,
+    chair_world_pos: V, chair_world_yaw_deg: f32
+) -> FurnitureColliders {
+    let drot = euler(0.0, rad(desk_yaw_deg), rad(-2.0))
+    let top_h = 0.76 * sc
+    let (ch_back, ch_seat, ch_al, ch_ar) = intro_chair_colliders(chair_world_pos, chair_world_yaw_deg, 0.0, 0.0, sc)
+    let crt_r = euler(0.0, rad(desk_yaw_deg + 18.0), rad(-2.0))
+    let ph_r = euler(0.0, rad(desk_yaw_deg + 8.0), rad(-2.0))
+    let rad_r = euler(0.0, rad(desk_yaw_deg - 6.0), rad(-2.0))
+    let cab_r = euler(0.0, rad(desk_yaw_deg - 34.0), rad(-2.0))
+    let crt_o = intro_xform(desk_o, drot, vec(-0.41 * sc, top_h, -0.09 * sc))
+    let ph_o = intro_xform(desk_o, drot, vec(0.02 * sc, top_h, 0.05 * sc))
+    let rad_o = intro_xform(desk_o, drot, vec(0.39 * sc, top_h, -0.03 * sc))
+    let cab_o = intro_xform(desk_o, drot, vec(1.06 * sc, 0.0, 0.04 * sc))
+    let gl_o = intro_xform(desk_o, drot, vec(0.64 * sc, top_h, -0.05 * sc))
+
+    FurnitureColliders {
+        chair_backrest: ch_back,
+        chair_seat: ch_seat,
+        chair_arm_l: ch_al,
+        chair_arm_r: ch_ar,
+        desk_top: IntroObbCollider {
+            center: intro_xform(desk_o, drot, vec(0.0, top_h - 0.019 * sc, 0.0)),
+            rot: drot, half: vec(0.73 * sc, 0.019 * sc, 0.34 * sc), bevel: 0.004 * sc
+        },
+        desk_body: IntroObbCollider {
+            center: intro_xform(desk_o, drot, vec(0.0, top_h - 0.064 * sc, 0.0)),
+            rot: drot, half: vec(0.695 * sc, 0.028 * sc, 0.305 * sc), bevel: 0.006 * sc
+        },
+        phone_base: IntroObbCollider {
+            center: intro_xform(ph_o, ph_r, vec(0.0, 0.048 * sc, 0.0)),
+            rot: ph_r, half: vec(0.095 * sc, 0.048 * sc, 0.102 * sc), bevel: 0.012 * sc
+        },
+        radio_box: IntroObbCollider {
+            center: intro_xform(rad_o, rad_r, vec(0.0, 0.096 * sc, 0.0)),
+            rot: rad_r, half: vec(0.152 * sc, 0.096 * sc, 0.082 * sc), bevel: 0.011 * sc
+        },
+        crt_box: IntroObbCollider {
+            center: intro_xform(crt_o, crt_r, vec(0.0, 0.185 * sc, 0.01 * sc)),
+            rot: crt_r, half: vec(0.162 * sc, 0.144 * sc, 0.128 * sc), bevel: 0.015 * sc
+        },
+        cabinet_box: IntroObbCollider {
+            center: intro_xform(cab_o, cab_r, vec(0.0, 0.655 * sc, 0.0)),
+            rot: cab_r, half: vec(0.225 * sc, 0.655 * sc, 0.295 * sc), bevel: 0.008 * sc
+        },
+        globe_center: add(gl_o, vec(0.0, 0.228 * sc, 0.0)),
+        globe_radius: 0.152 * sc
+    }
+}
+
+priv fn intro_push_obb(mut p: V, radius: f32, obb: IntroObbCollider, mut hit: bool) {
+    let (sdf, n) = intro_obb_sdf_normal(p, obb)
+    if sdf < radius {
+        p = add(p, scale(n, radius - sdf + 0.001))
+        hit = true
+    }
+}
+
+// Iteratively pushes any hand / knuckle / forearm point completely OUTSIDE all furniture & prop colliders!
+// Returns `(resolved_world_pos, did_collide)`.
+fn intro_resolve_hand_collider(hand_pos: V, radius: f32, cols: FurnitureColliders) -> (V, bool) {
+    let p = hand_pos
+    let any_hit = false
+    for _iter in 0u32..3u32 {
+        intro_push_obb(mut p, radius, cols.chair_backrest, mut any_hit)
+        intro_push_obb(mut p, radius, cols.chair_seat, mut any_hit)
+        intro_push_obb(mut p, radius, cols.chair_arm_l, mut any_hit)
+        intro_push_obb(mut p, radius, cols.chair_arm_r, mut any_hit)
+        intro_push_obb(mut p, radius, cols.desk_top, mut any_hit)
+        intro_push_obb(mut p, radius, cols.desk_body, mut any_hit)
+        intro_push_obb(mut p, radius, cols.phone_base, mut any_hit)
+        intro_push_obb(mut p, radius, cols.radio_box, mut any_hit)
+        intro_push_obb(mut p, radius, cols.crt_box, mut any_hit)
+        intro_push_obb(mut p, radius, cols.cabinet_box, mut any_hit)
+        if cols.globe_radius > 0.001 {
+            let dg = sub(p, cols.globe_center)
+            let d = length(dg)
+            let min_d = cols.globe_radius + radius
+            if d < min_d {
+                let n = if d > 1.0e-5 { over(dg, d) } else { vec(0.0, 1.0, 0.0) }
+                p = add(cols.globe_center, scale(n, min_d + 0.001))
+                any_hit = true
+            }
+        }
+    }
+    (p, any_hit)
+}
+
+fn intro_project_hand_outside_furniture(hand_pos: V, radius: f32, cols: FurnitureColliders) -> V {
+    let (p, _) = intro_resolve_hand_collider(hand_pos, radius, cols)
+    p
+}
+
+// Exact flush grip anchor ON TOP of the swivel chair's amber tufted backrest (`lateral_u` in `[-1..+1]`):
+// Returns `(palm_world_pos, surface_up_normal, forward_drape_dir)` — guaranteed ZERO backrest penetration!
+fn intro_chair_backrest_top_grip(
+    chair_pos: V, chair_yaw_deg: f32, chair_pitch_deg: f32, chair_roll_deg: f32,
+    sc: f32, lateral_u: f32, hand_radius: f32
+) -> (V, V, V) {
+    let cr = euler(rad(chair_pitch_deg), rad(chair_yaw_deg), rad(chair_roll_deg))
+    let back_r = compose(cr, euler(rad(-9.0), 0.0, 0.0))
+    let back_c = intro_xform(chair_pos, cr, vec(0.0, 0.785 * sc, -0.205 * sc))
+    let u = lo(hi(lateral_u, -0.88), 0.88)
+    // Match pillow crown height at top edge (`0.230 * sc` + slight dome) + `hand_radius` clearance!
+    let top_y = 0.230 * sc * (1.0 - 0.05 * u * u) + hand_radius + 0.004 * sc
+    let palm_p = add(back_c, basis_mul(back_r, vec(u * 0.285 * sc, top_y, 0.006 * sc)))
+    let up_n = unit(basis_mul(back_r, vec(0.0, 1.0, 0.0)))
+    let fwd_d = unit(basis_mul(back_r, vec(0.0, 0.0, 1.0)))
+    (palm_p, up_n, fwd_d)
+}
+
+// Exact flush palm rest point ON TOP of left (`side_sign = -1`) or right (`side_sign = +1`) amber armrest pad!
+fn intro_chair_armrest_top_pos(
+    chair_pos: V, chair_yaw_deg: f32, chair_pitch_deg: f32, chair_roll_deg: f32,
+    sc: f32, side_sign: f32, fwd_u: f32, hand_radius: f32
+) -> V {
+    let cr = euler(rad(chair_pitch_deg), rad(chair_yaw_deg), rad(chair_roll_deg))
+    let s = if side_sign < 0.0 { -1.0f32 } else { 1.0f32 }
+    let z = (0.015 + lo(hi(fwd_u, -1.0), 1.0) * 0.110) * sc
+    let y = 0.684 * sc + hand_radius + 0.003 * sc
+    intro_xform(chair_pos, cr, vec(s * 0.350 * sc, y, z))
+}
+
+// -----------------------------------------------------------------------------
+// Sleeve-Cuff Wrist Socket Alignment (Eliminates hand-clipping-out-of-sleeve!)
+// -----------------------------------------------------------------------------
+
+// Computes exact `(cuff_socket_world, forearm_axis_world)` directly from the posed `FORE -> HAND` bone chain!
+// Slightly recesses the wrist root (`0.010 * sc`) inside the white shirt cuff opening so ZERO gap ever appears!
+fn intro_cuff_wrist_socket(
+    pose: Pose, side: u64, char_pos: V,
+    yaw_deg: f32, pitch_deg: f32, roll_deg: f32, sc: f32
+) -> (V, V) {
+    let e = (side & 1).to_u32() * 8
+    let rot = euler(rad(pitch_deg), rad(yaw_deg), rad(roll_deg))
+    let wr_w = intro_zup_to_world(bone_at(pose, HAND_R + e).pos, char_pos, rot, sc)
+    let el_w = intro_zup_to_world(bone_at(pose, FORE_R + e).pos, char_pos, rot, sc)
+    let diff = sub(wr_w, el_w)
+    let f_dir = if dot(diff, diff) > 1.0e-8 { unit(diff) } else { vec(0.0, -1.0, 0.0) }
+    let socket = sub(wr_w, scale(f_dir, 0.010 * sc))
+    (socket, f_dir)
+}
+
+// Clamps desired finger direction smoothly inside a realistic `max_flex_deg` wrist cone around `forearm_axis`
+// so wrists NEVER kink sideways out of the pinstripe sleeve or white shirt cuff!
+fn intro_clamp_hand_to_cuff(
+    forearm_axis: V, desired_finger_dir: V, desired_palm_normal: V, max_flex_deg: f32
+) -> Basis {
+    let fa = unit(forearm_axis)
+    let df = unit(desired_finger_dir)
+    let max_rad = rad(lo(hi(max_flex_deg, 5.0), 60.0))
+    let cos_lim = max_rad.cos()
+    let d_dot = lo(hi(dot(fa, df), -1.0), 1.0)
+    let clamped_f = df
+    if d_dot < cos_lim {
+        let perp_f = sub(df, scale(fa, d_dot))
+        let plen = length(perp_f)
+        let dir_p = if plen > 1.0e-5 { over(perp_f, plen) } else { perp(fa) }
+        clamped_f = unit(add(scale(fa, cos_lim), scale(dir_p, max_rad.sin())))
+    }
+    intro_hand_basis(clamped_f, desired_palm_normal)
+}
+
+// Sleeve-Cuff Socket-Locked 17-Bone DQS Stylized Hand Appender!
+// Guarantees:
+//   1. Wrist root sits flush INSIDE the white shirt cuff (`intro_cuff_wrist_socket`)
+//   2. Finger orientation smoothly clamped within a natural wrist cone (`<= 34 deg`) around the forearm axis
+//   3. Proximal wrist collar vertices (`p_loc.z < 0.032`) smoothly conform to the forearm cuff axis & radius
+//      (`r <= 0.032 * sc`) -> MATHEMATICALLY IMPOSSIBLE to burst out the side of the pinstripe sleeve!
+fn intro_append_stylized_hand_cuffed(
+    mut dst: Mesh, assets: IntroAssets, side: u64,
+    pose_a: u64, pose_b: u64, blend: f32, extra_curl: f32,
+    pose: Pose, char_pos: V, yaw_deg: f32, pitch_deg: f32, roll_deg: f32,
+    desired_finger_dir: V, desired_palm_normal: V, sc: f32, kind: u32
+) {
+    let (socket_w, fore_axis) = intro_cuff_wrist_socket(pose, side, char_pos, yaw_deg, pitch_deg, roll_deg, sc)
+    let hand_rot = intro_clamp_hand_to_cuff(fore_axis, desired_finger_dir, desired_palm_normal, 34.0)
+    let rig = if side == 0 { assets.hands.right } else { assets.hands.left }
+    let nv = rig.verts.len()
+    let nt = rig.tris.len()
+    if nv == 0 || nt == 0 { return }
+    let sc_eff = sc * 1.38
+
+    // Build forearm-aligned cuff frame for proximal wrist collar alignment
+    let cuff_rot = intro_hand_basis(fore_axis, desired_palm_normal)
+    let max_cuff_r = 0.031 * sc
+
+    // 1. Evaluate 17-bone FK hierarchy -> 17 skinning dual quaternions
+    let pose_p = [V {}; 17]
+    let pose_q = [IntroQuat {}; 17]
+    let skin_dq = [IntroDualQuat {}; 17]
+    let t_b = sat(blend)
+    for bi in 0u64..17u64 {
+        let bone = rig.bones[bi]
+        let qa = intro_hand_preset_quat(rig, pose_a, bi, side)
+        let qb = if t_b > 0.001 && pose_b != pose_a { intro_hand_preset_quat(rig, pose_b, bi, side) } else { qa }
+        let ql = if t_b > 0.001 && pose_b != pose_a { intro_q_nlerp(qa, qb, t_b) } else { qa }
+        if absf(extra_curl) > 0.001 && bi >= 2 {
+            let curl_ang = if bi >= 14 { -0.25 * extra_curl }
+                           else {
+                               let j_idx = (bi - 2) % 3
+                               if j_idx == 0 { -0.52 * extra_curl }
+                               else if j_idx == 1 { -0.70 * extra_curl }
+                               else { -0.44 * extra_curl }
+                           }
+            ql = intro_q_mul(ql, intro_q_from_x(curl_ang))
+        }
+        if bone.parent < 0 {
+            pose_p[bi] = bone.rel_pos
+            pose_q[bi] = intro_q_norm(intro_q_mul(bone.rel_quat, ql))
+        } else {
+            let pi = bone.parent.to_u64()
+            pose_p[bi] = add(pose_p[pi], intro_q_rot(pose_q[pi], bone.rel_pos))
+            pose_q[bi] = intro_q_norm(intro_q_mul(intro_q_mul(pose_q[pi], bone.rel_quat), ql))
+        }
+        let sq_r = intro_q_norm(intro_q_mul(pose_q[bi], intro_q_conj(bone.rest_quat)))
+        let st = add(pose_p[bi], intro_q_rot(pose_q[bi], bone.inv_pos))
+        let dw = -0.5 * (st.x * sq_r.x + st.y * sq_r.y + st.z * sq_r.z)
+        let dx =  0.5 * (st.x * sq_r.w + st.y * sq_r.z - st.z * sq_r.y)
+        let dy =  0.5 * (-st.x * sq_r.z + st.y * sq_r.w + st.z * sq_r.x)
+        let dz =  0.5 * (st.x * sq_r.y - st.y * sq_r.x + st.z * sq_r.w)
+        skin_dq[bi] = IntroDualQuat { rw: sq_r.w, rx: sq_r.x, ry: sq_r.y, rz: sq_r.z, dw, dx, dy, dz }
+    }
+
+    // 2. Volume-preserving DQS skinning + smooth cuff-socket alignment on proximal wrist!
+    let base = dst.points.len().to_u32()
+    let skin_col = srgb(0xb47853)
+    let nail_col = srgb(0xc88867)
+    let acc_n: Vec<V> = Vec.filled(nv, V {})
+    dst.points.reserve(dst.points.len() + nv)
+    for vi in 0u64..nv {
+        let hv = rig.verts[vi]
+        let i0 = hv.ids[0].to_u64()
+        let q0 = skin_dq[i0]
+        let w0 = hv.wts[0]
+        let rw = q0.rw * w0; let rx = q0.rx * w0; let ry = q0.ry * w0; let rz = q0.rz * w0
+        let dw = q0.dw * w0; let dx = q0.dx * w0; let dy = q0.dy * w0; let dz = q0.dz * w0
+        for k in 1u64..4u64 {
+            let wk = hv.wts[k]
+            if wk <= 0.0001 { break }
+            let qk = skin_dq[hv.ids[k].to_u64()]
+            let sgn = if (q0.rw * qk.rw + q0.rx * qk.rx + q0.ry * qk.ry + q0.rz * qk.rz) < 0.0 { -1.0f32 } else { 1.0f32 }
+            let sw = wk * sgn
+            rw += qk.rw * sw; rx += qk.rx * sw; ry += qk.ry * sw; rz += qk.rz * sw
+            dw += qk.dw * sw; dx += qk.dx * sw; dy += qk.dy * sw; dz += qk.dz * sw
+        }
+        let rlen = hi(1.0e-7, (rw * rw + rx * rx + ry * ry + rz * rz).sqrt())
+        let inv = 1.0 / rlen
+        rw *= inv; rx *= inv; ry *= inv; rz *= inv
+        dw *= inv; dx *= inv; dy *= inv; dz *= inv
+        let rd = rw * dw + rx * dx + ry * dy + rz * dz
+        dw -= rw * rd; dx -= rx * rd; dy -= ry * rd; dz -= rz * rd
+        let qv = vec(rx, ry, rz)
+        let dv = vec(dx, dy, dz)
+        let p_rot = add(hv.p, scale(cross(qv, add(cross(qv, hv.p), scale(hv.p, rw))), 2.0))
+        let t_vec = scale(add(sub(scale(dv, rw), scale(qv, dw)), cross(qv, dv)), 2.0)
+        let p_loc = add(p_rot, t_vec)
+
+        let wp_hand = add(socket_w, scale(basis_mul(hand_rot, p_loc), sc_eff))
+        let wp = wp_hand
+        // Blend proximal wrist vertices smoothly onto forearm cuff cylinder (ZERO sleeve side-clip!)
+        if p_loc.z < 0.032 {
+            let cuff_w = 1.0 - smooth(-0.006, 0.032, p_loc.z)
+            let p_cuff = p_loc
+            let r_xy = (p_cuff.x * p_cuff.x + p_cuff.y * p_cuff.y).sqrt() * sc_eff
+            if r_xy > max_cuff_r {
+                let shrink = max_cuff_r / r_xy
+                p_cuff = vec(p_cuff.x * shrink, p_cuff.y * shrink, p_cuff.z)
+            }
+            let wp_cuff = add(socket_w, scale(basis_mul(cuff_rot, p_cuff), sc_eff))
+            wp = mix(wp_hand, wp_cuff, cuff_w)
+        }
+
+        let col = if hv.is_nail != 0 {
+            nail_col
+        } else {
+            let pr = 0.78 + 0.24 * (hv.pig_r.to_f32() / 255.0)
+            let pg = 0.74 + 0.28 * (hv.pig_g.to_f32() / 255.0)
+            let pb = 0.72 + 0.30 * (hv.pig_b.to_f32() / 255.0)
+            mul(skin_col, vec(pr, pg, pb))
+        }
+        dst.points.push(Vertex { p: wp, n: vec(0.0, 1.0, 0.0), local: col, attr: vec(0.0, 1.0, MAT_SKIN.to_f32()) })
+    }
+    dst.faces.reserve(dst.faces.len() + nt)
+    for ti in 0u64..nt {
+        let tr = rig.tris[ti]
+        let ia = base + tr.a; let ib = base + tr.b; let ic = base + tr.c
+        let pa = dst.points[ia.to_u64()].p
+        let pb = dst.points[ib.to_u64()].p
+        let pc = dst.points[ic.to_u64()].p
+        let fn_v = cross(sub(pb, pa), sub(pc, pa))
+        acc_n.items.set(tr.a.to_u64(), add(acc_n[tr.a.to_u64()], fn_v))
+        acc_n.items.set(tr.b.to_u64(), add(acc_n[tr.b.to_u64()], fn_v))
+        acc_n.items.set(tr.c.to_u64(), add(acc_n[tr.c.to_u64()], fn_v))
+        dst.faces.push(Face { a: ia, b: ib, c: ic, kind })
+    }
+    for vi in 0u64..nv {
+        let idx = base.to_u64() + vi
+        let v = dst.points[idx]
+        let nn = acc_n[vi]
+        v.n = if dot(nn, nn) > 1.0e-12 { unit(nn) } else { vec(0.0, 1.0, 0.0) }
+        dst.points.items.set(idx, v)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. DECOUPLED FLOATING SHADOWY BLUR VEIL (`intro_apply_face_shadow_blur`)
+// -----------------------------------------------------------------------------
+
+// Projects any 3D world point through Plasma `Lens` into exact pixel coordinates `(px, py, in_front)`!
+fn intro_project_world_to_px(cam: Lens, aspect: f32, w: u64, h: u64, world_pt: V) -> (f32, f32, bool) {
+    let rel = sub(world_pt, cam.eye)
+    let fwd_len = hi(1.0e-5, length(cam.forward))
+    let cam_z = scale(cam.forward, 1.0 / fwd_len)
+    let sz = dot(rel, cam_z)
+    if sz <= 0.05 { return (-1000.0, -1000.0, false) }
+    let tan_half = cam.half_span / fwd_len
+    let u = 0.5 + 0.5 * dot(rel, unit(cam.right)) / (sz * aspect * tan_half)
+    let v = 0.5 - 0.5 * dot(rel, unit(cam.up)) / (sz * tan_half)
+    (u * w.to_f32(), v * h.to_f32(), true)
+}
+
+// Detached floating smoky atmospheric shadowy blur veil hovering cleanly over a projected face (`1E`):
+//   - Blurs the pixels inside the feathered ROI via fast 2-pass separable box-Gaussian blur (`blur_radius`)
+//   - Modulates the elliptical feather with soft organic mist noise (ZERO hard oval sticker edge!)
+//   - Darkens into moody neutral charcoal shadow (`#0b0d14`, ZERO purple, completely detached from skin!)
+fn intro_apply_face_shadow_blur(
+    mut img: Vec<u8>,
+    w: u64,
+    h: u64,
+    cx_px: f32,
+    cy_px: f32,
+    rx_px: f32,
+    ry_px: f32,
+    opacity: f32,
+    blur_radius: f32
+) {
+    if w < 4 || h < 4 || rx_px <= 1.0 || ry_px <= 1.0 || opacity <= 0.002 { return }
+    let op = sat(opacity)
+    let br = lo(hi(blur_radius, 1.0), 48.0).round().to_i64()
+    let pad_x = rx_px * 1.85 + br.to_f32() + 4.0
+    let pad_y = ry_px * 1.85 + br.to_f32() + 4.0
+    let x0 = hi(0.0, (cx_px - pad_x).floor()).to_i64()
+    let x1 = lo((w - 1).to_f32(), (cx_px + pad_x).ceil()).to_i64()
+    let y0 = hi(0.0, (cy_px - pad_y).floor()).to_i64()
+    let y1 = lo((h - 1).to_f32(), (cy_px + pad_y).ceil()).to_i64()
+    if x0 >= x1 || y0 >= y1 { return }
+
+    let rw = (x1 - x0 + 1).to_u64()
+    let rh = (y1 - y0 + 1).to_u64()
+    let n_roi = rw * rh
+    let buf_a: Vec<V> = Vec.filled(n_roi, V {})
+    let buf_b: Vec<V> = Vec.filled(n_roi, V {})
+    let inv255 = 1.0 / 255.0
+
+    for ry in 0u64..rh {
+        let sy = (y0 + ry.to_i64()).to_u64()
+        let dst_row = ry * rw
+        for rx in 0u64..rw {
+            let sx = (x0 + rx.to_i64()).to_u64()
+            let k = (sy * w + sx) * 3
+            buf_a.items.set(dst_row + rx, vec(
+                img[k].to_f32() * inv255,
+                img[k + 1].to_f32() * inv255,
+                img[k + 2].to_f32() * inv255
+            ))
+        }
+    }
+
+    // 2-pass separable sliding-window Gaussian approximation over the compact ROI (< 2ms at 1080p!)
+    let rad_u = br.to_u64()
+    let win = (2 * rad_u + 1).to_f32()
+    let inv_win = 1.0 / win
+    for _pass in 0u32..2u32 {
+        // Horizontal pass: buf_a -> buf_b
+        for ry in 0u64..rh {
+            let row = ry * rw
+            let acc = scale(buf_a[row], rad_u.to_f32())
+            for k in 0u64..rad_u {
+                let kx = if k < rw { k } else { rw - 1 }
+                acc = add(acc, buf_a[row + kx])
+            }
+            for rx in 0u64..rw {
+                let xr = if rx + rad_u < rw { rx + rad_u } else { rw - 1 }
+                acc = add(acc, buf_a[row + xr])
+                if rx > 0 {
+                    let xl = if rx > rad_u { rx - rad_u - 1 } else { 0u64 }
+                    acc = sub(acc, buf_a[row + xl])
+                }
+                buf_b.items.set(row + rx, scale(acc, inv_win))
+            }
+        }
+        // Vertical pass: buf_b -> buf_a
+        for rx in 0u64..rw {
+            let acc = scale(buf_b[rx], rad_u.to_f32())
+            for k in 0u64..rad_u {
+                let ky = if k < rh { k } else { rh - 1 }
+                acc = add(acc, buf_b[ky * rw + rx])
+            }
+            for ry in 0u64..rh {
+                let yr = if ry + rad_u < rh { ry + rad_u } else { rh - 1 }
+                acc = add(acc, buf_b[yr * rw + rx])
+                if ry > 0 {
+                    let yl = if ry > rad_u { ry - rad_u - 1 } else { 0u64 }
+                    acc = sub(acc, buf_b[yl * rw + rx])
+                }
+                buf_a.items.set(ry * rw + rx, scale(acc, inv_win))
+            }
+        }
+    }
+
+    // Feathered wispy dark atmospheric shadow veil (#0b0d14, zero purple, completely detached from skin!)
+    let veil_col = vec(0.043, 0.051, 0.078)
+    let inv_rx = 1.0 / rx_px
+    let inv_ry = 1.0 / ry_px
+    for ry in 0u64..rh {
+        let sy = y0 + ry.to_i64()
+        let dy = (sy.to_f32() + 0.5 - cy_px) * inv_ry
+        let row = ry * rw
+        for rx in 0u64..rw {
+            let sx = x0 + rx.to_i64()
+            let dx = (sx.to_f32() + 0.5 - cx_px) * inv_rx
+            let d2 = dx * dx + dy * dy
+            if d2 > 2.6 { continue }
+            // Organic misty turbulence breaking up the ellipse edge into a drifting shadow cloud!
+            let wisp = 0.16 * intro_fbm(vec(dx * 2.4 + 3.1, dy * 2.4 - 1.7, 5.2), 3)
+            let r_eff = d2.sqrt() + wisp
+            let blur_m = sat(1.0 - smooth(0.55, 1.55, r_eff)) * op
+            let dark_m = sat(1.0 - smooth(0.28, 1.28, r_eff)) * op
+            if blur_m <= 0.002 { continue }
+
+            let k = (sy.to_u64() * w + sx.to_u64()) * 3
+            let orig_c = vec(img[k].to_f32() * inv255, img[k + 1].to_f32() * inv255, img[k + 2].to_f32() * inv255)
+            let blur_c = buf_a[row + rx]
+            // First softly defocus the face behind atmospheric haze, then veil core with moody #0b0d14 shadow!
+            let hazy = mix(orig_c, blur_c, sat(blur_m * 1.15))
+            let shaded = mix(hazy, mix(scale(blur_c, 0.22), veil_col, 0.80), sat(dark_m * 0.90))
+            img.items.set(k, intro_u8(shaded.x))
+            img.items.set(k + 1, intro_u8(shaded.y))
+            img.items.set(k + 2, intro_u8(shaded.z))
+        }
+    }
+}

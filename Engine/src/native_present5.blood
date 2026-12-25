@@ -1,0 +1,139 @@
+namespace plasma
+
+// Keep the complete server pixmap for expose events. Update only changed
+// 32 x 16 tiles, merging neighboring tiles into one bounded PutImage.
+@derive(Copy)
+struct Patch5 {left:u64,top:u64,w:u64,h:u64}
+struct Present5 {
+    previous:Vec<u32> = [],patches:Vec<Patch5> = [],
+    w:u64=0,h:u64=0,wire:std.bytes.Bytes,bytes:u64=0,regions:u64=0
+}
+fn present5(x:NxWindow) -> Present5 {
+    Present5 {wire:std.bytes.Bytes.zeroed(4*nx_bound(x.limit,4096,65535))}
+}
+
+// Exact lane comparisons rather than tile hashes. Each scanline is read
+// left-to-right and the results are accumulated over a short band.
+@inline(always)
+fn nx_changed5(a:[u32],b:[u32],i:u64) -> bool {
+    let x0=std.simd.u32x8.load_slice(a,i)^std.simd.u32x8.load_slice(b,i)
+    let x1=std.simd.u32x8.load_slice(a,i+8)^std.simd.u32x8.load_slice(b,i+8)
+    let x2=std.simd.u32x8.load_slice(a,i+16)^std.simd.u32x8.load_slice(b,i+16)
+    let x3=std.simd.u32x8.load_slice(a,i+24)^std.simd.u32x8.load_slice(b,i+24)
+    std.simd.boolx8.any((x0|x1|x2|x3)!=std.simd.u32x8.splat(0))
+}
+fn nx_plan5(mut p:Present5,rgb:[u32],w:u64,h:u64,limit:u64) fails {std.Malformed} {
+    if w==0 || w>NX_MAX_W || h==0 || h>NX_MAX_H || rgb.len()!=w*h ||
+       limit<6+w || limit>65535 || limit*4>p.wire.len() {fail std.Malformed {at:72}}
+    p.patches.clear()
+    p.bytes=0
+    p.regions=0
+    let first=p.w!=w || p.h!=h || p.previous.len()!=w*h
+    if first {
+        p.previous=Vec.filled(w*h,0u32)
+        p.w=w
+        p.h=h
+    }
+    let cols=(w+31)/32
+    let step=nx_bound((limit-6)/w,1,16)
+    let y:u64=0
+    while y<h {
+        let rows=nx_bound(h-y,1,step)
+        let dirty:[bool;120]=[false;120]
+        if !first {
+            for row in y..(y+rows) {
+                let base=w*row
+                for col in 0u64..(w/32) {
+                    if !dirty[col] && nx_changed5(rgb,p.previous,base+32*col) {dirty[col]=true}
+                }
+                if w%32!=0 && !dirty[cols-1] {
+                    for j in (base+w-w%32)..(base+w) {
+                        if rgb[j]!=p.previous[j] {dirty[cols-1]=true;break}
+                    }
+                }
+            }
+        }
+        let c:u64=0
+        while c<cols {
+            if !first && !dirty[c] {c+=1;continue}
+            let left=c*32
+            c+=1
+            while c<cols && (first || dirty[c]) {c+=1}
+            let width=nx_bound(c*32,0,w)-left
+            let n=p.patches.len()
+            if n>0 {
+                let last=p.patches[n-1]
+                if last.left==left && last.w==width && last.top+last.h==y &&
+                   (last.h+rows)*width+6<=limit {
+                    p.patches[n-1].h+=rows
+                    continue
+                }
+            }
+            p.patches.push(Patch5 {left,top:y,w:width,h:rows})
+        }
+        y+=rows
+    }
+    p.regions=p.patches.len()
+}
+
+fn nx_patch5(mut msg:[u8],x:NxWindow,patch:Patch5,stride:u64,rgb:[u32],mut prev:Vec<u32>) {
+    let words=6+patch.w*patch.h
+    std.bytes.store_u32_le_slice(mut msg,0,0x0248|(words.to_u32()<<16))
+    std.bytes.store_u32_le_slice(mut msg,4,x.pix)
+    std.bytes.store_u32_le_slice(mut msg,8,x.gc)
+    std.bytes.store_u32_le_slice(mut msg,12,patch.w.to_u32()|(patch.h.to_u32()<<16))
+    std.bytes.store_u32_le_slice(mut msg,16,patch.left.to_u32()|(patch.top.to_u32()<<16))
+    std.bytes.store_u32_le_slice(mut msg,20,x.depth.to_u32()<<8)
+    let alpha=std.simd.u32x8.splat(0xff000000)
+    let off:u64=24
+    for row in patch.top..(patch.top+patch.h) {
+        let base=row*stride+patch.left
+        let end=base+patch.w
+        let i=base
+        while i+8<=end {
+            let pixels=std.simd.u32x8.load_slice(rgb,i)
+            std.simd.u32x8.store(pixels|alpha,mut msg,off)
+            std.simd.u32x8.store_slice(pixels,mut prev,i)
+            i+=8
+            off+=32
+        }
+        while i<end {
+            let pixel=rgb[i]
+            std.bytes.store_u32_le_slice(mut msg,off,pixel|0xff000000)
+            prev.items.set(i,pixel)
+            i+=1
+            off+=4
+        }
+    }
+}
+fn nx_copy5(mut wire:[u8],x:NxWindow,w:u64,h:u64) {
+    std.bytes.store_u32_le_slice(mut wire,0,62|(7<<16))
+    std.bytes.store_u32_le_slice(mut wire,4,x.pix)
+    std.bytes.store_u32_le_slice(mut wire,8,x.win)
+    std.bytes.store_u32_le_slice(mut wire,12,x.gc)
+    std.bytes.store_u64_le_slice(mut wire,16,0)
+    std.bytes.store_u32_le_slice(mut wire,24,w.to_u32()|(h.to_u32()<<16))
+}
+fn nx_present5(fd:std.os.Fd,x:NxWindow,w:u64,h:u64,rgb:[u32],mut p:Present5)
+    needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    nx_plan5(mut p,rgb,w,h,x.limit)?
+    let at:u64=0
+    for r in p.patches {
+        let size=24+4*r.w*r.h
+        if at+size>p.wire.len() {
+            std.sys.Net.send(fd,p.wire.view_range(0,at))?
+            p.bytes+=at
+            at=0
+        }
+        nx_patch5(mut p.wire.slice_mut(at,at+size),x,r,w,rgb,mut p.previous)
+        at+=size
+    }
+    if at+28>p.wire.len() {
+        std.sys.Net.send(fd,p.wire.view_range(0,at))?
+        p.bytes+=at
+        at=0
+    }
+    nx_copy5(mut p.wire.slice_mut(at,at+28),x,w,h)
+    std.sys.Net.send(fd,p.wire.view_range(0,at+28))?
+    p.bytes+=at+28
+}

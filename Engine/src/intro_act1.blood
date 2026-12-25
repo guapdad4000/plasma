@@ -1,0 +1,2930 @@
+namespace plasma
+
+// Act 1 (frames 0..559, 0.000s..18.633s) — Studio-Grade Feature-Film Anime Rebuild of
+// HANDSOME HELPDESK ANIME INTRO.mp4 in 100% Pure Blood for Plasma 1.0 (owned by @act1).
+//
+// Studio-Grade Architecture:
+//   - Full-detail hero character rigs (stage=false, crowd=false) for closeups & mid-shots
+//   - Real soft-area directional shadows + 1-bounce cosine GI + crevice AO + mirror reflections
+//   - Real V4 2,724-vert 17-bone DQS Stylized Anime Hands (`Assets/StylizedHands.phands`)
+//     seamlessly slotted into white shirt cuffs across 1D, 1E (both hands!), and 1F!
+//   - 5-octave domain-warped self-shadowed volumetric cumulus clouds for every sky mood
+//   - Lush wind-swept 3D California golden-wheat grass, multi-leaf silvery sagebrush & distant Live Oaks
+//   - Lustrous obsidian-black mirror-gloss Bakelite Western Electric 500 rotary phone
+//   - Crisp calibrated linear-HDR ACES/shoulder grading across all 8 shots & sub-beats!
+
+const A1_MAT_CUFF_SUIT: u32 = 43
+const A1_MAT_CUFF_SHIRT: u32 = 44
+const A1_MAT_PAPER: u32 = 45
+const A1_MAT_ROCK: u32 = 46
+const A1_MAT_PHONE_DIAL_RING: u32 = 47
+const A1_MAT_DESK_WALNUT_SMOOTH: u32 = 48
+const A1_MAT_OAK_DARK: u32 = 49
+const A1_MAT_BLAZER_WOOL: u32 = 50
+
+// =============================================================================
+// Shared Linear-HDR Grading, Sampling, Noise & Volumetric Cloud Primitives
+// =============================================================================
+
+priv fn a1_grade(raw: V, u: f32, v: f32, exposure: f32, vig_amt: f32) -> V {
+    let vig = 1.0 - vig_amt * (sq(u * 2.0 - 1.0) + sq(v * 2.0 - 1.0)) * 0.5
+    let x = scale(vmin(vmax(raw, V {}), splat(9.5)), exposure * vig)
+    // Rich filmic shadow toe with uncapped linear HDR highlights feeding print_channel's 0.56->1.0 shoulder!
+    let cx = if x.x < 0.46 { x.x * (0.68 + 0.695 * (x.x / 0.46)) } else { x.x }
+    let cy = if x.y < 0.46 { x.y * (0.68 + 0.695 * (x.y / 0.46)) } else { x.y }
+    let cz = if x.z < 0.46 { x.z * (0.68 + 0.695 * (x.z / 0.46)) } else { x.z }
+    vec(cx, cy, cz)
+}
+
+priv fn a1_onb(n: V) -> (V, V) {
+    let t = perp(n)
+    (t, unit(cross(n, t)))
+}
+
+priv fn a1_cosine(n: V, u1: f32, u2: f32) -> V {
+    let r = u1.sqrt()
+    let phi = TAU * u2
+    let (t, b) = a1_onb(n)
+    unit(add(add(scale(t, r * phi.cos()), scale(b, r * phi.sin())), scale(n, hi(0.0, 1.0 - u1).sqrt())))
+}
+
+priv fn a1_jitter_dir(dir: V, radius: f32, u1: f32, u2: f32) -> V {
+    let (t, b) = a1_onb(dir)
+    let r = radius * u1.sqrt()
+    let phi = TAU * u2
+    unit(add(dir, add(scale(t, r * phi.cos()), scale(b, r * phi.sin()))))
+}
+
+priv fn a1_rainbow_rgb(h: f32) -> V {
+    let f = fract(h) * 6.0
+    vec(sat(absf(f - 3.0) - 1.0), sat(2.0 - absf(f - 2.0)), sat(2.0 - absf(f - 4.0)))
+}
+
+// 6-Octave Painterly Cauliflower Billow Cumulus Engine (Makoto Shinkai / Feature-Film Anime Grade — ZERO marble rings!)
+priv fn a1_billow_fbm(p: V, octs: u32) -> f32 {
+    let sum = 0.0f32
+    let amp = 0.54f32
+    let norm = 0.0f32
+    let q = p
+    for _ in 0u32..octs {
+        // Inverted abs(noise) creates crisp rounded cauliflower cumulus domes instead of smooth marble blobs!
+        let b = 1.0 - absf(noise(q))
+        sum += amp * (b * b)
+        norm += amp
+        q = add(scale(q, 2.14), vec(11.3, 6.7, 4.9))
+        amp *= 0.54
+    }
+    (sum / hi(0.01, norm)) * 2.0 - 1.0
+}
+
+priv fn a1_cumulus_field(u: f32, v: f32, z_seed: f32) -> f32 {
+    // Gentle organic wind-shear warp + multi-scale billowing cauliflower puffs + crisp feathery wisp erosion!
+    let w1 = intro_fbm(vec(u * 0.42, v * 0.42, z_seed), 2)
+    let w2 = intro_fbm(vec(u * 0.42 + 4.3, v * 0.42 - 2.7, z_seed + 3.1), 2)
+    let qx = u + w1 * 0.46
+    let qy = v + w2 * 0.46
+    let macro_c = a1_billow_fbm(vec(qx * 0.72, qy * 0.72, z_seed + 1.4), 5)
+    let detail_c = a1_billow_fbm(vec(qx * 2.45 + 1.9, qy * 2.45 - 3.4, z_seed + 5.7), 4)
+    let erode = intro_fbm(vec(qx * 5.8, qy * 5.8, z_seed + 9.2), 3)
+    macro_c * 0.64 + detail_c * 0.36 + erode * 0.22
+}
+
+// Recompute smooth vertex normals over a parametric grid mesh (matches field_desk.blood quality!)
+priv fn a1_recompute_grid_normals(mut m: Mesh, start: u32, cols: u32, rows: u32, wrap_u: bool, flip: bool) {
+    let c64 = cols.to_u64()
+    for j in 0u32..rows {
+        for i in 0u32..cols {
+            let k = (start + j * cols + i).to_u64()
+            let il = if i > 0 { k - 1 } else if wrap_u { k + c64 - 2 } else { k }
+            let ir = if i + 1 < cols { k + 1 } else if wrap_u { k + 2 - c64 } else { k }
+            let jd = if j > 0 { k - c64 } else { k }
+            let ju = if j + 1 < rows { k + c64 } else { k }
+            let du = sub(m.points[ir].p, m.points[il].p)
+            let dv = sub(m.points[ju].p, m.points[jd].p)
+            let nn = cross(du, dv)
+            if flip { nn = neg(nn) }
+            if dot(nn, nn) > 1.0e-12 {
+                let vv = m.points[k]
+                vv.n = unit(nn)
+                m.points.items.set(k, vv)
+            }
+        }
+    }
+}
+
+// Full-Detail Hero Anime Guap Builder (assets.guap_full + real ThreadFit XPBD wool/silk cloth sim + optional baked-hand strip!)
+priv fn a1_append_guap_full(mut dst: Mesh, assets: IntroAssets, pose: Pose, pos: V,
+                            yaw_deg: f32, pitch_deg: f32, roll_deg: f32, sc: f32, strip_mask: u32,
+                            wind_zup: V, inertia_zup: V, sim_t: f32) {
+    let src = intro_pose_model_no_hands(assets.guap_full, pose, strip_mask)
+    intro_threadfit_sim_suit(mut src, assets.guap_full, pose, wind_zup, inertia_zup, sim_t, INTRO_TF_WOOL)
+    intro_threadfit_sim_tie(mut src, assets.guap_full, pose, wind_zup, inertia_zup, sim_t)
+    // Drop static un-simulated `MAT_CLOTH` trouser crease hairlines so ThreadFit-draped bent legs have zero floating seam lines!
+    let nb = assets.guap_full.binds.len()
+    let kept: Vec<Face> = Vec.with_capacity(src.faces.len())
+    for f in src.faces {
+        let ia = f.a.to_u64()
+        let is_leg_seam = if ia < nb && (src.points[ia].attr.z + 0.5).to_i32() == MAT_CLOTH.to_i32() {
+            let b0 = assets.guap_full.binds[ia].ids[0].to_u32()
+            b0 == THIGH_R || b0 == SHIN_R || b0 == THIGH_R + 8 || b0 == SHIN_R + 8
+        } else { false }
+        if !is_leg_seam { kept.push(f) }
+    }
+    src.faces = move kept
+    intro_append_zup_mesh(mut dst, src, pos, yaw_deg, pitch_deg, roll_deg, sc, V {}, INTRO_KIND_CHAR, false)
+}
+
+// Transform a Z-up rig point through a character's world Y-up placement (exact inverse of intro_append_zup_mesh!)
+priv fn a1_zup_to_world(p_zup: V, pos: V, rot_b: Basis, sc: f32) -> V {
+    let yup = vec(p_zup.x, p_zup.z, -p_zup.y)
+    add(pos, scale(basis_mul(rot_b, yup), sc))
+}
+
+// Expressive 3D Anime Grin / Smirk sculpted directly onto the posed HEAD anterior face_surface!
+// wide_grin=true -> curved joyful anime grin (Shot 1D!); wide_grin=false -> cool relaxed smile (Shot 1G!)
+priv fn a1_append_guap_with_grin(mut dst: Mesh, assets: IntroAssets, pose: Pose, pos: V,
+                                 yaw_deg: f32, pitch_deg: f32, roll_deg: f32, sc: f32, wide_grin: bool,
+                                 strip_mask: u32, wind_zup: V, inertia_zup: V, sim_t: f32) {
+    a1_append_guap_full(mut dst, assets, pose, pos, yaw_deg, pitch_deg, roll_deg, sc, strip_mask, wind_zup, inertia_zup, sim_t)
+    let rot_b = euler(rad(pitch_deg), rad(yaw_deg), rad(roll_deg))
+    let head_j = pose.joints[HEAD.to_u64()]
+    let nu = 22u32
+    let nv = 10u32
+    let cols = nu + 1
+    let rows = nv + 1
+    let start = dst.points.len().to_u32()
+    for j in 0u32..rows {
+        let v = j.to_f32() / nv.to_f32()
+        for i in 0u32..cols {
+            let u = (i.to_f32() / nu.to_f32()) * 2.0 - 1.0
+            let f_edge = sat(1.0 - u * u)
+            let x = if wide_grin { 0.54 * u } else { 0.48 * u }
+            let z = if wide_grin {
+                // Graceful tapered crescent anime grin curving up cleanly at both smiling corners!
+                let z_top = -0.87 + 0.22 * u * u
+                let z_bot = -1.14 + 0.38 * u * u
+                mixf(z_bot, z_top, v)
+            } else {
+                // Relaxed confident upward-curving anime smile!
+                let z_mid = -0.94 + 0.16 * u * u + 0.025 * u
+                z_mid + (v - 0.5) * (0.075 * f_edge.pow(0.60) + 0.014)
+            }
+            let rise = if wide_grin { 0.044 + 0.020 * f_edge } else { 0.036 + 0.014 * f_edge }
+            let p_face = face_origin(face_surface(x, z, rise))
+            let p_posed = place(head_j, p_face)
+            let wp = a1_zup_to_world(p_posed, pos, rot_b, sc)
+            let col = V {}
+            let mat_k = MAT_LIP.to_f32()
+            if wide_grin {
+                let is_lip_outer = v < 0.12 || v > 0.88 || absf(u) > 0.92
+                let is_border = v < 0.20 || v > 0.80 || absf(u) > 0.86
+                if is_lip_outer {
+                    col = vec(0.46, 0.18, 0.11)
+                    mat_k = MAT_LIP.to_f32()
+                } else if is_border {
+                    col = vec(0.065, 0.022, 0.018)
+                    mat_k = MAT_INK.to_f32()
+                } else {
+                    // Warm shaded ivory crescent teeth (crisp curved anime grin, not a flat white pill!)
+                    let bite = 1.0 - 0.34 * bell((v - 0.48) / 0.06)
+                    let tooth_sep = 1.0 - 0.14 * bell((fract((u + 1.0) * 4.0) - 0.5) / 0.08) * (1.0 - 0.4 * absf(u))
+                    let corner_sh = 0.62 + 0.38 * f_edge.pow(0.45)
+                    col = scale(vec(0.98, 0.94, 0.86), bite * tooth_sep * corner_sh)
+                    mat_k = MAT_EYE.to_f32()
+                }
+            } else {
+                // Warm relaxed smile (subtle ivory glint inside crisp curved dark smile line!)
+                let is_inner = v > 0.30 && v < 0.70 && absf(u) < 0.74
+                let is_line = v > 0.18 && v < 0.82 && absf(u) < 0.90
+                if is_inner {
+                    col = scale(vec(0.92, 0.88, 0.80), 0.75 + 0.25 * f_edge)
+                    mat_k = MAT_EYE.to_f32()
+                } else if is_line {
+                    col = vec(0.10, 0.038, 0.028)
+                    mat_k = MAT_INK.to_f32()
+                } else {
+                    col = vec(0.46, 0.22, 0.14)
+                    mat_k = MAT_LIP.to_f32()
+                }
+            }
+            dst.points.push(Vertex { p: wp, n: vec(0.0, 0.0, 1.0), local: col, attr: vec(0.0, 0.0, mat_k) })
+        }
+    }
+    a1_recompute_grid_normals(mut dst, start, cols, rows, false, true)
+    for j in 0u32..nv {
+        for i in 0u32..nu {
+            let a = start + j * cols + i
+            quad(mut dst, a, a + 1, a + cols + 1, a + cols, INTRO_KIND_CHAR)
+        }
+    }
+}
+
+// Relaxed closed eyelids sculpted cleanly over posed HEAD eyes for Shot 1G reclined chill smile!
+priv fn a1_append_closed_eyes(mut dst: Mesh, pose: Pose, pos: V, yaw_deg: f32, sc: f32) {
+    let rot_b = euler(0.0, rad(yaw_deg), 0.0)
+    let head_j = pose.joints[HEAD.to_u64()]
+    for side in [-1.0f32, 1.0f32] {
+        let nu = 12u32; let nv = 6u32
+        let cols = nu + 1; let rows = nv + 1
+        let start = dst.points.len().to_u32()
+        for j in 0u32..rows {
+            let v = j.to_f32() / nv.to_f32()
+            for i in 0u32..cols {
+                let u = (i.to_f32() / nu.to_f32()) * 2.0 - 1.0
+                let ex = side * (0.46 + 0.26 * u)
+                let ez = 0.06 + (v - 0.5) * 0.24 - 0.04 * u * u
+                let p_face = face_origin(face_surface(ex, ez, 0.052))
+                let wp = a1_zup_to_world(place(head_j, p_face), pos, rot_b, sc)
+                let is_lash = v > 0.42 && v < 0.56 && absf(u) < 0.84
+                let col = if is_lash { vec(0.055, 0.024, 0.018) } else { srgb(0xb47853) }
+                let mat_k = if is_lash { MAT_INK.to_f32() } else { MAT_SKIN.to_f32() }
+                dst.points.push(Vertex { p: wp, n: vec(0.0, 0.0, 1.0), local: col, attr: vec(0.0, 0.0, mat_k) })
+            }
+        }
+        a1_recompute_grid_normals(mut dst, start, cols, rows, false, true)
+        for j in 0u32..nv {
+            for i in 0u32..nu {
+                let a = start + j * cols + i
+                quad(mut dst, a, a + 1, a + cols + 1, a + cols, INTRO_KIND_CHAR)
+            }
+        }
+    }
+}
+
+// Full-Detail Native V5 Sculpted Giant Guap (assets.guap_giant + V3 DQS/cloth folds + real ThreadFit XPBD blazer/tie breeze,
+// stripping BOTH baked hands while preserving BOTH crisp white shirt cuffs so real 2,724-vert stylized Hand.R & Hand.L slot right in!)
+priv fn a1_append_giant_reveal_v2(mut dst: Mesh, assets: IntroAssets, pose: Pose, pos: V, yaw_deg: f32, sc: f32,
+                                  wind_zup: V, sim_t: f32) {
+    let src = intro_pose_model_no_hands(assets.guap_giant, pose, 3)
+    intro_threadfit_sim_suit(mut src, assets.guap_giant, pose, wind_zup, V {}, sim_t, INTRO_TF_WOOL)
+    intro_threadfit_sim_tie(mut src, assets.guap_giant, pose, wind_zup, V {}, sim_t)
+    intro_append_zup_mesh(mut dst, src, pos, yaw_deg, 0.0, 0.0, sc, V {}, INTRO_KIND_GIANT, false)
+}
+
+// =============================================================================
+// Lush California Terrain, Dense Arched Grass, Multi-Leaf Sagebrush & Live Oaks
+// =============================================================================
+
+priv fn a1_build_wide_terrain(mut m: Mesh, z_near: f32, z_far: f32, with_oaks: bool) {
+    let nx = 76u32
+    let nz = 76u32
+    let cols = nx + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..(nz + 1) {
+        let vz = j.to_f32() / nz.to_f32()
+        let z = mixf(z_near, z_far, 0.14 * vz + 0.86 * vz * vz * vz)
+        let span = 14.0 + hi(0.0, z_near - z) * 1.25
+        for i in 0u32..cols {
+            let ux = i.to_f32() / nx.to_f32() * 2.0 - 1.0
+            let x = ux * span
+            let y = intro_hill_y(x, z)
+            let n = intro_hill_normal(x, z)
+            let _ = intro_vtx(mut m, vec(x, y, z), n, vec(x, y, z), INTRO_MAT_TERRAIN, 0.0, 0.0)
+        }
+    }
+    for j in 0u32..nz {
+        for i in 0u32..nx {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, INTRO_KIND_WORLD)
+        }
+    }
+    if with_oaks {
+        let rng = Stream { state: 0x3b81f421 }
+        let oaks: [[f32; 3]; 14] = [
+            [-38.0, -52.0, 1.25], [-31.0, -56.0, 0.95], [-24.0, -60.0, 1.35], [-16.0, -64.0, 0.92],
+            [-9.5, -62.0, 1.05], [-3.0, -58.0, 0.82], [5.5, -60.0, 0.95], [15.0, -66.0, 1.15],
+            [26.0, -62.0, 1.20], [36.0, -68.0, 1.35], [-46.0, -74.0, 1.50], [-19.0, -78.0, 1.28],
+            [42.0, -76.0, 1.40], [11.0, -82.0, 1.30]
+        ]
+        for ok in oaks {
+            let ox = ok[0]; let oz = ok[1]; let r = ok[2]
+            let oy = intro_hill_y(ox, oz)
+            intro_cyl(mut m, vec(ox, oy - 0.15, oz), vec(ox, oy + r * 0.50, oz), r * 0.12, r * 0.08, 6, INTRO_MAT_WALNUT, 0.0)
+            for _ in 0u32..9 {
+                let ang = rng.next() * TAU
+                let d = r * (0.15 + 0.85 * rng.next())
+                let dy = r * (0.42 + 0.48 * rng.next())
+                let pr = r * (0.30 + 0.24 * rng.next())
+                intro_sphere(mut m, vec(ox + ang.cos() * d, oy + dy, oz + ang.sin() * d * 0.85), pr, Basis {}, 7, 5, A1_MAT_OAK_DARK, 0.0)
+            }
+        }
+    }
+}
+
+// Lush 3x-wider arched ribbon-like California golden-wheat grass blades (warm umber roots -> sunlit #D8A860 amber-ochre tips!)
+// `clear_tb`: trims tall blades right along the 1C near-lens sightline in front of the crimson red toolbox!
+priv fn a1_build_lush_grass(mut m: Mesh, cx: f32, cz: f32, rx: f32, rz: f32,
+                            count: u32, time: f32, seed: u32, h_scale: f32, clear_tb: bool) {
+    let rng = Stream { state: seed ^ 0x714a9c3d }
+    for _ in 0u32..count {
+        let x = cx + (rng.next() * 2.0 - 1.0) * rx
+        let z = cz + (rng.next() * 2.0 - 1.0) * rz
+        let y = intro_hill_y(x, z) - 0.022
+        let h_trim = 1.0f32
+        if clear_tb && z > 0.80 && z < 2.25 {
+            let line_x = mixf(0.20, -0.24, sat((z - 0.86) / 1.28))
+            let corr_d = absf(x - line_x)
+            if corr_d < 0.48 {
+                h_trim = mixf(0.32, 1.0, smooth(0.18, 0.48, corr_d))
+            }
+        }
+        let h = mixf(0.19, 0.44, rng.next()) * h_scale * h_trim
+        let w = mixf(0.022, 0.042, rng.next()) * (0.78 + 0.22 * h_scale) * (0.72 + 0.28 * h_trim)
+        let gust = 0.5 + 0.5 * (x * 0.72 + z * 0.38 - time * 2.55).sin()
+        let micro = 0.22 * (x * 1.9 - z * 1.1 - time * 4.2).cos()
+        let wind = 0.22 + 0.42 * noise(vec(x * 0.42, z * 0.42, 2.3))
+        let yaw = wind + (rng.next() - 0.5) * 0.96
+        let bend = mixf(0.42, 0.90, rng.next()) * (0.80 + 0.46 * gust + 0.16 * micro)
+        let shade = 0.80 + 0.38 * rng.next()
+        let cs = yaw.cos(); let sn = yaw.sin()
+        let side = vec(-sn * w * 0.5, 0.0, cs * w * 0.5)
+        let dir = vec(cs, 0.0, sn)
+        let base = vec(x, y, z)
+        let mid = add(add(base, vec(0.0, h * 0.56, 0.0)), scale(dir, h * bend * 0.44))
+        let tip = add(add(base, vec(0.0, h * 0.90, 0.0)), scale(dir, h * bend * 1.16))
+        let n = unit(vec(-sn * 0.18, 0.96, cs * 0.18))
+        let a = intro_vtx(mut m, sub(base, side), n, vec(0.0, 0.0, shade), INTRO_MAT_GRASS, shade, 0.0)
+        let b = intro_vtx(mut m, add(base, side), n, vec(1.0, 0.0, shade), INTRO_MAT_GRASS, shade, 0.0)
+        let c = intro_vtx(mut m, add(mid, scale(side, 0.62)), n, vec(1.0, 0.56, shade), INTRO_MAT_GRASS, shade, 0.0)
+        let d = intro_vtx(mut m, sub(mid, scale(side, 0.62)), n, vec(0.0, 0.56, shade), INTRO_MAT_GRASS, shade, 0.0)
+        let e = intro_vtx(mut m, tip, n, vec(0.5, 1.0, shade), INTRO_MAT_GRASS, shade, 0.0)
+        quad(mut m, a, b, c, d, INTRO_KIND_WORLD)
+        mesh_face(mut m, d, c, e, INTRO_KIND_WORLD)
+    }
+}
+
+// Soft organic multi-leaf California Artemisia sagebrush bush (slender narrow pointed botanical leaves!)
+priv fn a1_build_multi_leaf_sage(mut m: Mesh, cx: f32, cz: f32, rad_r: f32, time: f32, mut rng: Stream) {
+    let cy = intro_hill_y(cx, cz) - 0.018
+    let stems = if rad_r > 0.40 { 48u32 } else if rad_r > 0.28 { 34u32 } else { 24u32 }
+    let gust = 0.026 * (cx * 0.65 + cz * 0.35 - time * 2.4).sin()
+    for _ in 0u32..stems {
+        let ang = rng.next() * TAU
+        let elev = 0.14 + rng.next() * 0.82
+        let len = rad_r * (0.34 + 0.66 * rng.next())
+        let dir = unit(vec(ang.cos() * elev.cos(), elev.sin() * 0.78, ang.sin() * elev.cos()))
+        let s0 = vec(cx + dir.x * rad_r * 0.06, cy, cz + dir.z * rad_r * 0.06)
+        for k in 0u32..7 {
+            let t = 0.22 + (k.to_f32() / 6.0) * 0.78
+            let sway = gust * t * t * rad_r
+            let lp = add(add(s0, scale(dir, len * t)), vec(sway, 0.0, sway * 0.35))
+            let c = add(lp, vec((rng.next() - 0.5) * rad_r * 0.10, (rng.next() - 0.3) * rad_r * 0.08, (rng.next() - 0.5) * rad_r * 0.10))
+            let la = rng.next() * TAU
+            let le = (rng.next() - 0.05) * 0.85
+            let ld = unit(vec(la.cos() * le.cos(), le.sin() + 0.42, la.sin() * le.cos()))
+            let lside = scale(perp(ld), rad_r * (0.022 + 0.014 * rng.next()))
+            let llen = rad_r * (0.105 + 0.055 * rng.next())
+            let tip = add(c, scale(ld, llen))
+            let mid = add(c, scale(ld, llen * 0.46))
+            let shade = 0.52 + 0.42 * sat(t * 0.75 + dir.y * 0.30) + 0.12 * (rng.next() - 0.5)
+            let n = unit(add(ld, vec(0.0, 0.84, 0.0)))
+            let ia = intro_vtx(mut m, c, n, vec(0.0, 0.0, shade), INTRO_MAT_SAGE, shade, 0.0)
+            let ib = intro_vtx(mut m, add(mid, lside), n, vec(1.0, 0.50, shade), INTRO_MAT_SAGE, shade, 0.0)
+            let ic = intro_vtx(mut m, tip, n, vec(0.5, 1.0, shade), INTRO_MAT_SAGE, shade, 0.0)
+            let id = intro_vtx(mut m, sub(mid, lside), n, vec(0.0, 0.50, shade), INTRO_MAT_SAGE, shade, 0.0)
+            mesh_face(mut m, ia, ib, ic, INTRO_KIND_WORLD)
+            mesh_face(mut m, ia, ic, id, INTRO_KIND_WORLD)
+        }
+    }
+}
+
+// =============================================================================
+// Full 19-Bone Articulated DQS Guapagatchi (Sleek Boxy Suit, Swaying Side Braids, Crisp White Glasses!)
+// =============================================================================
+
+priv fn a1_append_dancing_guapagatchi(mut dst: Mesh, assets: IntroAssets, pos: V,
+                                      yaw_deg: f32, pitch_deg: f32, roll_deg: f32,
+                                      target_height: f32, step_phase: f32, kick_u: f32) {
+    let ku = ease(0.0, 1.0, sat(kick_u))
+    let surf_tilt = mixf(3.5 * (step_phase * 0.5).sin(), -10.0, ku)
+    let pose = intro_gatchi_pose_dance(step_phase, surf_tilt)
+    let s1 = step_phase.sin()
+    let c1 = step_phase.cos()
+    // Cheerful upward-pumping fists on the articulated 19-bone rig (EXACT REF f20/f45/f70/f98 — ZERO body morphing!)
+    pose.hand_l_mode = GATCHI_HAND_FIST
+    pose.hand_r_mode = GATCHI_HAND_FIST
+    pose.lens_glow = 0.28
+    pose.clavicle_l  = mix(vec(0.0, 10.0 + 6.0 * s1, 4.0 * c1), vec(0.0, 16.0, 6.0), ku)
+    pose.upper_arm_l = mix(vec(36.0 + 18.0 * s1, 64.0 + 14.0 * c1, 10.0 * s1), vec(34.0, 82.0, 16.0), ku)
+    pose.forearm_l   = mix(vec(38.0 + 14.0 * c1, 56.0 + 14.0 * s1, -16.0), vec(28.0, 72.0, -16.0), ku)
+    pose.clavicle_r  = mix(vec(0.0, -10.0 + 6.0 * s1, -4.0 * c1), vec(0.0, -16.0, -6.0), ku)
+    pose.upper_arm_r = mix(vec(36.0 - 18.0 * s1, -64.0 + 14.0 * c1, -10.0 * s1), vec(34.0, -82.0, -16.0), ku)
+    pose.forearm_r   = mix(vec(38.0 - 14.0 * c1, -56.0 + 14.0 * s1, 16.0), vec(28.0, -72.0, 16.0), ku)
+    if ku > 0.001 {
+        // Energetic articulated side-kick flourish (REF f70/f98!) with planted bent standing leg, camera-facing grin & flaring braids!
+        pose.pelvis_offset = mix(pose.pelvis_offset, vec(-0.012, 0.0, -0.014), ku)
+        pose.pelvis  = mix(pose.pelvis,  vec(4.0, -12.0, 8.0), ku)
+        pose.chest   = mix(pose.chest,   vec(4.0, 8.0, 8.0), ku)
+        pose.head    = mix(pose.head,    vec(-4.0, -8.0, -4.0), ku)
+        pose.thigh_l = mix(pose.thigh_l, vec(18.0, 10.0, 6.0), ku)
+        pose.shin_l  = mix(pose.shin_l,  vec(-28.0, 0.0, 0.0), ku)
+        pose.boot_l  = mix(pose.boot_l,  vec(10.0, -8.0, 0.0), ku)
+        pose.thigh_r = mix(pose.thigh_r, vec(58.0, -28.0, -14.0), ku)
+        pose.shin_r  = mix(pose.shin_r,  vec(-14.0, 0.0, 0.0), ku)
+        pose.boot_r  = mix(pose.boot_r,  vec(14.0, 8.0, 0.0), ku)
+    }
+    intro_add_gatchi_rigged(mut dst, assets, pose, pos, yaw_deg, pitch_deg, roll_deg, target_height, INTRO_KIND_CHAR)
+}
+
+priv fn a1_append_standing_guapagatchi(mut dst: Mesh, assets: IntroAssets, pos: V,
+                                       yaw_deg: f32, target_height: f32, time: f32) {
+    let pose = intro_gatchi_pose_stand_cool(time)
+    pose.lens_glow = 0.28
+    intro_add_gatchi_rigged(mut dst, assets, pose, pos, yaw_deg, 0.0, 0.0, target_height, INTRO_KIND_CHAR)
+}
+
+// =============================================================================
+// Lustrous High-Gloss Obsidian-Black Western Electric 500 Rotary Telephone
+// =============================================================================
+
+priv fn a1_build_bakelite_shell(mut m: Mesh, o: V, pr: Basis, s: f32, sq_xz: f32, sq_y: f32) {
+    // 8 smooth lofted beveled contour rings for authentic curved molded Western Electric 500 silhouette + anime squash-stretch!
+    let rings: [[f32; 4]; 8] = [
+        // y,    rx,    zf,     zb
+        [0.000, 0.116,  0.122, -0.108],
+        [0.012, 0.114,  0.120, -0.106],
+        [0.032, 0.107,  0.110, -0.102],
+        [0.056, 0.096,  0.090, -0.096],
+        [0.078, 0.084,  0.062, -0.088],
+        [0.094, 0.073,  0.036, -0.080],
+        [0.105, 0.064,  0.018, -0.072],
+        [0.111, 0.056,  0.008, -0.064]
+    ]
+    let segs = 36u32
+    let cols = segs + 1
+    let rows = 8u32
+    let start = m.points.len().to_u32()
+    for r in 0u64..8u64 {
+        let ry = rings[r][0] * s * sq_y
+        let rx = rings[r][1] * s * sq_xz
+        let zf = rings[r][2] * s * sq_xz
+        let zb = rings[r][3] * s * sq_xz
+        let zc = 0.5 * (zf + zb)
+        let rz = 0.5 * (zf - zb)
+        for i in 0u32..cols {
+            let th = TAU * i.to_f32() / segs.to_f32()
+            let cs = th.cos(); let sn = th.sin()
+            let sx = absf(cs).pow(0.42).copysign(cs)
+            let sz = absf(sn).pow(0.42).copysign(sn)
+            let loc = vec(sx * rx, ry, zc + sz * rz)
+            let _ = intro_vtx(mut m, intro_xform(o, pr, loc), vec(0.0, 1.0, 0.0), loc, INTRO_MAT_PHONE_BLK, 0.0, 0.0)
+        }
+    }
+    a1_recompute_grid_normals(mut m, start, cols, rows, true, false)
+    for r in 0u32..(rows - 1) {
+        for i in 0u32..segs {
+            let a = start + r * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, INTRO_KIND_WORLD)
+        }
+    }
+    let top_c = intro_vtx(mut m, intro_xform(o, pr, vec(0.0, 0.114 * s * sq_y, -0.028 * s * sq_xz)),
+                          basis_mul(pr, vec(0.0, 1.0, 0.0)), vec(0.0, 0.114 * s, -0.028 * s), INTRO_MAT_PHONE_BLK, 0.0, 0.0)
+    let top_r = start + (rows - 1) * cols
+    for i in 0u32..segs {
+        mesh_face(mut m, top_c, top_r + i, top_r + i + 1, INTRO_KIND_WORLD)
+    }
+}
+
+// Exact 120 BPM musical beat-bounce envelope anchored PEAK-ON-BEAT on exact ORIG beat frames (480, 488, 499, 506, 512, 520, 531, 538, 545, 551)!
+// Returns (hop_norm [0..1], squash_y, squash_xz, alt_sign [-1 or +1], arc_pulse [0..1]).
+priv fn a1_phone_beat_env(frame: u64) -> (f32, f32, f32, f32, f32) {
+    let ff = frame.to_f32()
+    let beats: [f32; 11] = [480.0, 488.0, 499.0, 506.0, 512.0, 520.0, 531.0, 538.0, 545.0, 551.0, 558.5]
+    let hop = 0.0f32
+    let sq_y = 1.0f32
+    let sq_xz = 1.0f32
+    let alt_s = 1.0f32
+    let pulse = 0.35f32
+    for bi in 0u64..11u64 {
+        let dt = ff - beats[bi]
+        let sgn = if (bi & 1) == 0 { 1.0f32 } else { -1.0f32 }
+        if dt >= -3.6 && dt < -2.0 {
+            // Brief anticipation squash right before beat launch!
+            let ant = (dt + 3.6) / 1.6
+            sq_y = lo(sq_y, 1.0 - 0.065 * ant)
+            sq_xz = hi(sq_xz, 1.0 + 0.042 * ant)
+            alt_s = sgn
+        } else if dt >= -2.0 && dt <= 2.6 {
+            // Snappy parabolic elastic anime hop PEAKING RIGHT ON THE EXACT BEAT FRAME (dt ~= 0.0)!
+            let u = (dt + 2.0) / 4.6
+            let h_b = (u * PI).sin().pow(0.75)
+            if h_b > hop {
+                hop = h_b
+                sq_y = 1.0 + 0.075 * h_b
+                sq_xz = 1.0 - 0.040 * h_b
+                alt_s = sgn
+                pulse = hi(pulse, 0.55 + 0.45 * h_b)
+            }
+        } else if dt > 2.6 && dt <= 4.4 {
+            // Cushioned landing recovery squash FLUSH on desk between beats (e.g. f484: hop == 0.0, ZERO desk clipping!)
+            let lu = (dt - 2.6) / 1.8
+            let lsq = (lu * PI).sin()
+            sq_y = lo(sq_y, 1.0 - 0.085 * lsq)
+            sq_xz = hi(sq_xz, 1.0 + 0.055 * lsq)
+            alt_s = sgn
+        }
+    }
+    (hop, sq_y, sq_xz, alt_s, pulse)
+}
+
+priv fn a1_build_hero_rotary_phone(mut m: Mesh, pos: V, yaw_deg: f32, rattle_x: f32, rattle_y: f32,
+                                   rattle_roll: f32, handset_lift: f32, handset_tilt: f32, sc: f32,
+                                   sq_xz: f32, sq_y: f32) {
+    let pr = euler(0.0, rad(yaw_deg), rad(rattle_roll))
+    // Automatically lift tilted base corner by |sin(roll)| * half_width so tilted base NEVER clips into oak desktop!
+    let tilt_lift = absf(rad(rattle_roll).sin()) * 0.122 * sc * sq_xz
+    let o = add(pos, vec(rattle_x * sc, hi(0.0, rattle_y * sc) + tilt_lift, 0.0))
+    let s = sc
+
+    a1_build_bakelite_shell(mut m, o, pr, s, sq_xz, sq_y)
+
+    // Recessed brushed-chrome & Bakelite circular fingerwheel tilted flush (-42 deg upward!) on sloped front face!
+    let dial_r = compose(pr, euler(rad(-42.0), 0.0, 0.0))
+    let dial_c = intro_xform(o, pr, vec(0.0, 0.068 * s * sq_y, 0.072 * s * sq_xz))
+    let dial_n = basis_mul(dial_r, vec(0.0, 0.0, 1.0))
+    intro_cyl(mut m, sub(dial_c, scale(dial_n, 0.012 * s)), add(dial_c, scale(dial_n, 0.005 * s)),
+              0.058 * s, 0.054 * s, 32, INTRO_MAT_PHONE_BLK, 0.0)
+    intro_cyl(mut m, add(dial_c, scale(dial_n, 0.004 * s)), add(dial_c, scale(dial_n, 0.011 * s)),
+              0.050 * s, 0.049 * s, 32, A1_MAT_PHONE_DIAL_RING, 0.0)
+    // 10 crisp silver-beveled finger holes around wheel!
+    for k in 0u64..10u64 {
+        let ang = rad(-34.0 + k.to_f32() * 26.5)
+        let hx = ang.cos() * 0.037 * s
+        let hy = ang.sin() * 0.037 * s
+        let hp = add(dial_c, basis_mul(dial_r, vec(hx, hy, 0.010 * s)))
+        intro_cyl(mut m, hp, add(hp, scale(dial_n, 0.0046 * s)), 0.0072 * s, 0.0067 * s, 12, INTRO_MAT_KEYCAP, 0.0)
+        intro_cyl(mut m, add(hp, scale(dial_n, 0.003 * s)), add(hp, scale(dial_n, 0.0062 * s)), 0.0046 * s, 0.0044 * s, 12, INTRO_MAT_PHONE_BLK, 0.0)
+    }
+    // Warm cream/ivory central number card & brushed chrome collar (crisp & prominent like Orig!)
+    intro_cyl(mut m, add(dial_c, scale(dial_n, 0.008 * s)), add(dial_c, scale(dial_n, 0.0155 * s)),
+              0.030 * s, 0.029 * s, 26, INTRO_MAT_CHROME, 0.0)
+    intro_cyl(mut m, add(dial_c, scale(dial_n, 0.011 * s)), add(dial_c, scale(dial_n, 0.0185 * s)),
+              0.0265 * s, 0.0265 * s, 26, INTRO_MAT_KEYCAP, 0.0)
+    // Brushed chrome curved finger stop on lower-right
+    let stop_p = add(dial_c, basis_mul(dial_r, vec(0.038 * s, -0.025 * s, 0.016 * s)))
+    intro_box(mut m, stop_p, vec(0.016 * s, 0.0045 * s, 0.0045 * s), compose(dial_r, euler(0.0, 0.0, rad(-34.0))), INTRO_MAT_CHROME, 0.0)
+
+    // Sleek glossy obsidian-black sculpted cradle horns
+    for sx in [-1.0f32, 1.0f32] {
+        intro_box(mut m, intro_xform(o, pr, vec(sx * 0.048 * s, 0.122 * s, -0.028 * s)),
+                  vec(0.015 * s, 0.022 * s, 0.028 * s), pr, INTRO_MAT_PHONE_BLK, 0.0)
+        intro_cyl(mut m, intro_xform(o, pr, vec(sx * 0.048 * s, 0.108 * s, -0.020 * s)),
+                  intro_xform(o, pr, vec(sx * 0.048 * s, 0.136 * s, -0.020 * s)), 0.0085 * s, 0.0075 * s, 10, INTRO_MAT_PHONE_BLK, 0.0)
+    }
+
+    // Heavy contoured glossy black Bakelite handset rattling & hovering right above cradle!
+    let h_yaw = yaw_deg + rattle_roll * 1.2
+    let hr = euler(rad(handset_lift * 6.0), rad(h_yaw), rad(handset_tilt))
+    let ho = add(o, vec(0.0, (0.026 + handset_lift * 0.044) * s, -0.016 * s))
+    intro_tube(mut m,
+               intro_xform(ho, hr, vec(-0.118 * s, 0.122 * s, -0.018 * s)),
+               intro_xform(ho, hr, vec(-0.054 * s, 0.168 * s, -0.018 * s)),
+               intro_xform(ho, hr, vec( 0.054 * s, 0.168 * s, -0.018 * s)),
+               intro_xform(ho, hr, vec( 0.118 * s, 0.122 * s, -0.018 * s)),
+               0.022 * s, 18, 14, INTRO_MAT_PHONE_BLK)
+    for sx in [-1.0f32, 1.0f32] {
+        let cup_top = intro_xform(ho, hr, vec(sx * 0.116 * s, 0.124 * s, -0.018 * s))
+        let cup_bot = intro_xform(ho, hr, vec(sx * 0.120 * s, 0.076 * s, -0.018 * s))
+        intro_sphere(mut m, cup_top, 0.030 * s, hr, 14, 10, INTRO_MAT_PHONE_BLK, 0.0)
+        intro_cyl(mut m, cup_bot, cup_top, 0.042 * s, 0.030 * s, 24, INTRO_MAT_PHONE_BLK, 0.0)
+        intro_cyl(mut m, add(cup_bot, basis_mul(hr, vec(0.0, -0.007 * s, 0.0))), cup_bot,
+                  0.038 * s, 0.042 * s, 24, INTRO_MAT_RUBBER, 0.0)
+    }
+
+    // Smooth high-density 64-step true helical spring-coiled black telephone cord!
+    let c_start = intro_xform(ho, hr, vec(0.138 * s, 0.092 * s, -0.014 * s))
+    let c_end = intro_xform(o, pr, vec(0.36 * s, 0.010 * s, 0.04 * s))
+    let cord_dir = unit(sub(c_end, c_start))
+    let (ct, cb) = a1_onb(cord_dir)
+    let steps_c = 64u32
+    let prev_c = c_start
+    for i in 1u32..(steps_c + 1) {
+        let u = i.to_f32() / steps_c.to_f32()
+        let base_p = mix(c_start, c_end, u)
+        let sag = -0.026 * s * (u * PI).sin()
+        let ang = u * TAU * 10.5
+        let cr = 0.0115 * s * smooth(0.0, 0.08, u)
+        let ring_off = add(scale(ct, cr * ang.cos()), scale(cb, cr * ang.sin()))
+        let pt = add(add(base_p, vec(0.0, sag, 0.0)), ring_off)
+        intro_cyl(mut m, prev_c, pt, 0.0054 * s, 0.0054 * s, 8, INTRO_MAT_PHONE_BLK, 0.0)
+        prev_c = pt
+    }
+}
+
+// =============================================================================
+// Studio-Grade Poses (1D Chair Spin, 1E Natural Cloud-Parting Giant, 1G Cool Recline Feet-Up!)
+// =============================================================================
+
+priv fn a1_pose_chair_spin(anchors: [V], spin_t: f32, bar_zup: V) -> Pose {
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let w = (spin_t * 7.5).sin()
+    // WHIPPED HORIZONTALLY BACKWARD INTO VORTEX (prone superman suction!), right hand IK-locked onto mustard chair chrome armrest, HUGE grinning face close to lens!
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(4.0, 6.0, -8.0))
+    pose.joints[HIPS.to_u64()].pos = vec(0.0, 0.0, 0.925)
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(6.0, 4.0, -4.0))
+    let chest_r = rot(8.0, 2.0, -2.0)
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, chest_r)
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(-44.0, -4.0, 8.0))
+    let head_rot = rot(-60.0 + 2.5 * w, -4.0, 26.0)
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        let rest_th = vec(s * 0.031, -0.016, -0.413)
+        let rest_sh = vec(s * 0.028, 0.016, -0.409)
+        // Kicked trailing legs fluttering dynamically backward toward the purple cosmic vortex!
+        let kick_b = if side == 0 { 0.14 + 0.06 * w } else { -0.08 - 0.06 * w }
+        let targ_th = vec(s * 0.12, 0.12 + kick_b, -0.38)
+        let targ_sh = vec(s * 0.10, 0.24 - kick_b * 0.5, -0.34)
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, swing(rest_th, targ_th))
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, swing(rest_sh, targ_sh))
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(-24.0, 0.0, s * 10.0))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(-24.0, 0.0, s * 10.0))
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, chest_r)
+        if side == 0 {
+            // Exact 2-bone IK clamping right wrist/hand DIRECTLY onto the mustard swivel chair chrome armrest bar!
+            intro_connect_arm_ik(mut pose, 0, bar_zup, vec(-0.90, -0.40, 0.35), rot(12.0, 0.0, -22.0))
+        } else {
+            // Left arm whipped back dynamically toward vortex behind!
+            intro_connect_arm_dirs(mut pose, 1, vec(0.54, 0.52, -0.66), vec(0.42, 0.72, -0.54), Basis {})
+        }
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent,
+                    compose(head_rot, rot(34.0 + 10.0 * (spin_t * 11.0 + k.to_f32()).sin(), 8.0 * w, 0.0)))
+        }
+    }
+    pose
+}
+
+// Broad-Shouldered 3/4-Rightward Giant Guap Cloud-Parting Reveal Pose (+36 deg 3/4 chest + aligned CLAVICLE, left arm HIGH & CLEAR pushing storm clouds right!)
+priv fn a1_pose_giant_reveal(anchors: [V], open_u: f32, time: f32) -> Pose {
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let u = sat(open_u)
+    let push_u = smooth(0.06, 0.94, u)
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(0.0, 0.0, 4.0))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(2.0, 0.0, 8.0))
+    let chest_r = rot(3.0, 0.0, 14.0)
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, chest_r)
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(2.0, 0.0, 0.0))
+    // Commanding lifted chin slightly angled across his +38 deg 3/4 rightward chest (paired with g_yaw = +24 deg!)
+    let head_rot = rot(-5.0 + 0.5 * (time * 1.1).sin(), 0.0, -8.0)
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, rot(0.0, -s * 6.0, 0.0))
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, rot(0.0, 0.0, 0.0))
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(0.0, 0.0, 0.0))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(0.0, 0.0, 0.0))
+        // Pass chest_r directly into CLAVICLE_R/L so square shoulders rotate cleanly WITH his +38 deg 3/4 chest!
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, chest_r)
+        if side == 0 {
+            // Right arm (screen-LEFT, pulled cleanly inward & slightly lifted so HUGE cupped Hand.R + mini Desk stay 100% uncropped inside frame!)
+            intro_connect_arm_dirs(mut pose, 0, vec(-0.54, -0.34, -0.56), vec(-0.08, -0.94, 0.08), Basis {})
+        } else {
+            // Left arm (screen-RIGHT): reaches out-right at u~=0.78 pressing open stylized Hand.L DIRECTLY into the fiery-rimmed dark storm cloud arch!
+            intro_connect_arm_dirs(mut pose, 1,
+                vec(mixf(0.46, 0.78, push_u), mixf(-0.52, -0.24, push_u), mixf(-0.48, -0.14, push_u)),
+                vec(mixf(0.24, 0.50, push_u), mixf(-0.46, -0.28, push_u), mixf(0.84, 0.78, push_u)),
+                Basis {})
+        }
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_rot, rot(3.0, 0.0, 0.0)))
+        }
+    }
+    pose
+}
+
+// Rebuilt Shot 1G Pose (V5): Fluid 3/4 forward-lean seated (443..448) -> lazily reclined in wide amber chair with
+// NATURALLY BENT (~58 deg) RELAXED KNEES & CROSSED ANKLES RESTING SOLIDLY ON THE WARM OAK DESK (ZERO hovering, ZERO clipping!)
+priv fn a1_pose_feet_up(anchors: [V], kick_u: f32, lean_u: f32, time: f32) -> Pose {
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let u = ease(0.0, 1.0, sat(kick_u))
+    let lu = ease(0.0, 1.0, sat(lean_u))
+    let breath = (time * 1.8).sin()
+    let sway = (time * 2.4).cos() * u
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(mixf(12.0 + 6.0 * lu, -28.0, u), mixf(-6.0, 8.0, u), mixf(8.0, -14.0, u)))
+    pose.joints[HIPS.to_u64()].pos = vec(0.0, mixf(-0.04 + 0.03 * lu, 0.16, u), mixf(0.50, 0.54, u))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(mixf(12.0 + 7.0 * lu, -18.0, u) + 0.5 * breath, mixf(-4.0, 5.0, u), mixf(10.0, -14.0, u)))
+    let chest_r = rot(mixf(14.0 + 8.0 * lu, -10.0, u) + 0.7 * breath, mixf(-4.0, 4.0, u), mixf(14.0, -14.0, u))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, chest_r)
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(mixf(20.0 + 10.0 * lu, 16.0, u), mixf(4.0, -4.0, u), mixf(-2.0, 10.0, u)))
+    let head_rot = rot(mixf(30.0 + 14.0 * lu, 14.0, u) + 0.8 * breath, mixf(4.0, -4.0, u), mixf(-4.0, 16.0, u))
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        let rest_th = vec(s * 0.031, -0.016, -0.413)
+        let rest_sh = vec(s * 0.028, 0.016, -0.409)
+        // Seated tucked steeply down behind desk panel so ZERO knee geometry clips through the walnut front panel at f443..448!
+        let th_down = vec(s * 0.08, -0.12, -0.39)
+        let sh_down = vec(s * 0.06,  0.12, -0.40)
+        // V5 RELAXED ~58-DEG BENT KNEES: thighs angle comfortably UP-forward to bent knees above desk,
+        // shins bend cleanly DOWNWARD (~58 deg!) so crossed calves & boot heels REST SOLIDLY ON THE OAK DESKTOP beside globe!
+        let th_up = if side == 0 { unit(vec(-0.56, -0.58, 0.59)) } else { unit(vec(-0.50, -0.60, 0.63 + 0.015 * sway)) }
+        let sh_up = if side == 0 { unit(vec(-0.76, -0.61, -0.22)) } else { unit(vec(-0.78, -0.58, -0.20 + 0.02 * sway)) }
+        let targ_th = mix(th_down, th_up, u)
+        let targ_sh = mix(sh_down, sh_up, u)
+        let r_th = swing(rest_th, targ_th)
+        let r_sh = swing(rest_sh, targ_sh)
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, r_th)
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, r_sh)
+        // Exact orthonormal upright dress-shoe Basis: boot heels resting solidly on oak desk, toes standing tall & casual beside globe!
+        let foot_r = if u > 0.02 {
+            let toe_down = basis_mul(r_sh, vec(0.0, -1.0, 0.0))
+            let sole_down = basis_mul(r_sh, vec(0.0, 0.0, -1.0))
+            let toe_up = if side == 0 { unit(vec(0.10, -0.16, 0.98)) } else { unit(vec(0.18 + 0.03 * sway, -0.20, 0.96)) }
+            let sole_up = if side == 0 { unit(vec(-0.88, -0.46, 0.06)) } else { unit(vec(-0.82, -0.56, 0.08)) }
+            let by = neg(unit(mix(toe_down, toe_up, u)))
+            let bz0 = neg(unit(mix(sole_down, sole_up, u)))
+            let bx = unit(cross(by, bz0))
+            let bz = unit(cross(bx, by))
+            Basis { x: bx, y: by, z: bz }
+        } else {
+            r_sh
+        }
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, foot_r)
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, foot_r)
+
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, chest_r)
+        // Arms angled cleanly behind/over desktop (ZERO wrist clipping through the front walnut panel!)
+        intro_connect_arm_dirs(mut pose, side, vec(s * 0.28, mixf(-0.08, 0.22, u), -0.95),
+                               vec(s * -0.08, mixf(-0.22, -0.26, u), -0.96), Basis {})
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_rot, rot(4.0, 0.0, 0.0)))
+        }
+    }
+    pose
+}
+
+// =============================================================================
+// Studio-Grade 1-Bounce GI, Soft Area Shadows, Mirror Reflections & Tactile Materials
+// =============================================================================
+
+priv fn a1_bounce_rad(mesh: Mesh, h: Hit, sun_dir: V, sun_col: V, amb_col: V) -> V {
+    let pt = sample(mesh, h)
+    let kind = mesh.faces[h.id.to_u64()].kind
+    let nl = sat(dot(pt.n, sun_dir))
+    let e = add(amb_col, scale(sun_col, nl * 0.85))
+    if kind == INTRO_KIND_CHAR || kind == INTRO_KIND_GIANT { return mul(pt.local, e) }
+    let id = (pt.attr.x + 0.5).to_u32()
+    let c = vec(0.42, 0.34, 0.22)
+    if id == INTRO_MAT_TERRAIN { c = vec(0.52, 0.32, 0.12) }
+    else if id == INTRO_MAT_GRASS { c = vec(0.68, 0.44, 0.16) }
+    else if id == INTRO_MAT_SAGE { c = vec(0.30, 0.36, 0.30) }
+    else if id == INTRO_MAT_DESK_TOP { c = vec(0.86, 0.81, 0.69) }
+    else if id == INTRO_MAT_WALNUT || id == A1_MAT_DESK_WALNUT_SMOOTH { c = vec(0.26, 0.12, 0.05) }
+    else if id == INTRO_MAT_MUSTARD { c = vec(0.72, 0.32, 0.04) }
+    else if id == INTRO_MAT_TOOLBOX_RED { c = vec(0.72, 0.04, 0.04) }
+    else if id == INTRO_MAT_CABINET_BEIGE { c = vec(0.74, 0.60, 0.42) }
+    else if id == INTRO_MAT_CRT_BEIGE || id == INTRO_MAT_KEYCAP { c = vec(0.78, 0.71, 0.56) }
+    else if id == INTRO_MAT_PHONE_BLK || id == INTRO_MAT_RUBBER || id == INTRO_MAT_BLAZER { c = vec(0.02, 0.022, 0.028) }
+    else if id == INTRO_MAT_GLOBE_MAP { c = vec(0.58, 0.34, 0.12) }
+    else if id == INTRO_MAT_RADIO_DIAL { return vec(1.1, 0.78, 0.38) }
+    mul(c, e)
+}
+
+priv fn a1_shade_world_hd(mesh: Mesh, v: Vertex, n: V, g: V, wo: V,
+                          sun_dir: V, sun_col: V, amb_col: V, rim_col: V, sky_env_col: V,
+                          shadows: bool, gi_enable: bool, time: f32, mut rng: Stream) -> V {
+    let id = (v.attr.x + 0.5).to_u32()
+    let p = v.p
+    let loc = v.local
+    let alb = vec(0.5, 0.5, 0.5)
+    let rough = 0.45f32
+    let metal = 0.0f32
+    let f0 = splat(0.04)
+    let emit = V {}
+    let wool_sheen = 0.0f32
+    let sss_warm = 0.0f32
+
+    if id == INTRO_MAT_TERRAIN {
+        let n1 = intro_fbm(vec(p.x * 0.17, p.z * 0.17, 1.2), 3)
+        let n2 = intro_fbm(vec(p.x * 1.9, p.z * 0.95, 3.5), 2)
+        let straw = noise(vec(p.x * 30.0 + p.z * 8.0, p.z * 14.0, 2.0))
+        let cshad = 0.38 + 0.62 * smooth(-0.18, 0.22, intro_fbm(vec(p.x * 0.052 + 0.7 + time * 0.12, p.z * 0.072, 8.1), 2))
+        let c0 = mix(vec(0.42, 0.24, 0.09), vec(0.74, 0.46, 0.18), sat(0.46 + 0.74 * n1 + 0.24 * n2))
+        alb = scale(mix(vec(0.18, 0.10, 0.042), c0, sat(0.52 + 0.54 * n2)),
+                    (0.84 + 0.28 * straw) * mixf(1.0, cshad, smooth(6.0, 26.0, -p.z)))
+        rough = 0.90
+    } else if id == INTRO_MAT_GRASS {
+        // Warm California golden-wheat / amber-ochre grass strands: rich umber shadow roots (#4A3418) -> luminous sunlit gold-amber tips (#D8A860)!
+        let gy = sat(loc.y)
+        let root_c = vec(0.11, 0.058, 0.018)
+        let mid_c = vec(0.62, 0.36, 0.11)
+        let tip_c = vec(0.96, 0.66, 0.24)
+        let g_col = mix(mix(root_c, mid_c, smooth(0.0, 0.55, gy)), tip_c, smooth(0.48, 1.0, gy))
+        alb = scale(g_col, hi(0.60, v.attr.y))
+        rough = 0.68
+    } else if id == INTRO_MAT_SAGE {
+        alb = scale(mix(vec(0.14, 0.17, 0.14), vec(0.42, 0.46, 0.41), sat(loc.y)), hi(0.45, v.attr.y))
+        rough = 0.86
+    } else if id == A1_MAT_OAK_DARK {
+        alb = scale(vec(0.055, 0.068, 0.048), 0.75 + 0.38 * noise(scale(p, 2.2)))
+        rough = 0.94
+    } else if id == INTRO_MAT_DESK_TOP {
+        // Warm vintage honey-oak parchment desktop with subtle wood-grain (calibrated to REF luma ~81 across 1G & 1H!)
+        let gr = 0.92 + 0.10 * (loc.x * 26.0 + 2.2 * noise(scale(loc, 18.0))).sin()
+        alb = scale(vec(0.64, 0.50, 0.32), gr); f0 = splat(0.050); rough = 0.26
+    } else if id == INTRO_MAT_WALNUT {
+        let gr = 0.84 + 0.20 * (loc.x * 40.0 + loc.y * 32.0 + 2.5 * noise(scale(loc, 16.0))).sin()
+        alb = scale(vec(0.26, 0.12, 0.052), gr); f0 = splat(0.054); rough = 0.26
+    } else if id == A1_MAT_DESK_WALNUT_SMOOTH {
+        let gr = 0.90 + 0.12 * noise(vec(p.x * 5.0, p.y * 30.0, 1.4))
+        alb = scale(vec(0.25, 0.11, 0.048), gr); f0 = splat(0.050); rough = 0.28
+    } else if id == INTRO_MAT_MUSTARD {
+        // V3 Glossy saddle-amber leather with scale-invariant burnt-sienna star-creased 6-button tufting!
+        let grain = 0.94 + 0.08 * noise(scale(loc, 170.0))
+        let tuft = 1.0f32
+        if v.attr.y > 1.5 {
+            let hx = if v.attr.z > 0.01 { v.attr.z } else { 0.328f32 }
+            let hy = hx * 0.701
+            let dx = lo(absf(loc.x - hx * 0.475), lo(absf(loc.x), absf(loc.x + hx * 0.475)))
+            let dy = lo(absf(loc.y - hy * 0.355), absf(loc.y + hy * 0.355))
+            let r = (dx * dx + dy * dy).sqrt() / hx
+            let star = lo(absf(dx - dy), absf(dx + dy)) * 0.707 / hx
+            let dimple = 0.34 + 0.66 * ease(0.025, 0.175, r)
+            let cr_hv = 0.74 + 0.26 * ease(0.010, 0.065, lo(dx / hx, dy / hy))
+            let cr_x = 0.80 + 0.20 * ease(0.008, 0.045, star)
+            tuft = dimple * cr_hv * mixf(1.0, cr_x, ease(0.26, 0.04, r))
+        }
+        alb = scale(mix(vec(0.26, 0.085, 0.012), vec(0.80, 0.38, 0.045), tuft), grain)
+        f0 = splat(0.072); rough = 0.13
+    } else if id == INTRO_MAT_CHROME {
+        f0 = vec(0.93, 0.94, 0.97); rough = 0.06; metal = 1.0
+    } else if id == INTRO_MAT_RUBBER {
+        alb = vec(0.025, 0.027, 0.032); rough = 0.56
+    } else if id == INTRO_MAT_PHONE_BLK {
+        // LIQUID PIANO-BLACK OBSIDIAN BAKELITE LACQUER (pitch-black core + razor-sharp mirror sky reflections!)
+        alb = vec(0.0006, 0.0008, 0.0012); f0 = splat(0.072); rough = 0.028
+    } else if id == A1_MAT_PHONE_DIAL_RING {
+        alb = vec(0.006, 0.007, 0.009); f0 = splat(0.075); rough = 0.09
+    } else if id == INTRO_MAT_CRT_BEIGE {
+        alb = scale(vec(0.76, 0.70, 0.56), 0.97 + 0.03 * noise(scale(loc, 90.0))); rough = 0.34
+    } else if id == INTRO_MAT_CRT_SCREEN {
+        let scan = 0.94 + 0.06 * (loc.y * 480.0).sin()
+        alb = scale(vec(0.030, 0.046, 0.042), scan); f0 = splat(0.095); rough = 0.04
+    } else if id == INTRO_MAT_KEYCAP {
+        alb = vec(0.86, 0.81, 0.69); rough = 0.30
+    } else if id == INTRO_MAT_RADIO_GRILLE {
+        let sl = if fract((loc.y + 1.0) * 105.0) < 0.42 { 0.40f32 } else { 1.0f32 }
+        alb = scale(vec(0.74, 0.62, 0.44), sl); rough = 0.68
+    } else if id == INTRO_MAT_RADIO_DIAL {
+        alb = vec(0.94, 0.80, 0.50); emit = vec(0.62, 0.38, 0.12); rough = 0.14
+    } else if id == INTRO_MAT_GLOBE_MAP {
+        let land = smooth(0.02, 0.15, intro_fbm(scale(loc, 2.35), 4))
+        let lat = absf(fract((loc.y + 1.0) * 6.0) - 0.5)
+        let lon = absf(fract((loc.z.atan2(loc.x) / TAU + 1.0) * 12.0) - 0.5)
+        let grid_l = if lat < 0.022 || lon < 0.022 { 0.62f32 } else { 1.0f32 }
+        alb = scale(mix(vec(0.34, 0.20, 0.08), vec(0.76, 0.46, 0.16), land), grid_l)
+        f0 = splat(0.072); rough = 0.13
+    } else if id == INTRO_MAT_BRASS {
+        f0 = vec(0.85, 0.60, 0.20); rough = 0.14; metal = 1.0
+    } else if id == INTRO_MAT_TOOLBOX_RED {
+        alb = vec(0.72, 0.036, 0.034); f0 = splat(0.070); rough = 0.14
+    } else if id == INTRO_MAT_CABINET_BEIGE {
+        let base_c = if v.attr.y > 0.5 { vec(0.70, 0.56, 0.38) } else { vec(0.76, 0.62, 0.44) }
+        alb = scale(base_c, 0.98 + 0.025 * noise(scale(loc, 40.0))); f0 = splat(0.052); rough = 0.28
+    } else if id == INTRO_MAT_BLAZER || id == INTRO_MAT_BLAZER_SATIN || id == A1_MAT_BLAZER_WOOL {
+        let twill = ((loc.y * 320.0 + absf(fract(loc.z * 90.0) - 0.5) * 16.0).sin()) * 0.5 + 0.5
+        let micro = 0.88 + 0.16 * twill
+        alb = scale(if id == INTRO_MAT_BLAZER_SATIN { vec(0.030, 0.033, 0.042) } else { vec(0.032, 0.034, 0.042) }, micro)
+        f0 = splat(0.060); rough = if id == INTRO_MAT_BLAZER_SATIN { 0.22 } else { 0.54 }; wool_sheen = 0.28
+    } else if id == INTRO_MAT_BLAZER_BTN {
+        alb = vec(0.014, 0.014, 0.018); f0 = splat(0.088); rough = 0.14
+    } else if id == INTRO_MAT_RADIO_NEEDLE {
+        alb = vec(0.92, 0.06, 0.04); emit = vec(0.35, 0.04, 0.02); rough = 0.18
+    } else if id == INTRO_MAT_OAK_TREE {
+        let leaf = 0.72 + 0.42 * intro_fbm(scale(p, 2.5), 2)
+        alb = scale(vec(0.11, 0.14, 0.085), leaf); rough = 0.82
+    } else if id == INTRO_MAT_LED_GRN {
+        alb = vec(0.15, 0.92, 0.25); emit = vec(0.4, 2.6, 0.5); rough = 0.20
+    } else if id == A1_MAT_CUFF_SUIT {
+        // Crisp lengthwise tailored worsted-wool pinstripes matching Giant Guap's torso blazer seamlessly!
+        let stripe_u = if absf(loc.x) > 0.0001 || absf(loc.y) > 0.0001 { loc.x } else { p.x * 3.8 + p.y * 1.8 }
+        let st = bell((fract(stripe_u + 0.5) - 0.5) / 0.088)
+        let twill = 0.92 + 0.10 * noise(scale(p, 24.0))
+        alb = scale(add(vec(0.095, 0.088, 0.105), scale(vec(0.092, 0.086, 0.082), st)), twill)
+        rough = 0.54; wool_sheen = 0.24
+    } else if id == A1_MAT_CUFF_SHIRT {
+        alb = vec(0.88, 0.84, 0.78); rough = 0.42; wool_sheen = 0.12
+    } else if id == A1_MAT_PAPER {
+        alb = vec(0.95, 0.92, 0.86); rough = 0.52; emit = vec(0.10, 0.09, 0.08)
+    } else if id == A1_MAT_ROCK {
+        let rk = 0.65 + 0.45 * intro_fbm(scale(p, 2.2), 3)
+        alb = scale(vec(0.24, 0.18, 0.20), rk); rough = 0.86
+    } else if id == INTRO_MAT_WHITE_FLAT {
+        return vec(2.6, 2.6, 2.6)
+    } else if id == INTRO_MAT_BLACK_FLAT {
+        return vec(0.008, 0.008, 0.010)
+    }
+
+    // Subtle tactile micro-normal bump on leather, walnut & worsted wool!
+    let sn = n
+    if id == INTRO_MAT_MUSTARD || id == INTRO_MAT_WALNUT || id == INTRO_MAT_BLAZER {
+        let freq = if id == INTRO_MAT_MUSTARD { 140.0f32 } else { 85.0f32 }
+        let amp = 0.048f32
+        let (bt, bb) = a1_onb(n)
+        let bx = noise(scale(loc, freq))
+        let by = noise(add(scale(loc, freq), vec(11.3, 7.7, 3.1)))
+        sn = unit(add(n, add(scale(bt, bx * amp), scale(bb, by * amp))))
+        if dot(sn, wo) <= 0.02 { sn = n }
+    }
+
+    let o = add(p, scale(g, 0.0012))
+    let key = a1_jitter_dir(sun_dir, 0.082, rng.next(), rng.next())
+    let nl = dot(sn, key)
+    let vis = 1.0f32
+    if shadows && nl > 0.005 {
+        if trace(mesh, Ray { o, d: key }, SOLID_MASK, 28.0, true).id >= 0 { vis = 0.14 }
+    }
+
+    // True 1-Bounce Cosine Hemisphere Global Illumination + Crevice Ambient Occlusion!
+    let ao = 1.0f32
+    let gi_col = scale(sky_env_col, 0.56)
+    if gi_enable {
+        let gi_d = a1_cosine(sn, rng.next(), rng.next())
+        let gi_len = if id == INTRO_MAT_GRASS { 0.28f32 } else if id == INTRO_MAT_TERRAIN { 3.2f32 } else { 4.2f32 }
+        let gi_h = trace(mesh, Ray { o, d: gi_d }, SOLID_MASK, gi_len, false)
+        let ao_min = if id == INTRO_MAT_GRASS || id == INTRO_MAT_SAGE { 0.54f32 } else { 0.24f32 }
+        let ao_ref = if id == INTRO_MAT_GRASS { 0.14f32 } else if id == INTRO_MAT_TERRAIN { 1.15f32 } else { 0.42f32 }
+        if gi_h.id >= 0 {
+            ao = ao_min + (1.0 - ao_min) * sat(gi_h.t / ao_ref)
+            gi_col = scale(a1_bounce_rad(mesh, gi_h, sun_dir, sun_col, amb_col), 0.65)
+        }
+    }
+
+    // True 1-Bounce Raytraced Specular Reflections on chrome, brass, glossy Bakelite, CRT glass & globe!
+    let rd = unit(reflect(neg(wo), sn))
+    let env_ref = if id == INTRO_MAT_PHONE_BLK {
+        // High-contrast piano-lacquer studio reflections: jet-black shadow zones + bright crisp sky-ridge specular ribbons!
+        let sky_band = smooth(0.18, 0.56, rd.y)
+        let ridge = smooth(0.32, 0.72, a1_cumulus_field(rd.x * 2.2 + time * 0.05, rd.z * 2.2, 1.3))
+        let dark_env = vec(0.015, 0.016, 0.020)
+        let bright_env = scale(sky_env_col, 1.45 + 1.15 * ridge)
+        mix(dark_env, bright_env, sky_band * (0.28 + 0.72 * ridge))
+    } else if rd.y > 0.0 { scale(sky_env_col, 0.72 + 0.55 * sat(rd.y)) }
+      else { mix(vec(0.28, 0.18, 0.09), scale(sky_env_col, 0.65), sat(1.0 + rd.y * 2.2)) }
+    if metal > 0.5 || rough < 0.22 {
+        let rh = trace(mesh, Ray { o, d: rd }, SOLID_MASK, 14.0, false)
+        if rh.id >= 0 {
+            env_ref = mix(env_ref, a1_bounce_rad(mesh, rh, sun_dir, sun_col, amb_col), 0.88 * (1.0 - rough))
+        }
+    }
+
+    let nv = sat(dot(sn, wo))
+    let fres = mix(f0, splat(1.0), p5(1.0 - nv))
+    let sky_hemi = 0.5 + 0.5 * sn.y
+    let is_foliage = id == INTRO_MAT_TERRAIN || id == INTRO_MAT_GRASS || id == INTRO_MAT_SAGE || id == A1_MAT_OAK_DARK
+    // V3 Hard-Stepped Anime Cel-Shading on furniture, glossy amber chair, blazer, palm & props (soft wrap preserved on hills/grass!)
+    let amb = if is_foliage {
+        mix(gi_col, mix(scale(amb_col, 0.48), scale(amb_col, 1.15), sky_hemi), 0.30)
+    } else {
+        scale(mix(gi_col, mix(scale(amb_col, 0.36), scale(amb_col, 0.96), sky_hemi), 0.36), 0.78)
+    }
+    let diff_term = if is_foliage {
+        let wrap_f = if id == INTRO_MAT_GRASS || id == INTRO_MAT_SAGE { 0.42f32 } else { 0.06f32 }
+        sat((nl + wrap_f) / (1.0 + wrap_f)) * vis
+    } else {
+        // Crisp 3-band high-budget anime cel terminator (deep shadow -> crisp mid-tone -> bright sunlit plane!)
+        let nl_v = nl * (0.20 + 0.80 * vis)
+        let cel_mid = smooth(-0.12, -0.02, nl) * (0.35 + 0.65 * vis)
+        let cel_hi = smooth(0.14, 0.24, nl_v)
+        let cel_pk = smooth(0.62, 0.74, nl_v)
+        0.16 * cel_mid + 0.68 * cel_hi + 0.16 * cel_pk
+    }
+    let diff = mul(scale(alb, 1.0 - metal), add(amb, scale(sun_col, diff_term)))
+    // Warm reddish-orange subsurface scattering band right along skin shadow terminator!
+    if sss_warm > 0.01 {
+        let term_band = bell((nl - 0.08) / 0.22) * (0.35 + 0.65 * vis)
+        diff = add(diff, scale(mul(vec(0.95, 0.22, 0.06), sun_col), term_band * sss_warm * 0.46))
+    }
+
+    let hv = unit(add(key, wo))
+    let sp_pow = lo(220.0, hi(6.0, 2.0 / hi(0.0025, rough * rough * rough * rough) - 2.0))
+    let spec_direct = scale(mul(fres, sun_col), sat(dot(sn, hv)).pow(sp_pow) * (0.35 + 0.65 * (1.0 - rough)) * vis)
+    let spec_env = mul(fres, scale(env_ref, (1.0 - rough * 0.72) * (if metal > 0.5 { 1.25 } else if id == INTRO_MAT_PHONE_BLK { 1.12 } else { 0.76 })))
+    let rim = sat(dot(sn, unit(add(neg(sun_dir), vec(0.0, 0.45, 0.0))))).pow(2.1) * (0.16 + 0.84 * p5(1.0 - nv))
+    let rim_v = scale(rim_col, rim * (if sss_warm > 0.1 { 0.52 } else if id == INTRO_MAT_MUSTARD { 0.34 } else if id == INTRO_MAT_PHONE_BLK { 0.18 } else { 0.18 }))
+    let sheen = if wool_sheen > 0.0 {
+        scale(vec(0.46, 0.50, 0.60), wool_sheen * (1.0 - nv).pow(2.4) * (0.35 + 0.65 * sky_hemi))
+    } else { V {} }
+    // Crisp hand-drawn anime dark ink silhouette edge accent on cel-shaded props (never muddies glossy black!)
+    let edge_ink = if !is_foliage && id != INTRO_MAT_PHONE_BLK && id != INTRO_MAT_CHROME && id != INTRO_MAT_BRASS { 0.78 + 0.22 * ease(0.04, 0.20, nv) }
+                   else { 1.0f32 }
+    add(emit, scale(add(add(diff, spec_direct), add(add(spec_env, rim_v), sheen)), ao * edge_ink))
+}
+
+priv fn a1_shade_char_hd(mesh: Mesh, v: Vertex, n: V, g: V, wo: V, is_giant: bool,
+                         shadow_head: bool, sun_dir: V, sun_col: V, amb_col: V, rim_col: V, sky_env_col: V,
+                         shadows: bool, gi_enable: bool, mut rng: Stream) -> V {
+    let k = (v.attr.z + 0.5).to_i32()
+    let c = v.local
+    let o = add(v.p, scale(g, if is_giant { 0.03 } else { 0.0008 }))
+
+    if k == GLINT {
+        if shadow_head { return vec(0.012, 0.014, 0.018) }
+        return scale(c, 3.2)
+    }
+    if k == STRIPE {
+        let a = v.attr.x
+        let ty = v.attr.y * 72.0
+        c = add(c, scale(vec(0.072, 0.068, 0.064), bell((fract(a + 0.5) - 0.5) / 0.082)))
+        c = scale(c, 1.0 + 0.035 * (TAU * 9.0 * (a + ty)).sin() + 0.075 * noise(vec(a * 6.0, ty * 6.0, 3.0)))
+    }
+    if k == CASE_MAT {
+        let a = v.attr.x; let ty = v.attr.y
+        c = scale(c, 1.0 + 0.16 * noise(vec(a * 425.0, ty * 425.0, 4.0)) + 0.06 * noise(vec(a * 62.0, ty * 62.0, 9.0)))
+    }
+    if k == EYE || k == IRIS { c = scale(c, if shadow_head { 0.10 } else { 1.40 }) }
+    if k == HAIR { c = scale(c, if shadow_head { 0.30 } else { 0.78 }) }
+
+    // Canonical Giant Guap deep dramatic head shadow (V4 stylized hands `k == SKIN && v.attr.y > 0.5` stay warm sunset-lit!)
+    let is_sunset_rim = rim_col.x > 1.8 && rim_col.z < 0.8
+    let apply_head_shadow = shadow_head && (!is_sunset_rim || (v.p.y > 18.4 && v.p.x < 2.2))
+    if apply_head_shadow && (k == SKIN || k == LIP || k == EYE || k == IRIS || k == HAIR || k == TATTOO || k == INK) && !(k == SKIN && v.attr.y > 0.5) {
+        let nv_g = sat(dot(n, wo))
+        let fres_g = p5(1.0 - nv_g)
+        if is_sunset_rim {
+            // V5 SCULPTURAL WARM BRONZE-CHARCOAL & GOLDEN-AMBER SUNSET FACE (matches ORIG 1E rows 3-4 — ZERO flat purple or muddy olive!)
+            let key_sun = unit(vec(0.56, -0.24, 0.79))
+            let nl_s = dot(n, key_sun)
+            let cel_lit = 0.20 * smooth(-0.18, -0.04, nl_s) + 0.80 * smooth(0.08, 0.24, nl_s)
+            // Subtle dramatic overhead brow shade keeping his eyes intense & commanding while jawline/chin/lips/cheeks glow warm bronze!
+            let under_glow = sat(dot(n, unit(vec(0.45, -0.62, 0.64))) * 0.5 + 0.5).pow(2.0)
+            let sun_edge = sat(dot(n, unit(vec(0.76, -0.18, 0.42))) * 0.5 + 0.5).pow(2.4) * (0.18 + 0.82 * fres_g)
+            let ink_g = 0.66 + 0.34 * ease(0.04, 0.18, nv_g)
+            if k == HAIR {
+                let hc = add(vec(0.016, 0.013, 0.015), scale(rim_col, sun_edge * 0.32 + cel_lit * 0.06))
+                return scale(hc, ink_g)
+            }
+            if k == EYE || k == IRIS {
+                // Intense brooding shadowed eyes under brow (zero ghostly white dots!)
+                return scale(vec(0.055, 0.036, 0.028), 0.5 + 0.5 * cel_lit)
+            }
+            if k == INK || k == TATTOO {
+                return vec(0.028, 0.018, 0.014)
+            }
+            let sh_bronze = mul(c, vec(0.24, 0.15, 0.10))
+            let hi_bronze = mul(c, vec(1.88, 1.06, 0.48))
+            let face_c = mix(sh_bronze, hi_bronze, sat(cel_lit * 0.82 + under_glow * 0.24))
+            return scale(add(face_c, scale(rim_col, sun_edge * 0.58)), ink_g)
+        }
+        let rim_g = sat(dot(n, unit(add(neg(sun_dir), vec(0.0, 0.45, 0.0))))).pow(2.4) * (0.06 + 0.32 * fres_g)
+        return add(scale(c, 0.014), scale(rim_col, rim_g * 0.22))
+    }
+
+    let key = a1_jitter_dir(sun_dir, 0.085, rng.next(), rng.next())
+    let nl = dot(n, key)
+    let vis = 1.0f32
+    if shadows && !is_giant && nl > 0.005 {
+        if trace(mesh, Ray { o, d: key }, SOLID_MASK, 18.0, true).id >= 0 { vis = 0.14 }
+    }
+
+    let ao = 1.0f32
+    let gi_col = scale(sky_env_col, 0.46)
+    if gi_enable {
+        let gi_d = a1_cosine(n, rng.next(), rng.next())
+        let gi_h = trace(mesh, Ray { o, d: gi_d }, SOLID_MASK, if is_giant { 4.2 } else { 3.2 }, false)
+        if gi_h.id >= 0 {
+            ao = 0.24 + 0.76 * sat(gi_h.t / (if is_giant { 3.2 } else { 0.28 }))
+            gi_col = scale(a1_bounce_rad(mesh, gi_h, sun_dir, sun_col, amb_col), 0.52)
+        }
+    }
+
+    if k == METAL || k == BRASS {
+        let rd = unit(reflect(neg(wo), n))
+        let env = sky_env_col
+        let rh = trace(mesh, Ray { o, d: rd }, SOLID_MASK, 14.0, false)
+        if rh.id >= 0 { env = a1_bounce_rad(mesh, rh, sun_dir, sun_col, amb_col) }
+        let sp = sat(dot(n, unit(add(key, wo)))).pow(52.0) * vis
+        return scale(add(mul(add(scale(c, 0.88), splat(0.12)), scale(env, 1.22)), scale(sun_col, sp * 1.55)), ao)
+    }
+
+    // V3 HARD-STEPPED HIGH-CONTRAST ANIME CEL-SHADING on pinstripe wool suits, shirts, leather & skin!
+    let nl_v = nl * (0.16 + 0.84 * vis)
+    let diff_u = if k == EYE || k == IRIS {
+        sat((nl + 0.36) / 1.36) * vis
+    } else if k == STRIPE || k == MAT_CLOTH.to_i32() || k == TIE || k == MAT_SHIRT.to_i32() {
+        // Sharp 3-band anime cel terminator carving crisp angular cloth folds & deep suit shadows!
+        let c_mid = smooth(-0.10, 0.00, nl) * (0.30 + 0.70 * vis)
+        let c_hi = smooth(0.16, 0.25, nl_v)
+        let c_pk = smooth(0.60, 0.72, nl_v)
+        0.14 * c_mid + 0.70 * c_hi + 0.16 * c_pk
+    } else {
+        // Crisp 2-to-3-band cel-shading for skin, hair, glossy shoes & briefcase
+        let c_mid = smooth(-0.14, -0.02, nl) * (0.34 + 0.66 * vis)
+        let c_hi = smooth(0.12, 0.22, nl_v)
+        0.20 * c_mid + 0.80 * c_hi
+    }
+    let hemi = 0.5 + 0.5 * n.y
+    let fill = scale(mix(gi_col, mix(scale(amb_col, 0.42), scale(amb_col, 1.04), hemi), 0.34), 0.74)
+    if is_giant && shadow_head && !is_sunset_rim {
+        fill = scale(fill, 0.40)
+        if k == MAT_SHIRT.to_i32() { c = scale(c, 0.52) }
+    }
+    let nv = sat(dot(n, wo))
+    let fres = p5(1.0 - nv)
+    let rim = smooth(0.28, 0.58, dot(n, unit(add(neg(sun_dir), vec(0.0, 0.45, 0.0))))) * (0.20 + 0.80 * fres)
+    let sp_pow = if k == LEATHER || k == BUTTON { 64.0f32 } else if k == CASE_MAT { 34.0f32 } else if k == SKIN { 28.0f32 } else { 20.0f32 }
+    let sp_str = if k == LEATHER || k == BUTTON { 0.68f32 } else if k == CASE_MAT { 0.22f32 } else if k == INK || k == TATTOO { 0.004f32 } else if k == SKIN { 0.095f32 } else { 0.036f32 }
+    let spec = sat(dot(n, unit(add(key, wo)))).pow(sp_pow) * sp_str * vis
+    // Crisp dark hand-drawn anime ink contour lines around suits & characters (razor-clean thin line on stylized hands!)
+    let edge_ink = if k == EYE || k == IRIS { 1.0f32 }
+                   else if k == SKIN && v.attr.y > 0.5 { 0.74 + 0.26 * ease(0.02, 0.12, nv) }
+                   else if is_giant { 0.68 + 0.32 * ease(0.04, 0.20, nv) }
+                   else { 0.56 + 0.44 * ease(0.05, 0.25, nv) }
+    let lit = add(mul(c, add(fill, scale(sun_col, diff_u * (if is_giant && shadow_head && !is_sunset_rim { 0.38 } else { 1.24 })))),
+                  add(scale(sun_col, spec), add(scale(rim_col, rim * 0.44),
+                      scale(vec(0.75, 0.80, 0.90), fres * (if k == LEATHER { 0.34 } else if k == STRIPE { 0.09 } else { 0.04 })))))
+    // Warm subsurface glow along sunlit skin cheek/jaw cel terminator (sunlit scenes only; keeps 1A storm mocha matte!)
+    if k == SKIN && !apply_head_shadow && shadows {
+        let sss = bell((nl - 0.10) / 0.18) * (0.4 + 0.6 * vis)
+        lit = add(lit, scale(mul(vec(0.85, 0.22, 0.07), sun_col), sss * 0.24))
+    }
+    scale(lit, ao * edge_ink)
+}
+
+// =============================================================================
+// SHOT 1A (0..112): Guapagatchi CD Surfer Over Volumetric Storm Clouds + Giant Guaps
+// =============================================================================
+
+struct Act1CdScene {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    time: f32,
+    nc_dome: IntroNcSkyDome
+}
+
+priv fn a1_volumetric_storm_sky(nc_dome: IntroNcSkyDome, d: V, u: f32, v: f32, t: f32) -> V {
+    // Real NeuralClouds (`INTRO_NC_STORM` .pnc HashDensityNet + ScatterNet) fused with moody charcoal-silver volumetric storm cumulus & crepuscular god-rays!
+    let (nc_c, nc_tr) = intro_nc_sample_sky_dome_rgba(nc_dome, d)
+    let nc_lum = 0.299 * nc_c.x + 0.587 * nc_c.y + 0.114 * nc_c.z
+    let nc_silver = scale(mix(vec(nc_lum * 0.90, nc_lum * 0.94, nc_lum * 1.04), nc_c, 0.20), 0.72)
+    let nc_alpha = sat(1.0 - nc_tr)
+
+    let sun_u = 0.36f32; let sun_v = -0.02f32
+    let su = (u - sun_u) * 1.45; let sv = v - sun_v
+    let sr = (su * su + sv * sv).sqrt()
+    let sun_glow = (-sr * sr * 4.8).exp()
+    let ang = sv.atan2(su)
+    let ray_n1 = 0.5 + 0.5 * intro_fbm(vec(ang * 8.5 + t * 0.06, sr * 1.6, 2.3), 3)
+    let ray_n2 = 0.5 + 0.5 * (ang * 17.0 - 0.6).sin()
+    let god_rays = sat(ray_n1 * 0.72 + ray_n2 * 0.28 - 0.24) * (-sr * 1.55).exp() * smooth(0.0, 0.14, v + 0.06)
+
+    let acc = mix(vec(0.028, 0.030, 0.040), vec(0.16, 0.155, 0.17), sat(sun_glow * 0.92 + (1.0 - v) * 0.20))
+    let trans = 1.0f32
+    let col_acc = V {}
+    for layer in 0u32..4u32 {
+        let lf = layer.to_f32() / 3.0
+        let sc_xy = mixf(2.5, 4.6, lf)
+        let cu = d.x * sc_xy + t * (0.04 + 0.05 * lf) + lf * 1.7
+        let cv = d.y * sc_xy * 0.92 + 0.32 + lf * 0.55
+        let c0 = a1_cumulus_field(cu, cv, 1.4 + lf * 2.1)
+        let c_sun = a1_cumulus_field(cu + 0.24 * (sun_u - u), cv + 0.26 * (sun_v - v), 1.4 + lf * 2.1)
+        let lower_bank = smooth(0.32, 0.90, v) * 0.34 * lf
+        let dens = smooth(-0.20 - lower_bank, 0.34 - lower_bank * 0.4, c0) * (0.36 + 0.22 * lf)
+        if dens > 0.01 {
+            let lit = sat(0.12 + 0.88 * smooth(-0.24, 0.26, c0 - c_sun + 0.02 + sun_glow * 0.38))
+            let dark_belly = mix(vec(0.012, 0.014, 0.020), vec(0.034, 0.036, 0.045), lf)
+            let mid_pewter = vec(0.070, 0.072, 0.085)
+            let silver_rim = mix(vec(0.28, 0.28, 0.32), vec(1.22, 1.18, 1.12), sat(sun_glow * 1.15 + god_rays * 0.60))
+            let c_l = mix(dark_belly, mid_pewter, smooth(0.14, 0.60, lit))
+            c_l = mix(c_l, silver_rim, smooth(0.60, 0.95, lit + sun_glow * 0.22))
+            let a = dens * trans
+            col_acc = add(col_acc, scale(c_l, a))
+            trans *= (1.0 - dens)
+            if trans < 0.05 { break }
+        }
+    }
+    let proc_out = add(col_acc, scale(acc, trans))
+    let out = mix(proc_out, nc_silver, sat(0.42 + 0.34 * nc_alpha) * (1.0 - smooth(0.72, 0.96, v) * 0.35))
+    add(out, scale(vec(1.04, 1.00, 0.95), god_rays * 0.60 + sun_glow * 0.65))
+}
+
+impl Shader for Act1CdScene {
+    fn shade(scene: Act1CdScene, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let ray = intro_ray_for(scene.camera, scene.aspect, u, v, s)
+        let rng = Stream { state: hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x1a01) }
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        let sun_dir = unit(vec(-0.24, 0.72, 0.64))
+        let sun_col = vec(1.46, 1.44, 1.48)
+        let amb_col = vec(0.34, 0.35, 0.40)
+        let sky_env = vec(0.68, 0.70, 0.76)
+        let raw = V {}
+        let hit_hero = false
+
+        if h.id < 0 {
+            raw = a1_volumetric_storm_sky(scene.nc_dome, ray.d, u, v, scene.time)
+        } else {
+            let pt = sample(scene.mesh, h)
+            let kind = scene.mesh.faces[h.id.to_u64()].kind
+            let g0 = geometric_normal(scene.mesh, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+
+            if kind == INTRO_KIND_CD {
+                // Vivid rainbow iridescent CD + crisp mirror reflection of Guapagatchi's shoes & suit!
+                let base_cd = disc10(n, pt.attr, scene.time, scene.time * 2.4)
+                let ang = pt.attr.y.atan2(pt.attr.x)
+                let rad_r = (sq(pt.attr.x) + sq(pt.attr.y)).sqrt()
+                let rain_ring = smooth(0.28, 0.36, rad_r) * (1.0 - smooth(0.95, 1.0, rad_r))
+                let spec_fan = a1_rainbow_rgb(ang * 0.52 + rad_r * 1.25 - scene.time * 0.25)
+                let fan_w = (0.42 + 0.58 * sq((ang * 2.0 + 0.6).sin())) * rain_ring
+                raw = add(scale(base_cd, 0.84), scale(spec_fan, fan_w * 1.65))
+                let refl_d = unit(reflect(ray.d, n))
+                let rh = trace(scene.mesh, Ray { o: add(pt.p, scale(n, 0.004)), d: refl_d }, SOLID_MASK, 3.8, false)
+                if rh.id >= 0 && scene.mesh.faces[rh.id.to_u64()].kind == INTRO_KIND_CHAR {
+                    let rpt = sample(scene.mesh, rh)
+                    raw = mix(raw, scale(rpt.local, 0.26), 0.68 * rain_ring + 0.28)
+                }
+            } else if kind == INTRO_KIND_GIANT {
+                // Colossal 3/4 dark-charcoal pinstriped Giant Guaps striding through moody backlit volumetric storm mist!
+                let giant_c = a1_shade_char_hd(scene.mesh, pt, n, g, wo, true, true,
+                                               sun_dir, scale(sun_col, 0.42), scale(amb_col, 0.36),
+                                               vec(1.45, 1.44, 1.50), sky_env, false, false, mut rng)
+                let dist_fog = smooth(15.0, 52.0, h.t) * 0.56
+                let mist_c = a1_cumulus_field(pt.p.x * 0.22 + scene.time * 0.14, pt.p.y * 0.26, 4.1)
+                let leg_mist = (1.0 - smooth(-1.0, 3.2, pt.p.y)) * smooth(-0.36, 0.26, mist_c + 0.28)
+                let bg = a1_volumetric_storm_sky(scene.nc_dome, ray.d, u, v, scene.time)
+                raw = mix(giant_c, bg, sat(dist_fog + leg_mist * 0.94))
+            } else {
+                hit_hero = true
+                if pt.local.x > 1.5 {
+                    raw = pt.local
+                } else {
+                    raw = a1_shade_char_hd(scene.mesh, pt, n, g, wo, false, false,
+                                           sun_dir, vec(1.12, 1.06, 1.02), vec(0.32, 0.30, 0.33),
+                                           vec(0.95, 0.94, 1.02), vec(0.56, 0.56, 0.62),
+                                           false, false, mut rng)
+                }
+            }
+        }
+
+        // Lush soft billowing backlit foreground storm clouds wrapping generously over bottom-left & right edges of the CD!
+        if !hit_hero {
+            let fg_l = (1.0 - smooth(0.0, 0.40, u)) * smooth(0.46, 0.96, v)
+            let fg_r = smooth(0.62, 0.98, u) * smooth(0.48, 0.96, v)
+            let fg_bot = smooth(0.76, 1.0, v) * (1.0 - smooth(0.32, 0.62, u) * smooth(0.62, 0.32, u))
+            let fg_z = hi(hi(fg_l * 0.94, fg_r * 0.96), fg_bot * 0.42)
+            if fg_z > 0.01 {
+                let fc0 = a1_cumulus_field(u * 4.6 + scene.time * 0.12, v * 4.4 - 0.35, 3.3)
+                let fc_top = a1_cumulus_field(u * 4.6 + scene.time * 0.12 + 0.16 * (0.38 - u), v * 4.4 - 0.56, 3.3)
+                let dens = smooth(-0.14, 0.32, fc0 + (fg_z - 0.32) * 1.05) * fg_z
+                let lit = sat(0.18 + 0.82 * smooth(-0.24, 0.26, fc0 - fc_top + 0.12))
+                let cl_c = mix(vec(0.036, 0.039, 0.050), vec(0.46, 0.47, 0.51), lit)
+                raw = mix(raw, cl_c, sat(dens * 0.94))
+            }
+        }
+
+        // 18 Crisp sparkling diamond & prismatic bokeh orbs drifting across the storm clouds!
+        let sparkles: [[f32; 4]; 18] = [
+            [0.04, 0.56, 0.026, 0.10], [0.16, 0.62, 0.020, 0.35], [0.27, 0.58, 0.020, 0.55],
+            [0.82, 0.25, 0.016, 0.20], [0.89, 0.36, 0.012, 0.65], [0.78, 0.68, 0.020, 0.80],
+            [0.56, 0.92, 0.022, 0.42], [0.08, 0.74, 0.014, 0.90], [0.71, 0.14, 0.010, 0.15],
+            [0.34, 0.56, 0.014, 0.72], [0.14, 0.44, 0.013, 0.48], [0.64, 0.54, 0.016, 0.05],
+            [0.44, 0.18, 0.011, 0.30], [0.92, 0.56, 0.015, 0.76], [0.22, 0.30, 0.010, 0.60],
+            [0.75, 0.44, 0.013, 0.12], [0.38, 0.84, 0.018, 0.85], [0.86, 0.82, 0.017, 0.44]
+        ]
+        for sp in sparkles {
+            let sx = sp[0] + 0.012 * (scene.time * 0.8 + sp[3] * 12.0).sin()
+            let sy = sp[1] + 0.010 * (scene.time * 0.6 + sp[3] * 9.0).cos()
+            let dx = (u - sx) * scene.aspect; let dy = v - sy
+            let rr = (dx * dx + dy * dy).sqrt() / sp[2]
+            if rr < 1.8 {
+                let orb = (-rr * rr * 2.6).exp()
+                let star = (-absf(dx) / (sp[2] * 0.16) - absf(dy) / (sp[2] * 1.15)).exp()
+                         + (-absf(dy) / (sp[2] * 0.16) - absf(dx) / (sp[2] * 1.15)).exp()
+                let pr = a1_rainbow_rgb(sp[3] + dx * 9.0 - dy * 7.0 + scene.time * 0.25)
+                let col_sp = mix(pr, vec(2.8, 2.8, 2.9), (-rr * rr * 6.5).exp())
+                raw = add(raw, scale(col_sp, orb * 0.78 + star * 0.45))
+            }
+        }
+        a1_grade(raw, u, v, 0.52, 0.22)
+    }
+}
+
+priv fn a1_render_shot_1a(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let u = intro_shot_u(frame, 0, 112)
+    let tilt_u = smooth(0.28, 0.74, u)
+    let kick_u = smooth(0.56, 0.76, u)
+    let m = mesh_new()
+
+    // CD spindle hole positioned on BOTTOM-RIGHT, disc sweeping diagonally UP-LEFT -> DOWN-RIGHT (EXACT ORIG 1A rows 1-3!)
+    let cd_pos = vec(mixf(0.14, 0.64, tilt_u), -0.04, mixf(0.08, 0.34, tilt_u))
+    let cd_tilt_z = mixf(2.0, 14.0, tilt_u) + 1.8 * (t * 2.4).sin()
+    let cd_rot = euler(rad(6.0), rad(t * 72.0), rad(cd_tilt_z))
+    intro_append_rainbow_cd(mut m, cd_pos, cd_rot, 1.94, 0.028)
+
+    let gp_x = mixf(0.08, 0.32, tilt_u) + 0.03 * (t * 3.0).sin()
+    let gp_z = 0.16f32
+    // Exact tilted CD top-surface contact height so planted boot rests right on the spinning iridescent mirror across f0..f112!
+    let cd_up = basis_mul(cd_rot, vec(0.0, 1.0, 0.0))
+    let gp_y = cd_pos.y + 0.015 + (-cd_up.x * (gp_x - cd_pos.x) - cd_up.z * (gp_z - cd_pos.z)) / hi(0.25, cd_up.y)
+    let gp_yaw = -4.0 + 7.0 * (t * 2.1).sin() + 4.0 * kick_u
+    a1_append_dancing_guapagatchi(mut m, assets, vec(gp_x, gp_y, gp_z),
+                                  gp_yaw, 0.0, cd_tilt_z * 0.28, 1.16, t * 7.8, kick_u)
+
+    let p_g1 = intro_pose_walk(assets.guap_crowd.anchors, t * 0.42 + 0.15)
+    let p_g2 = intro_pose_walk(assets.guap_crowd.anchors, t * 0.38 + 0.62)
+    let p_g3 = intro_pose_walk(assets.guap_crowd.anchors, t * 0.40 + 0.38)
+    let p_g4 = intro_pose_walk(assets.guap_crowd.anchors, t * 0.36 + 0.85)
+    // Colossal 3/4-angled dark-pinstripe Giant Guaps striding ominously through the backlit silver storm clouds!
+    intro_append_giant_guap(mut m, assets, p_g1, vec(-6.2 - 0.30 * u, -8.4, -16.8 + 1.0 * u), 28.0, 0.0, 0.0, 7.4, true)
+    intro_append_giant_guap(mut m, assets, p_g2, vec(-2.6, -5.6, -26.8 + 1.3 * u), 22.0, 0.0, 0.0, 5.5, true)
+    intro_append_giant_guap(mut m, assets, p_g3, vec(3.2 + 0.25 * u, -6.0, -24.5 + 1.0 * u), -26.0, 0.0, 0.0, 5.9, true)
+    intro_append_giant_guap(mut m, assets, p_g4, vec(-11.4, -6.2, -26.0 + 1.2 * u), 32.0, 0.0, 0.0, 6.4, true)
+
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    let roll = mixf(1.5, 13.5, tilt_u)
+    let eye = vec(mixf(0.06, 0.24, tilt_u), mixf(0.92, 0.86, u), mixf(2.65, 2.48, u))
+    let target = vec(mixf(0.06, 0.22, tilt_u), 0.56, 0.0)
+    let cam = intro_camera(eye, target, 41.0, 0.0, roll)?
+    let aspect = w.to_f32() / h.to_f32()
+    let nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_STORM, t * 1.4, 320, 180, 56)
+    let scene = Act1CdScene { mesh: move m, camera: cam, aspect, time: t, nc_dome: move nc_dome }
+    let raw = intro_render_shader(scene, w, h, spp, (frame ^ 0x10a1).to_u32())?
+    intro_post_bloom(raw.view_of(), w, h, 0.72, 0.30, 1)
+}
+
+// =============================================================================
+// SHOTS 1B & 1D (113..162, 174..209): Turbulent Cosmic Nebula Vortex & Chaos Suction
+// =============================================================================
+
+struct Act1VortexScene {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    time: f32,
+    vortex_cx: f32,
+    vortex_cy: f32,
+    vortex_scale: f32,
+    is_chaos: bool,
+    nc_dome: IntroNcSkyDome
+}
+
+priv fn a1_cosmic_nebula_sky(nc_dome: IntroNcSkyDome, d: V, u: f32, v: f32, t: f32, cx: f32, cy: f32, sc: f32, is_chaos: bool) -> V {
+    // Deep brooding finely-striated dark-violet cosmic storm vortex fused with real NeuralClouds horizon storm deck!
+    let dx = (u - cx) * sc
+    let dy = (v - cy) * sc * 1.52
+    let warp1 = intro_fbm(vec(dx * 4.2 + t * 0.22, dy * 4.2 - t * 0.18, 2.3), 3)
+    let warp2 = a1_billow_fbm(vec(dx * 9.5 - t * 0.30 + warp1 * 0.65, dy * 9.5, 5.7), 3)
+    let r = hi(0.015, (dx * dx + dy * dy).sqrt() + warp1 * 0.11 + warp2 * 0.045)
+    let ang = dy.atan2(dx)
+    // Seamless 4-arm swirling storm spiral packed with fine turbulent cloud wisps!
+    let phase = 4.0 * ang + 14.5 / (r + 0.16) - t * (if is_chaos { 8.5 } else { 3.2 })
+    let sw_u = dx * 3.8 + phase.cos() * 0.42
+    let sw_v = dy * 3.8 + phase.sin() * 0.42
+    let cl0 = a1_cumulus_field(sw_u, sw_v, 2.1 + t * 0.10)
+    let cl_fine = a1_billow_fbm(vec(dx * 14.0 + cl0 * 1.6, dy * 14.0 - cl0 * 1.6, 7.9), 3)
+    let ridge_wave = 0.5 + 0.5 * (phase + cl0 * 4.8 + cl_fine * 2.2).sin()
+    let density = sat(ridge_wave * 0.48 + (cl0 * 0.5 + 0.5) * 0.36 + (cl_fine * 0.5 + 0.5) * 0.24)
+
+    let abyss = vec(0.014, 0.008, 0.036)
+    let deep_plum = vec(0.095, 0.045, 0.22)
+    let violet_wisp = vec(0.46, 0.20, 0.82)
+    let lilac_edge = vec(0.95, 0.64, 1.32)
+    let eye = smooth(0.020, 0.13, r)
+    let funnel = 1.0 - smooth(0.26, 0.78, r)
+
+    let c = mix(abyss, deep_plum, smooth(0.18, 0.76, density) * eye * (0.55 + 0.45 * funnel))
+    let rim_band = smooth(0.56, 0.84, density) * smooth(0.035, 0.16, r)
+    c = mix(c, violet_wisp, rim_band * (0.42 + 0.58 * funnel))
+    c = mix(c, lilac_edge, smooth(0.78, 0.96, density) * smooth(0.04, 0.18, r) * funnel * 0.72)
+
+    if !is_chaos {
+        // Real NeuralClouds (`INTRO_NC_TWILIGHT`) layered purple-slate storm deck beneath the cosmic vortex!
+        let horiz_u = smooth(0.24, 0.56, v)
+        let (nc_c, nc_tr) = intro_nc_sample_sky_dome_rgba(nc_dome, d)
+        let nc_tinted = mul(nc_c, vec(0.84, 0.76, 1.12))
+        let hc = a1_cumulus_field(d.x * 4.4 + t * 0.08, d.y * 8.5, 4.1)
+        let hc_sun = a1_cumulus_field(d.x * 4.4 + t * 0.08, d.y * 8.5 - 0.24, 4.1)
+        let h_lit = sat(0.20 + 0.80 * smooth(-0.26, 0.26, hc - hc_sun + (v - 0.32) * 0.85))
+        let proc_cl = mix(vec(0.09, 0.075, 0.18), vec(0.46, 0.42, 0.58), h_lit)
+        let horiz_cl = mix(proc_cl, nc_tinted, sat(0.58 + 0.34 * (1.0 - nc_tr)))
+        c = mix(c, horiz_cl, horiz_u * (0.72 + 0.28 * smooth(0.32, 0.66, r)))
+    }
+    let ember = smooth(0.84, 0.97, noise(vec(phase * 1.4, r * 24.0, t * 1.2))) * smooth(0.22, 0.66, r)
+    add(c, scale(vec(2.2, 1.05, 0.26), ember * 0.82))
+}
+
+impl Shader for Act1VortexScene {
+    fn shade(scene: Act1VortexScene, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let ray = intro_ray_for(scene.camera, scene.aspect, u, v, s)
+        let rng = Stream { state: hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x1b02) }
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        let sun_dir = if scene.is_chaos { unit(vec(-0.32, 0.68, 0.66)) } else { unit(vec(-0.20, 0.76, 0.62)) }
+        let sun_col = if scene.is_chaos { vec(1.58, 1.32, 1.12) } else { vec(1.26, 1.02, 0.84) }
+        let amb_col = vec(0.26, 0.22, 0.38)
+        let rim_col = vec(1.18, 0.60, 1.75)
+        let sky_env = vec(0.42, 0.36, 0.56)
+        let raw = V {}
+        if h.id < 0 {
+            raw = a1_cosmic_nebula_sky(scene.nc_dome, ray.d, u, v, scene.time, scene.vortex_cx, scene.vortex_cy, scene.vortex_scale, scene.is_chaos)
+        } else {
+            let pt = sample(scene.mesh, h)
+            let kind = scene.mesh.faces[h.id.to_u64()].kind
+            let g0 = geometric_normal(scene.mesh, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+            if kind == INTRO_KIND_CD {
+                let base_cd = disc10(n, pt.attr, scene.time, scene.time * 4.5)
+                let ang = pt.attr.y.atan2(pt.attr.x)
+                raw = add(base_cd, scale(a1_rainbow_rgb(ang * 0.5 + scene.time * 0.6), 1.55))
+            } else if kind == INTRO_KIND_CHAR || kind == INTRO_KIND_GIANT {
+                raw = a1_shade_char_hd(scene.mesh, pt, n, g, wo, false, false,
+                                       sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                       true, true, mut rng)
+            } else {
+                raw = a1_shade_world_hd(scene.mesh, pt, n, g, wo, sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                        true, true, scene.time, mut rng)
+            }
+            let fog_u = smooth(22.0, 118.0, h.t)
+            raw = mix(raw, vec(0.40, 0.36, 0.52), fog_u * 0.54)
+        }
+        a1_grade(raw, u, v, 0.66, 0.14)
+    }
+}
+
+priv fn a1_render_shot_1b(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let u = intro_shot_u(frame, 113, 162)
+    let m = mesh_new()
+    a1_build_wide_terrain(mut m, 16.0, -135.0, true)
+    // Lush dense foreground & midground wind-swept golden California grass (11,000+ arched blades!)
+    a1_build_lush_grass(mut m, 0.0, 9.6, 7.2, 4.2, 8500, t * 1.4, 0x1b01, 1.32, false)
+    a1_build_lush_grass(mut m, 0.0, 3.8, 6.0, 3.2, 3200, t * 1.4, 0x1b02, 1.10, false)
+    let rng = Stream { state: 0x1b7711 }
+    let bushes: [[f32; 3]; 12] = [
+        [-2.8, 8.8, 0.46], [2.6, 9.2, 0.42], [-1.1, 7.6, 0.36], [1.4, 7.2, 0.38],
+        [-4.5, 4.8, 0.52], [4.4, 5.2, 0.46], [-0.9, 2.6, 0.28], [1.6, 3.0, 0.30],
+        [-3.2, 1.2, 0.42], [3.5, 0.8, 0.40], [-5.2, 7.8, 0.54], [5.0, 7.4, 0.50]
+    ]
+    for b in bushes { a1_build_multi_leaf_sage(mut m, b[0], b[1], b[2], t, mut rng) }
+
+    let desk_o = vec(0.0, intro_hill_y(0.0, -7.2) - 0.02, -7.2)
+    intro_build_desk_ensemble(mut m, assets, desk_o, -12.0, 0.72, IntroDeskFlags { phone: true, chair: true, blazer: true }, t)
+
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    let eye = vec(0.0, mixf(1.16, 1.06, u), mixf(12.2, 10.6, u))
+    let target = vec(0.0, 2.05, -7.2)
+    let cam = intro_camera(eye, target, 46.0, 0.0, 0.0)?
+    let aspect = w.to_f32() / h.to_f32()
+    let nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_TWILIGHT, t, 256, 144, 48)
+    let scene = Act1VortexScene {
+        mesh: move m, camera: cam, aspect, time: t,
+        vortex_cx: 0.49, vortex_cy: 0.12, vortex_scale: 1.48, is_chaos: false, nc_dome: move nc_dome
+    }
+    let raw = intro_render_shader(scene, w, h, spp, (frame ^ 0x10b2).to_u32())?
+    intro_post_bloom(raw.view_of(), w, h, 0.72, 0.24, 1)
+}
+
+// =============================================================================
+// SHOT 1C (163..173): Studio-Grade Hero Dutch-Angle Field Desk Ensemble (f_0012.jpg!)
+// =============================================================================
+
+struct Act1HeroDeskScene {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    time: f32,
+    nc_dome: IntroNcSkyDome
+}
+
+priv fn a1_california_storm_sky(nc_dome: IntroNcSkyDome, d: V, t: f32) -> V {
+    // Real NeuralClouds (`INTRO_NC_OVERCAST` .pnc HashDensityNet + ScatterNet) California overcast cumulus + warm distant rolling hills!
+    let (nc_c, nc_tr) = intro_nc_sample_sky_dome_rgba(nc_dome, d)
+    let nc_lum = 0.299 * nc_c.x + 0.587 * nc_c.y + 0.114 * nc_c.z
+    let nc_overcast = scale(mix(vec(nc_lum * 0.96, nc_lum * 0.98, nc_lum * 1.03), nc_c, 0.48), 0.78)
+    let h = hi(0.015, d.y)
+    let sky_bg = mix(vec(0.50, 0.49, 0.48), vec(0.24, 0.28, 0.36), ease(0.02, 0.56, h))
+    let col = mix(sky_bg, nc_overcast, sat(0.76 + 0.24 * (1.0 - nc_tr)))
+    // Subtle procedural micro-drift variation so distant horizon clouds blend seamlessly!
+    let micro = 0.95 + 0.08 * a1_billow_fbm(vec(d.x * 6.0 + t * 0.04, d.y * 8.0, 1.9), 2)
+    col = scale(col, micro)
+    // Warm sunlit rolling California distant hills peeking cleanly above low horizon line!
+    let hill_h = 0.068 + 0.036 * (d.x * 3.8 + 0.9).sin() + 0.018 * (d.x * 9.2).cos()
+    if d.y < hill_h {
+        let hn = 0.72 + 0.36 * a1_billow_fbm(vec(d.x * 16.0, d.y * 42.0, 2.7), 2)
+        let hill_c = scale(mix(vec(0.30, 0.21, 0.11), vec(0.56, 0.38, 0.17), sat(hn)), 0.75 + 0.25 * smooth(0.0, hill_h, d.y))
+        col = mix(col, hill_c, smooth(hill_h + 0.008, hill_h - 0.004, d.y))
+    }
+    mix(col, vec(0.46, 0.44, 0.42), ease(0.04, -0.02, d.y) * 0.45)
+}
+
+impl Shader for Act1HeroDeskScene {
+    fn shade(scene: Act1HeroDeskScene, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let ray = intro_ray_for(scene.camera, scene.aspect, u, v, s)
+        let rng = Stream { state: hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x1c03) }
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        let sun_dir = unit(vec(-0.54, 0.68, 0.50))
+        let sun_col = vec(1.72, 1.46, 1.14)
+        let amb_col = vec(0.34, 0.38, 0.46)
+        let rim_col = vec(0.98, 0.94, 0.88)
+        let sky_env = vec(0.62, 0.65, 0.72)
+        let raw = V {}
+        if h.id < 0 {
+            raw = a1_california_storm_sky(scene.nc_dome, ray.d, scene.time)
+        } else {
+            let pt = sample(scene.mesh, h)
+            let kind = scene.mesh.faces[h.id.to_u64()].kind
+            let g0 = geometric_normal(scene.mesh, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+            if kind == INTRO_KIND_EMISSIVE {
+                raw = pt.local
+            } else if kind == INTRO_KIND_CHAR {
+                raw = a1_shade_char_hd(scene.mesh, pt, n, g, wo, false, false,
+                                       sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                       true, true, mut rng)
+            } else {
+                raw = a1_shade_world_hd(scene.mesh, pt, n, g, wo, sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                        true, true, scene.time, mut rng)
+            }
+            let fog_u = smooth(18.0, 115.0, h.t)
+            raw = mix(raw, vec(0.62, 0.65, 0.70), fog_u * 0.58)
+        }
+        a1_grade(raw, u, v, 0.51, 0.14)
+    }
+}
+
+priv fn a1_render_shot_1c(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let u = intro_shot_u(frame, 163, 173)
+    let m = mesh_new()
+    a1_build_wide_terrain(mut m, 8.0, -125.0, true)
+    // Lush tall wind-swept golden foreground California grass brushing across lens edges (trimmed cleanly right in front of the red toolbox!)
+    a1_build_lush_grass(mut m, 0.10, 1.35, 3.0, 2.2, 10200, t * 1.5, 0x1c01, 1.32, true)
+    let rng = Stream { state: 0x1c99 }
+    let bushes: [[f32; 3]; 9] = [
+        [-1.18, 2.38, 0.50], [-1.68, 1.90, 0.52], [-0.82, 2.66, 0.36],
+        [ 1.85, 2.15, 0.40], [-2.25, 0.60, 0.44], [ 2.45, 0.45, 0.42],
+        [-0.35, 2.75, 0.28], [-2.10, 2.55, 0.46], [ 1.40, 2.65, 0.34]
+    ]
+    for b in bushes { a1_build_multi_leaf_sage(mut m, b[0], b[1], b[2], t, mut rng) }
+
+    // Grounded Field Desk on hill crest + true worm's-eye low-in-the-grass camera tilting UP-RIGHT so the tall beige 4-drawer filing cabinet LOOMS ALL THE WAY TO THE TOP EDGE OF FRAME!
+    let desk_o = vec(0.24, intro_hill_y(0.24, 0.0) - 0.01, 0.0)
+    intro_build_desk_ensemble(mut m, assets, desk_o, -18.0, 1.04, IntroDeskFlags { phone: true, chair: true, blazer: true }, t)
+    // Hero foreground glossy crimson-red enamel toolbox nestled big & bold bottom-center in tall golden grass!
+    let tb_o = vec(0.20, intro_hill_y(0.20, 0.86) - 0.02, 0.86)
+    let tb_r = euler(0.0, rad(-20.0), rad(-2.0))
+    intro_box(mut m, intro_xform(tb_o, tb_r, vec(0.0, 0.165, 0.0)), vec(0.31, 0.165, 0.150), tb_r, INTRO_MAT_TOOLBOX_RED, 0.0)
+    intro_box(mut m, intro_xform(tb_o, tb_r, vec(0.0, 0.335, 0.0)), vec(0.315, 0.023, 0.155), tb_r, INTRO_MAT_TOOLBOX_RED, 0.0)
+    for lx in [-0.16f32, 0.16f32] {
+        intro_box(mut m, intro_xform(tb_o, tb_r, vec(lx, 0.295, 0.158)), vec(0.020, 0.042, 0.010), tb_r, INTRO_MAT_CHROME, 0.0)
+    }
+    intro_tube(mut m, intro_xform(tb_o, tb_r, vec(-0.105, 0.356, 0.0)), intro_xform(tb_o, tb_r, vec(-0.105, 0.425, 0.0)),
+               intro_xform(tb_o, tb_r, vec( 0.105, 0.425, 0.0)), intro_xform(tb_o, tb_r, vec( 0.105, 0.356, 0.0)), 0.012, 10, 8, INTRO_MAT_TOOLBOX_RED)
+
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    // TRUE LOW-IN-THE-GRASS WORM'S-EYE DUTCH HERO ANGLE (+10.5 deg roll lifts the tall filing cabinet to top-right edge while seeing distant hills underneath desk!)
+    let eye = vec(mixf(-0.36, -0.28, u), mixf(0.34, 0.38, u), mixf(2.24, 2.12, u))
+    let target = vec(0.34, 0.72, -0.02)
+    let cam = intro_camera(eye, target, 46.5, 0.004, mixf(10.5, 9.5, u))?
+    let aspect = w.to_f32() / h.to_f32()
+    let nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_OVERCAST, t, 320, 180, 56)
+    let scene = Act1HeroDeskScene { mesh: move m, camera: cam, aspect, time: t, nc_dome: move nc_dome }
+    intro_render_shader(scene, w, h, spp, (frame ^ 0x10c3).to_u32())?
+}
+
+// =============================================================================
+// SHOT 1D (174..209): Chaos Vortex Suction (Full-Detail Hero!) + Fiery Speed-Flash Wipe
+// =============================================================================
+
+// Real 3D Spinning Vortex Prop Suction (188..208) with rotational motion blur + blazing golden vortex flashes (EXACT ORIG!)
+priv fn a1_post_spin_flash(rgb: [u8], w: u64, h: u64, u: f32, t: f32) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } {
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let out = Vec.filled(w * h * 3, 0u8)
+    let row_bytes = w * 3
+    // Peak golden vortex flash right at u ~= 0.38..0.66 (f196..f201), fading back into whirling chair/toolbox at f204..208!
+    let flash_pk = bell((u - 0.50) / 0.24)
+    let spin_rad = mixf(0.16, 0.34, flash_pk)
+    let cx = wf * (0.52 + 0.06 * (t * 5.0).sin())
+    let cy = hf * (0.48 + 0.05 * (t * 4.0).cos())
+    let taps = 12i32
+    let inv_taps = 1.0 / taps.to_f32()
+    std.tasks.par_for_chunks_mut<u8>(mut out, row_bytes * 8, |band: u64, mut part: [u8]| {
+        let rows = part.len() / row_bytes
+        for r in 0u64..rows {
+            let y = band * 8 + r
+            let off = r * row_bytes
+            let dy0 = y.to_f32() - cy
+            for x in 0u64..w {
+                let dx0 = x.to_f32() - cx
+                let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32
+                for k in 0i32..taps {
+                    let s = (k.to_f32() * inv_taps) - 0.5
+                    let ang = s * spin_rad
+                    let rad_pull = 1.0 + s * 0.22
+                    let ca = ang.cos(); let sa = ang.sin()
+                    let sx_f = cx + (dx0 * ca - dy0 * sa) * rad_pull
+                    let sy_f = cy + (dx0 * sa + dy0 * ca) * rad_pull
+                    let sx = if sx_f < 0.0 { 0u64 } else if sx_f >= wf - 1.0 { w - 1 } else { sx_f.to_u64() }
+                    let sy = if sy_f < 0.0 { 0u64 } else if sy_f >= hf - 1.0 { h - 1 } else { sy_f.to_u64() }
+                    let si = (sy * w + sx) * 3
+                    sr += rgb[si].to_f32()
+                    sg += rgb[si + 1].to_f32()
+                    sb += rgb[si + 2].to_f32()
+                }
+                sr *= inv_taps; sg *= inv_taps; sb *= inv_taps
+                // Add blazing incandescent golden-amber vortex flash streaks sweeping diagonally across the real spinning 3D props!
+                let ux = x.to_f32() / wf; let uy = y.to_f32() / hf
+                let fn1 = intro_fbm(vec(ux * 3.8 - uy * 0.9 - u * 7.5, uy * 6.2 + u * 4.0, 2.3), 2)
+                let streak = sat(0.45 + 0.75 * fn1) * (-sq((ux - (0.58 + 0.14 * (u - 0.5))) / 0.34)).exp()
+                let glow = flash_pk * streak * 205.0
+                let base_dim = mixf(0.54, 0.95, flash_pk)
+                let fade_end = 1.0 - smooth(0.88, 1.0, u) * 0.45
+                let k_out = off + x * 3
+                part[k_out] = lo(255.0, hi(0.0, (sr * base_dim + glow * 1.15) * fade_end)).to_u8()
+                part[k_out + 1] = lo(255.0, hi(0.0, (sg * base_dim + glow * 0.88) * fade_end)).to_u8()
+                part[k_out + 2] = lo(255.0, hi(0.0, (sb * base_dim + glow * 0.42) * fade_end)).to_u8()
+            }
+        }
+    })
+    intro_vec_to_bytes(out)
+}
+
+priv fn a1_render_shot_1d(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    if frame >= 209 {
+        return intro_vec_to_bytes(intro_blank_rgb(w, h, vec(0.008, 0.006, 0.012)))
+    }
+    if frame >= 188 {
+        // Sub-beat 2 (188..208): REAL 3D SPINNING PROPS SUCKED INTO VORTEX WITH ROTATIONAL MOTION BLUR + GOLDEN FLASHES!
+        let fu = intro_shot_u(frame, 188, 208)
+        let m = mesh_new()
+        let spin = fu * 520.0
+        // Flying Vintage Field Desk + CRT spinning right past lens at f188..194!
+        let fd_r = euler(rad(24.0 + spin * 0.7), rad(-22.0 + spin * 1.1), rad(-34.0 + spin * 0.9))
+        let fd_c = vec(mixf(-0.48, 0.65, fu), mixf(0.95, 1.55, fu), mixf(1.25, -0.45, fu))
+        intro_box(mut m, fd_c, vec(0.72, 0.028, 0.34), fd_r, INTRO_MAT_DESK_TOP, 0.0)
+        intro_box(mut m, intro_xform(fd_c, fd_r, vec(0.0, -0.055, 0.0)), vec(0.68, 0.035, 0.30), fd_r, INTRO_MAT_WALNUT, 0.0)
+        intro_box(mut m, intro_xform(fd_c, fd_r, vec(-0.22, 0.24, 0.0)), vec(0.20, 0.17, 0.16), fd_r, INTRO_MAT_CRT_BEIGE, 0.0)
+        intro_box(mut m, intro_xform(fd_c, fd_r, vec(-0.22, 0.24, 0.16)), vec(0.15, 0.12, 0.01), fd_r, INTRO_MAT_CRT_SCREEN, 0.0)
+        // Antique brass globe swirling in big hero foreground arcs!
+        let gl_a = rad(fu * 420.0 + 35.0)
+        intro_build_globe(mut m, vec(gl_a.cos() * 0.95, 1.05 + gl_a.sin() * 0.55, 1.35 - 0.5 * fu), spin * 1.4, 1.55, false)
+        // Beige 4-drawer filing cabinet + tufted mustard swivel chair + crimson red toolbox whipping past camera!
+        let cab_a = rad(fu * 360.0 + 145.0)
+        let cab_c = vec(cab_a.cos() * 1.05, 1.15 + cab_a.sin() * 0.45, 0.85)
+        let cab_r = euler(rad(spin * 0.8), rad(-45.0 + spin), rad(28.0 - spin * 0.6))
+        intro_box(mut m, cab_c, vec(0.26, 0.72, 0.32), cab_r, INTRO_MAT_CABINET_BEIGE, 0.0)
+        intro_box(mut m, intro_xform(cab_c, cab_r, vec(0.0, 0.22, 0.34)), vec(0.22, 0.14, 0.04), cab_r, INTRO_MAT_CABINET_BEIGE, 1.0)
+        intro_box(mut m, intro_xform(cab_c, cab_r, vec(0.0, -0.18, 0.38)), vec(0.22, 0.14, 0.04), cab_r, INTRO_MAT_CABINET_BEIGE, 1.0)
+        // Big mustard chair & bright crimson toolbox sweeping past foreground at f200..208 (EXACT orig_1d_spin_strip frames 5-6!)
+        let ch_p = vec(mixf(1.25, -0.42, fu), mixf(1.55, 0.78, fu), mixf(0.45, 1.65, fu))
+        intro_build_swivel_chair(mut m, ch_p, 40.0 + spin * 0.9, -20.0 + spin * 0.5, -35.0, 1.48)
+        let tb_p = vec(mixf(-0.95, 0.82, fu), mixf(1.35, 0.54, fu), mixf(0.65, 1.88, fu))
+        let tb_r = euler(rad(20.0 + spin), rad(-30.0 + spin * 0.7), rad(25.0))
+        intro_box(mut m, tb_p, vec(0.34, 0.17, 0.16), tb_r, INTRO_MAT_TOOLBOX_RED, 0.0)
+        intro_box(mut m, intro_xform(tb_p, tb_r, vec(0.0, 0.18, 0.0)), vec(0.345, 0.02, 0.165), tb_r, INTRO_MAT_TOOLBOX_RED, 0.0)
+        // Swirling white papers
+        let prng = Stream { state: 0x1d8801 }
+        for _ in 0u32..32u32 {
+            let a = prng.next() * TAU + rad(spin * 0.65)
+            let rad_d = mixf(0.35, 1.85, prng.next())
+            let px = a.cos() * rad_d; let py = 1.05 + a.sin() * rad_d * 0.65; let pz = mixf(-0.4, 1.8, prng.next())
+            intro_box(mut m, vec(px, py, pz), vec(0.13, 0.004, 0.17), euler(a, a * 1.3, rad(spin)), A1_MAT_PAPER, 0.0)
+        }
+        if !build(mut m) { fail std.Malformed { at: 1 } }
+        let cam_roll = -18.0 - fu * 165.0
+        let cam = intro_camera(vec(0.0, 1.08, 3.05 - 0.35 * fu), vec(0.0, 1.08, 0.0), 54.0, 0.0, cam_roll)?
+        let nc_dome = intro_nc_bake_sky_dome(assets.neural_clouds, INTRO_NC_STORM, t, 0.0, 64, 24, 24)
+        let scene = Act1VortexScene {
+            mesh: move m, camera: cam, aspect: w.to_f32() / h.to_f32(), time: t,
+            vortex_cx: 0.52, vortex_cy: 0.45, vortex_scale: 1.55, is_chaos: true, nc_dome: move nc_dome
+        }
+        let raw = intro_render_shader(scene, w, h, hi(1.0, (spp / 2).to_f32()).to_u32(), (frame ^ 0x10d9).to_u32())?
+        let spun = a1_post_spin_flash(raw.view_of(), w, h, fu, t)
+        let whip = intro_post_whip_blur(spun.view_of(), w, h, (28.0 + 48.0 * bell((fu - 0.50) / 0.28)) * (w.to_f32() / 1920.0), 8)
+        return intro_post_bloom(whip.view_of(), w, h, 0.58, 0.36, 1)
+    }
+
+    // Sub-beat 1 (174..187): CHAOS VORTEX SUCTION — ANIME GUAP WHIPPED HORIZONTALLY BACKWARD INTO VORTEX WHILE BIG RIGHT HAND GRIPS MUSTARD CHAIR CHROME ARMREST!
+    let u = intro_shot_u(frame, 174, 187)
+    let m = mesh_new()
+    a1_build_wide_terrain(mut m, 8.0, -100.0, false)
+    a1_build_lush_grass(mut m, 0.0, 1.8, 3.6, 2.5, 4800, t * 3.4, 0x1d01, 1.25, false)
+
+    // 1. BIG FAR-LEFT FOREGROUND: Wide 6-button tufted glossy saddle-amber chair framed cleanly on far-left BEHIND Guap's gripping right arm & gleaming chrome armrest bar!
+    let ch_pos = vec(-1.42 + 0.03 * u, 0.08 + 0.04 * u, 1.92 - 0.04 * u)
+    let ch_yaw = 52.0 + 5.0 * u
+    let ch_pitch = -4.0 - 2.0 * u
+    let ch_roll = -28.0 - 4.0 * u
+    let ch_sc = 1.40f32
+    intro_build_swivel_chair(mut m, ch_pos, ch_yaw, ch_pitch, ch_roll, ch_sc)
+    // Prominent gleaming foreground chrome armrest loop arching cleanly IN FRONT of the tufted amber cushion at (u~0.14, v~0.38) (EXACT ORIG 1D!)
+    let bar_w = vec(-0.86 + 0.02 * u, 1.16 + 0.03 * u, 2.58 - 0.04 * u)
+    intro_tube(mut m,
+        add(bar_w, vec(-0.34,  0.14, -0.22)),
+        add(bar_w, vec(-0.10,  0.04, -0.02)),
+        add(bar_w, vec( 0.14, -0.06,  0.10)),
+        add(bar_w, vec( 0.08, -0.44,  0.02)),
+        0.024, 18, 10, INTRO_MAT_CHROME)
+
+    // PRONE / HORIZONTAL WHIPPED-BACKWARD ANIME GUAP: solve guap_pos from target_head_w right beside bar_w so his HUGE grinning face beams straight into lens while his foreshortened right arm & hand clamp DIRECTLY onto bar_w!
+    let g_yaw = -16.0 + 4.0 * u
+    let g_pitch = 64.0 + 2.0 * u
+    let g_roll = -18.0 - 3.0 * u
+    let g_sc = 1.16f32
+    let g_rot = euler(rad(g_pitch), rad(g_yaw), rad(g_roll))
+    let target_head_w = vec(-0.52 + 0.03 * u, 1.34 + 0.03 * u, 2.38 - 0.04 * u)
+    let guap_pos = sub(target_head_w, scale(basis_mul(g_rot, vec(0.0, 1.62, 0.0)), g_sc))
+    // Exact V4 17-bone DQS stylized Right Hand (`Hand.R`, GRIP->CURL) wrapping directly OVER the gleaming foreground chrome armrest bar!
+    let hand_r_sc = g_sc * 1.12
+    let grip_fdir = unit(vec(-0.34, 0.14, 0.93))
+    let grip_pnorm = unit(vec(0.24, -0.92, -0.30))
+    let grip_hrot = intro_hand_basis(grip_fdir, grip_pnorm)
+    let r_wrist_target_w = sub(bar_w, basis_mul(grip_hrot, vec(0.0, -0.052 * hand_r_sc, 0.102 * hand_r_sc)))
+    // Exact inverse transform of wrist target into Guap's Z-up space for 0.0000-gap 2-bone IK cuff-to-hand lock!
+    let d_bar = sub(r_wrist_target_w, guap_pos)
+    let d_yup = scale(vec(dot(g_rot.x, d_bar), dot(g_rot.y, d_bar), dot(g_rot.z, d_bar)), 1.0 / g_sc)
+    let bar_zup = vec(d_yup.x, -d_yup.z, d_yup.y)
+    // Real ThreadFit XPBD aerodynamic vortex suction wind whipping blazer coattails, baggy trousers & silk tie backward!
+    let g_pose = a1_pose_chair_spin(assets.guap_hero.anchors, t, bar_zup)
+    a1_append_guap_with_grin(mut m, assets, g_pose, guap_pos, g_yaw, g_pitch, g_roll, g_sc, true, 1,
+                             vec(2.4, 8.2, -5.2), vec(1.2, 4.4, -2.6), t)
+    let r_wrist_w = intro_zup_to_world(g_pose.joints[HAND_R.to_u64()].pos, guap_pos, g_rot, g_sc)
+    intro_append_stylized_hand(mut m, assets, 0, INTRO_HAND_GRIP, INTRO_HAND_CURL, 0.35, 0.22,
+                               r_wrist_w, grip_hrot, hand_r_sc, INTRO_KIND_CHAR)
+
+    // 2. LOWER-CENTER-RIGHT: Dynamic forward-leaning Guapagatchi surfing tilted rainbow CD + prominent Crimson Red Toolbox!
+    let cd_pos = vec(0.36 - 0.04 * u, 0.88 + 0.08 * u, 1.62 - 0.08 * u)
+    intro_append_rainbow_cd(mut m, cd_pos, euler(rad(24.0), rad(t * 210.0), rad(-18.0)), 0.42, 0.015)
+    a1_append_dancing_guapagatchi(mut m, assets, add(cd_pos, vec(0.02, 0.08, 0.10)), -22.0, 22.0, -20.0, 0.58, t * 15.0, 0.72)
+    let tb_o = vec(1.04 - 0.06 * u, 0.96 + 0.08 * u, 1.90 - 0.08 * u)
+    let tb_r = euler(rad(16.0 + 20.0 * u), rad(-34.0 + 28.0 * u), rad(22.0))
+    intro_box(mut m, tb_o, vec(0.30, 0.15, 0.14), tb_r, INTRO_MAT_TOOLBOX_RED, 0.0)
+    intro_box(mut m, intro_xform(tb_o, tb_r, vec(-0.14, 0.05, 0.145)), vec(0.019, 0.040, 0.009), tb_r, INTRO_MAT_CHROME, 0.0)
+    intro_box(mut m, intro_xform(tb_o, tb_r, vec( 0.14, 0.05, 0.145)), vec(0.019, 0.040, 0.009), tb_r, INTRO_MAT_CHROME, 0.0)
+    intro_tube(mut m, intro_xform(tb_o, tb_r, vec(-0.095, 0.15, 0.0)), intro_xform(tb_o, tb_r, vec(-0.095, 0.22, 0.0)),
+               intro_xform(tb_o, tb_r, vec( 0.095, 0.22, 0.0)), intro_xform(tb_o, tb_r, vec( 0.095, 0.15, 0.0)), 0.012, 8, 6, INTRO_MAT_TOOLBOX_RED)
+
+    // 3. MID-BACKGROUND SUCKED INTO THE COSMIC PURPLE VORTEX: Briefcase, Desk+CRT+Radio, Globe + SMALL FLYING GUAP CLINGING TO GLOBE, Studio Filing Cabinet!
+    intro_append_zup_mesh(mut m, assets.briefcase, vec(-0.36 + 0.12 * u, 2.24 + 0.22 * u, -0.75 - 0.35 * u),
+                          42.0 + 36.0 * u, 26.0, -32.0, 1.42, vec(-0.365, -0.046, 0.1995), INTRO_KIND_CHAR, false)
+    let fd_c = vec(0.32 + 0.10 * u, 1.98 + 0.24 * u, -1.15 - 0.45 * u)
+    let fd_r = euler(rad(20.0 + 16.0 * u), rad(-18.0 + 22.0 * u), rad(-26.0 - 12.0 * u))
+    intro_box(mut m, fd_c, vec(0.68, 0.025, 0.32), fd_r, INTRO_MAT_DESK_TOP, 0.0)
+    intro_box(mut m, intro_xform(fd_c, fd_r, vec(0.0, -0.05, 0.0)), vec(0.64, 0.032, 0.29), fd_r, INTRO_MAT_WALNUT, 0.0)
+    for sx in [-1.0f32, 1.0f32] {
+        intro_box(mut m, intro_xform(fd_c, fd_r, vec(sx * 0.60, -0.35, 0.0)), vec(0.035, 0.31, 0.25), fd_r, INTRO_MAT_WALNUT, 0.0)
+    }
+    intro_box(mut m, intro_xform(fd_c, fd_r, vec(0.02, 0.22, -0.02)), vec(0.17, 0.15, 0.14), fd_r, INTRO_MAT_CRT_BEIGE, 0.0)
+    intro_box(mut m, intro_xform(fd_c, fd_r, vec(0.02, 0.23, 0.12)), vec(0.13, 0.11, 0.01), fd_r, INTRO_MAT_CRT_SCREEN, 0.0)
+    intro_box(mut m, intro_xform(fd_c, fd_r, vec(0.92, 0.48, -0.25)), vec(0.16, 0.10, 0.08), compose(fd_r, euler(0.2, 0.4, 0.3)), INTRO_MAT_WALNUT, 0.0)
+    let gl_p = vec(0.96 - 0.08 * u, 1.72 + 0.18 * u, -0.72 - 0.28 * u)
+    intro_build_globe(mut m, gl_p, t * 140.0, 1.16, false)
+    // Small Flying Guap clinging desperately onto the floating antique brass globe (EXACT ORIG 1D mid-background!)
+    let sfg_pose = intro_pose_walk(assets.guap_hero.anchors, t * 2.2)
+    intro_append_guap(mut m, assets, sfg_pose, add(gl_p, vec(-0.24, 0.04, 0.12)), 48.0, 22.0, -34.0, 0.30, true)
+
+    let cab_c = vec(2.00 - 0.16 * u, 1.82 + 0.24 * u, -0.58 - 0.40 * u)
+    let cab_r = euler(rad(-18.0), rad(-42.0 - 22.0 * u), rad(-24.0 - 12.0 * u))
+    intro_box(mut m, cab_c, vec(0.24, 0.68, 0.30), cab_r, INTRO_MAT_CABINET_BEIGE, 0.0)
+    for d in 0i32..4 {
+        let dy = -0.45 + d.to_f32() * 0.31
+        let pull = 0.26 + 0.14 * ((d.to_f32() * 1.7 + u * 6.0).sin() * 0.5 + 0.5)
+        intro_box(mut m, intro_xform(cab_c, cab_r, vec(0.0, dy, pull - 0.04)), vec(0.20, 0.12, 0.12), cab_r, INTRO_MAT_RUBBER, 0.0)
+        intro_box(mut m, intro_xform(cab_c, cab_r, vec(0.0, dy, pull + 0.08)), vec(0.21, 0.13, 0.015), cab_r, INTRO_MAT_CABINET_BEIGE, 1.0)
+        intro_box(mut m, intro_xform(cab_c, cab_r, vec(0.0, dy + 0.045, pull + 0.10)), vec(0.045, 0.022, 0.006), cab_r, INTRO_MAT_CHROME, 0.0)
+        intro_box(mut m, intro_xform(cab_c, cab_r, vec(0.0, dy - 0.02, pull + 0.11)), vec(0.042, 0.008, 0.014), cab_r, INTRO_MAT_CHROME, 0.0)
+    }
+
+    let prng = Stream { state: 0x1d4409 }
+    for k in 0u32..44u32 {
+        let px = mixf(-1.5, 2.3, prng.next()) + 0.22 * u * (if (k & 1) == 0 { 1.0 } else { -1.0 })
+        let py = mixf(0.40, 2.75, prng.next()) + 0.25 * u
+        let pz = mixf(-1.1, 2.2, prng.next())
+        let pr = euler(prng.next() * TAU + t * 4.0, prng.next() * TAU, prng.next() * TAU)
+        intro_box(mut m, vec(px, py, pz), vec(0.12, 0.003, 0.16), pr, A1_MAT_PAPER, 0.0)
+    }
+    // 3 large hero foreground white paper sheets whipping right across the bottom-right lens edge!
+    intro_box(mut m, vec(1.18 - 0.14 * u, 0.56 + 0.10 * u, 2.58), vec(0.22, 0.004, 0.28), euler(rad(42.0), rad(-24.0), rad(-36.0)), A1_MAT_PAPER, 0.0)
+    intro_box(mut m, vec(1.36 - 0.12 * u, 0.72 + 0.12 * u, 2.42), vec(0.18, 0.004, 0.24), euler(rad(28.0), rad(-40.0), rad(18.0)), A1_MAT_PAPER, 0.0)
+
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    let eye = vec(-0.18, 1.24, 3.66 - 0.22 * u)
+    let target = vec(-0.12, 1.30, -0.06)
+    let cam = intro_camera(eye, target, 48.0, 0.0, -14.0 - 5.0 * u)?
+    let aspect = w.to_f32() / h.to_f32()
+    let nc_dome = intro_nc_bake_sky_dome(assets.neural_clouds, INTRO_NC_STORM, t, 0.0, 64, 24, 24)
+    let scene = Act1VortexScene {
+        mesh: move m, camera: cam, aspect, time: t,
+        vortex_cx: 0.62, vortex_cy: 0.14, vortex_scale: 1.65, is_chaos: true, nc_dome: move nc_dome
+    }
+    let raw = intro_render_shader(scene, w, h, spp, (frame ^ 0x10d4).to_u32())?
+    let spd = intro_post_speed_lines(raw.view_of(), w, h, 0.62, 0.14, t, 52.0, 0.44 + 0.20 * u, vec(0.98, 0.94, 1.0))
+    intro_post_bloom(spd.view_of(), w, h, 0.72, 0.24, 1)
+}
+
+// =============================================================================
+// SHOTS 1E & 1F (210..442): Colossal Giant Guap Sunset Reveal, Palm Closeup & Twilight Hill Setdown
+// =============================================================================
+
+struct Act1SunsetScene {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    time: f32,
+    mode: u32,       // 0 = 1E-1/2 storm-parting sunset reveal, 1 = 1E-3 palm closeup, 2 = 1F twilight hillside setdown
+    part_u: f32,
+    pull_u: f32,     // 0 at f210..218 sleeve macro -> 1 by f242 wide palm+arm framing!
+    reveal_u: f32,   // 0 at f236..250 (head 100% hidden in dark storm canopy!) -> 1 across f252..298!
+    hand_u: f32,     // Exact projected screen U of Giant Guap's pushing left palm (physically moves storm cloud curtain!)
+    hand_v: f32,     // Exact projected screen V of Giant Guap's pushing left palm!
+    nc_dome: IntroNcSkyDome
+}
+
+priv fn a1_project_uv(cam: Lens, aspect: f32, p: V) -> (f32, f32) {
+    // Exact inverse of optics.blood lens_ray() where cam.forward has length=distance and cam.half_span=distance*tan(fov/2)!
+    let f_len = hi(0.001, length(cam.forward))
+    let f_dir = over(cam.forward, f_len)
+    let rel = sub(p, cam.eye)
+    let z_dist = hi(0.05, dot(rel, f_dir))
+    let span_at_z = cam.half_span * (z_dist / f_len)
+    let r = dot(rel, cam.right) / (aspect * span_at_z)
+    let up = dot(rel, cam.up) / span_at_z
+    (0.5 + 0.5 * r, 0.5 - 0.5 * up)
+}
+
+// Gravity drop + snappy damped landing bounce curve for vortex-ejected Field Desk props landing onto Giant Guap's cupped palm (f210..238!)
+priv fn a1_drop_curve(frame_f: f32, f_start: f32, f_land: f32, drop_h: f32) -> (f32, f32) {
+    if frame_f <= f_start { return (drop_h, 1.0) }
+    if frame_f < f_land {
+        let s = sat((frame_f - f_start) / hi(0.1, f_land - f_start))
+        let rem = 1.0 - s
+        return (rem * rem * drop_h, rem)
+    }
+    let dt = frame_f - f_land
+    let bounce = hi(0.0, (dt * 1.15).sin()) * (-dt * 0.42).exp() * 0.14
+    (bounce, 0.0)
+}
+
+// Animated vortex-ejected Field Desk props ACTUALLY FALLING FROM THE SKY AND BOUNCING ONTO GIANT GUAP'S CUPPED PALM (f210..237, EXACT orig_1e_grid.png!)
+priv fn a1_build_falling_palm_desk(mut m: Mesh, assets: IntroAssets, origin: V, yaw_deg: f32, sc: f32, frame_f: f32, time: f32) {
+    if frame_f >= 238.0 {
+        intro_build_desk_ensemble(mut m, assets, origin, yaw_deg, sc, IntroDeskFlags { phone: false, chair: true, blazer: true }, time)
+        return
+    }
+    let drot = euler(0.0, rad(yaw_deg), rad(-2.0))
+    let s = sc
+    let top_h = 0.76 * s
+
+    // 1. Mid-Century Desk Frame (drops f213..221 -> bounces onto palm!)
+    let (dy_d, tl_d) = a1_drop_curve(frame_f, 213.0, 221.0, 2.8 * s)
+    let o_d = add(origin, vec(0.0, dy_d, 0.0))
+    let r_d = compose(drot, euler(rad(tl_d * 14.0), 0.0, rad(-tl_d * 18.0)))
+    intro_box_bev(mut m, intro_xform(o_d, r_d, vec(0.0, top_h - 0.019 * s, 0.0)), vec(0.73 * s, 0.019 * s, 0.34 * s), r_d, INTRO_MAT_DESK_TOP, 0.0, 0.0, 0.004 * s, INTRO_KIND_WORLD)
+    intro_box_bev(mut m, intro_xform(o_d, r_d, vec(0.0, top_h - 0.064 * s, 0.0)), vec(0.695 * s, 0.028 * s, 0.305 * s), r_d, INTRO_MAT_WALNUT, 0.0, 0.0, 0.006 * s, INTRO_KIND_WORLD)
+    for sx in [-1.0f32, 1.0f32] {
+        for sz in [-1.0f32, 1.0f32] {
+            intro_box_bev(mut m, intro_xform(o_d, r_d, vec(sx * 0.675 * s, (top_h - 0.06 * s) * 0.5 - 0.02 * s, sz * 0.285 * s)),
+                          vec(0.028 * s, (top_h - 0.06 * s) * 0.5 + 0.02 * s, 0.028 * s), r_d, INTRO_MAT_WALNUT, 0.0, 0.0, 0.008 * s, INTRO_KIND_WORLD)
+        }
+    }
+
+    // 2. Plush Tufted Mustard Swivel Chair (drops f213..222 -> touches down & bounces!)
+    let (dy_ch, tl_ch) = a1_drop_curve(frame_f, 213.0, 222.0, 3.0 * s)
+    let ch_p = add(intro_xform(origin, drot, vec(-0.54 * s, 0.0, 0.59 * s)), vec(-tl_ch * 0.14 * s, dy_ch, 0.0))
+    intro_build_swivel_chair(mut m, ch_p, yaw_deg + 28.0 - tl_ch * 28.0, tl_ch * 16.0, -tl_ch * 20.0, s)
+
+    // 3. Crimson-Red Enamel Toolbox (drops f214..222!)
+    let (dy_tb, tl_tb) = a1_drop_curve(frame_f, 214.0, 222.0, 2.9 * s)
+    let tb_o = add(intro_xform(origin, drot, vec(0.18 * s, 0.0, 0.14 * s)), vec(0.0, dy_tb, 0.0))
+    let tb_r = euler(rad(tl_tb * 18.0), rad(yaw_deg + 8.0), rad(-2.0 + tl_tb * 24.0))
+    intro_box_bev(mut m, intro_xform(tb_o, tb_r, vec(0.0, 0.105 * s, 0.0)), vec(0.205 * s, 0.105 * s, 0.102 * s), tb_r, INTRO_MAT_TOOLBOX_RED, 0.0, 0.0, 0.008 * s, INTRO_KIND_WORLD)
+    intro_box_bev(mut m, intro_xform(tb_o, tb_r, vec(0.0, 0.220 * s, 0.0)), vec(0.209 * s, 0.016 * s, 0.106 * s), tb_r, INTRO_MAT_TOOLBOX_RED, 0.0, 0.0, 0.006 * s, INTRO_KIND_WORLD)
+    for lx in [-0.108f32, 0.108f32] {
+        intro_box_bev(mut m, intro_xform(tb_o, tb_r, vec(lx * s, 0.198 * s, 0.106 * s)), vec(0.014 * s, 0.028 * s, 0.006 * s), tb_r, INTRO_MAT_CHROME, 0.0, 0.0, 0.002 * s, INTRO_KIND_WORLD)
+    }
+
+    // 4. Tall 4-Drawer Beige Filing Cabinet + Hanging Black Blazer (drops f214..223!)
+    let (dy_cb, tl_cb) = a1_drop_curve(frame_f, 214.0, 223.0, 3.1 * s)
+    let cab_o = add(intro_xform(origin, drot, vec(1.06 * s, 0.0, 0.04 * s)), vec(tl_cb * 0.10 * s, dy_cb, 0.0))
+    let cab_r = euler(rad(-tl_cb * 14.0), rad(yaw_deg - 34.0), rad(-2.0 + tl_cb * 16.0))
+    intro_box_bev(mut m, intro_xform(cab_o, cab_r, vec(0.0, 0.655 * s, 0.0)), vec(0.225 * s, 0.655 * s, 0.295 * s), cab_r, INTRO_MAT_CABINET_BEIGE, 0.0, 0.0, 0.008 * s, INTRO_KIND_WORLD)
+    for d in 0i32..4 {
+        let dy = (0.18 + d.to_f32() * 0.312) * s
+        intro_box_bev(mut m, intro_xform(cab_o, cab_r, vec(0.0, dy, 0.300 * s)), vec(0.198 * s, 0.135 * s, 0.009 * s), cab_r, INTRO_MAT_CABINET_BEIGE, 1.0, 0.0, 0.004 * s, INTRO_KIND_WORLD)
+        intro_box_bev(mut m, intro_xform(cab_o, cab_r, vec(0.0, dy + 0.056 * s, 0.311 * s)), vec(0.044 * s, 0.022 * s, 0.005 * s), cab_r, INTRO_MAT_CHROME, 0.0, 0.0, 0.002 * s, INTRO_KIND_WORLD)
+    }
+    // Real ThreadFit XPBD Couture Black Blazer billowing upward with falling drag off the dropping filing cabinet!
+    intro_threadfit_sim_hanging_blazer(mut m, cab_o, cab_r, s, vec(0.0, 5.2 * tl_cb + 0.6, -1.8), time)
+
+    // 5. Black Leather Studio Briefcase (STAGGERED LATER DROP f217..229 — visibly falling mid-air above desk at f224 like ORIG row 2!)
+    let (dy_bc, tl_bc) = a1_drop_curve(frame_f, 217.0, 229.0, 2.9 * s)
+    let bc_pos = add(intro_xform(origin, drot, vec(-0.44 * s, -0.02 * s, -0.58 * s)), vec(0.0, dy_bc, 0.0))
+    intro_append_zup_mesh(mut m, assets.briefcase, bc_pos, yaw_deg + 92.0 - tl_bc * 20.0, tl_bc * 18.0, -2.0 + tl_bc * 22.0,
+                          2.34 * s, vec(-0.365, -0.046, 0.1995), INTRO_KIND_CHAR, false)
+
+    // 6. Retro Beige CRT Monitor & Keyboard (STAGGERED LATER DROP f218..230 — visibly mid-air above desktop at f224!)
+    let (dy_crt, tl_crt) = a1_drop_curve(frame_f, 218.0, 230.0, 2.7 * s)
+    let crt_o = add(intro_xform(origin, drot, vec(-0.41 * s, top_h, -0.09 * s)), vec(0.0, dy_crt, 0.0))
+    let crt_r = euler(rad(-tl_crt * 18.0), rad(yaw_deg + 18.0 + tl_crt * 22.0), rad(-2.0 + tl_crt * 16.0))
+    intro_box_bev(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.185 * s, 0.01 * s)), vec(0.162 * s, 0.144 * s, 0.124 * s), crt_r, INTRO_MAT_CRT_BEIGE, 0.0, 0.0, 0.015 * s, INTRO_KIND_WORLD)
+    intro_pillow(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.198 * s, 0.128 * s)), vec(0.128 * s, 0.100 * s, 0.016 * s), crt_r, INTRO_MAT_CRT_SCREEN, 0.0, false)
+
+    // 7. Walnut Tabletop Radio & Antique World Globe (STAGGERED LATER DROP f219..231 — visibly dropping above right desktop at f224!)
+    let (dy_rad, tl_rad) = a1_drop_curve(frame_f, 219.0, 231.0, 2.8 * s)
+    let rad_o = add(intro_xform(origin, drot, vec(0.39 * s, top_h, -0.03 * s)), vec(0.0, dy_rad, 0.0))
+    let rad_r = euler(rad(tl_rad * 22.0), rad(yaw_deg - 6.0), rad(-2.0 - tl_rad * 18.0))
+    intro_box_bev(mut m, intro_xform(rad_o, rad_r, vec(0.0, 0.096 * s, 0.0)), vec(0.152 * s, 0.096 * s, 0.082 * s), rad_r, INTRO_MAT_WALNUT, 0.0, 0.0, 0.011 * s, INTRO_KIND_WORLD)
+    let (dy_gl, tl_gl) = a1_drop_curve(frame_f, 219.0, 232.0, 3.0 * s)
+    let gl_o = add(intro_xform(origin, drot, vec(0.64 * s, top_h, -0.05 * s)), vec(0.0, dy_gl, 0.0))
+    intro_build_globe(mut m, gl_o, yaw_deg + tl_gl * 95.0, s, false)
+}
+
+priv fn a1_sunset_cathedral_sky(nc_dome: IntroNcSkyDome, d: V, u: f32, v: f32, t: f32,
+                                part_u: f32, reveal_u: f32, hand_u: f32, hand_v: f32, is_closeup: bool) -> V {
+    // Real NeuralClouds (`INTRO_NC_SUNSET` .pnc HashDensityNet + ScatterNet) fused with Giant Guap's dramatic parted cathedral storm arch!
+    let (nc_c, nc_tr) = intro_nc_sample_sky_dome_rgba(nc_dome, d)
+    let nc_alpha = sat(1.0 - nc_tr)
+
+    let sun_x = 0.68f32; let sun_y = 0.775f32
+    let sx = (u - sun_x) * 1.45; let sy = (v - sun_y) * 2.65
+    let sun_r = (sx * sx + sy * sy).sqrt()
+    let sun_wide = (-sq((u - sun_x) * 2.15) - sq((v - sun_y) * 4.4)).exp() * (0.20 + 0.80 * part_u)
+    let sun_core = (-sun_r * sun_r * 6.2).exp() * (0.18 + 0.82 * part_u)
+
+    let indigo = vec(0.016, 0.026, 0.14)
+    let royal = vec(0.065, 0.105, 0.34)
+    let dusk_mauve = vec(0.26, 0.18, 0.30)
+    let warm_amber = vec(1.18, 0.54, 0.20)
+    let sky = mix(indigo, royal, smooth(0.02, 0.44, v))
+    sky = mix(sky, dusk_mauve, smooth(0.44, 0.74, v))
+    sky = mix(sky, warm_amber, sat(sun_wide * 0.92 + smooth(0.68, 0.82, v) * 0.36 * (0.25 + 0.75 * smooth(0.32, 0.76, u))))
+    // Blend real NeuralClouds sunset cauliflower glow directly into the parted sky vault!
+    let nc_vault = mul(nc_c, vec(0.95, 0.72, 0.68))
+    sky = mix(sky, nc_vault, sat(0.48 + 0.34 * nc_alpha) * (0.22 + 0.78 * reveal_u))
+    sky = add(sky, scale(vec(3.10, 1.75, 0.52), sun_core))
+
+    // Multi-scale cauliflower cumulus clouds: dark storm ceiling (hides upper torso & head at f236..252!), upper-left storm wall & HAND-COUPLED RIGHT ARCH!
+    let c0 = a1_cumulus_field(u * 4.2 + t * 0.035 - part_u * 0.45, v * 3.8, 1.9)
+    let c_sun = a1_cumulus_field(u * 4.2 + t * 0.035 - part_u * 0.45 + 0.24 * (sun_x - u), v * 3.8 + 0.24 * (sun_y - v), 1.9)
+    let c_fine = a1_billow_fbm(vec(u * 9.8 + t * 0.04, v * 9.8, 6.4), 4)
+    let puff = c0 * 0.70 + c_fine * 0.30
+
+    let left_wall = (1.0 - smooth(0.02, 0.34, u)) * (1.0 - smooth(0.50, 0.76, v)) * 1.15
+    // DENSE DARK FIERY-ORANGE-RIMMED STORM CLOUD ARCH physically parted rightward by Giant Guap's pushing Hand.L (hand_u, hand_v)!
+    let arch_base = lo(0.80, hi(0.50, hand_u - 0.015))
+    let arch_slope = -0.22 * (1.0 - smooth(0.0, 0.46, v)) + 0.12 * smooth(0.46, 0.78, v)
+    let arch_billow = (c0 * 0.085 + c_fine * 0.045) * (0.65 + 0.35 * smooth(0.10, 0.50, v))
+    let palm_indent = -0.045 * (-sq((v - hand_v) / 0.11)).exp()
+    let r_arch = arch_base + arch_slope + arch_billow + palm_indent
+    let right_wall = smooth(r_arch - 0.025, r_arch + 0.045, u) * (1.0 - smooth(0.68, 0.80, v))
+    let edge_crinkle = smooth(r_arch - 0.055, r_arch + 0.012, u) * (1.0 - smooth(r_arch + 0.012, r_arch + 0.075, u))
+                     * (1.0 - smooth(0.64, 0.78, v)) * smooth(0.16, 0.56, part_u) * sat(0.45 + 0.85 * puff)
+    // Heavy dark storm ceiling sweeping down to v~=0.48 at f236..250 (reveal_u=0), lifting cleanly upward as reveal_u -> 1!
+    let ceil_v = mixf(0.50, 0.14, reveal_u) + puff * 0.06
+    let top_deck = (1.0 - smooth(ceil_v - 0.08, ceil_v + 0.08, v)) * mixf(1.85, 0.65, reveal_u)
+    let mid_bank = bell((v - 0.65) / 0.12) * smooth(0.14, 0.46, part_u) * (0.48 + 0.32 * (u * 5.2 - 0.8).sin())
+    let wall_mass = hi(hi(left_wall, right_wall * 1.85), hi(top_deck, mid_bank)) + (1.0 - reveal_u) * 0.55
+    let cov = smooth(-0.32, 0.20, puff * 0.66 + wall_mass * 0.88 - 0.12) * (1.0 - smooth(0.75, 0.84, v))
+
+    let toward_sun = sat(0.16 + 0.84 * smooth(-0.26, 0.28, c0 - c_sun + 0.08))
+    let thin_edge = 1.0 - smooth(0.20, 0.86, cov)
+    let sun_prox = sat(sun_core * 1.05 + sun_wide * 0.82 + smooth(0.62, 0.80, v) * 0.24)
+    let cl_shadow = mix(vec(0.012, 0.014, 0.036), vec(0.072, 0.066, 0.17), toward_sun * 0.56)
+    let cl_warm = mix(vec(0.64, 0.24, 0.14), vec(2.45, 0.96, 0.22), sat(toward_sun * 0.60 + sun_prox * 0.55 + edge_crinkle * 0.45))
+    let wall_dark_kill = 1.0 - smooth(r_arch + 0.012, r_arch + 0.060, u)
+    let warm_w = sat((toward_sun * sun_prox * 0.92 + thin_edge * sun_prox * 0.64) * wall_dark_kill * (0.35 + 0.65 * reveal_u) + edge_crinkle * 0.92)
+    let cl_col = mix(cl_shadow, cl_warm, warm_w)
+    let out = mix(sky, cl_col, sat(cov * (if is_closeup { 0.84 } else { 0.96 })))
+    if !is_closeup && right_wall > 0.01 {
+        // Dense billowing dark charcoal-indigo storm cloud interior to the right of Giant Guap's pushing Hand.L!
+        let dark_tex = mix(vec(0.014, 0.016, 0.038), vec(0.052, 0.048, 0.105), sat(0.42 + 0.58 * c_fine))
+        let rim_lit = mix(dark_tex, vec(2.35, 0.92, 0.22), sat(edge_crinkle * 0.88))
+        out = mix(out, rim_lit, sat(right_wall * 0.94))
+    }
+
+    if is_closeup { return out }
+
+    // Seamless atmospheric rolling California valley landscape (4 soft misty mountain ranges + dark grassy hillside — ZERO hard blue-gray wall!)
+    let j1 = a1_billow_fbm(vec(u * 15.0, 2.3, 1.7), 3) * 0.011
+    let j2 = a1_billow_fbm(vec(u * 19.0 + 4.1, 5.1, 3.2), 3) * 0.014
+    let j3 = a1_billow_fbm(vec(u * 24.0 + 1.9, 8.7, 5.4), 3) * 0.014
+    let ridge_far = 0.778 + 0.014 * (u * 6.8 + 0.7).sin() + j1
+    let ridge_mid = 0.812 + 0.018 * (u * 5.2 - 0.6).cos() + j2
+    let ridge_low = 0.854 + 0.015 * (u * 8.4 + 1.5).sin() + j3 * 0.8
+    let ridge_fg = 0.892 - 0.068 * (1.0 - smooth(0.0, 0.42, u)) - 0.062 * smooth(0.76, 1.0, u) + j3 * 0.9
+
+    // Subtle warm golden sunset horizon haze blending sky naturally into the farthest mountain ridge!
+    let horiz_haze = (-sq((v - 0.778) / 0.032)).exp() * (0.28 + 0.72 * sun_wide)
+    out = add(out, scale(vec(0.62, 0.36, 0.22), horiz_haze * 0.52))
+
+    if v > ridge_far {
+        let haze_f = smooth(ridge_far, ridge_far + 0.036, v)
+        let far_c = mix(mix(vec(0.18, 0.14, 0.24), vec(0.58, 0.34, 0.22), sun_wide), vec(0.075, 0.078, 0.15), haze_f * 0.72)
+        out = mix(out, far_c, smooth(ridge_far - 0.004, ridge_far + 0.008, v) * 0.88)
+    }
+    if v > ridge_mid {
+        let vm = (-sq((v - (ridge_mid + 0.022)) / 0.024)).exp() * smooth(0.24, 0.90, u)
+        let rtex = 0.78 + 0.30 * a1_billow_fbm(vec(u * 28.0, v * 36.0, 2.1), 2)
+        let mid_base = scale(vec(0.052, 0.056, 0.115), rtex)
+        let mist_tint = mix(vec(0.22, 0.22, 0.36), vec(0.62, 0.42, 0.30), sun_wide)
+        let m2 = mix(mid_base, mist_tint, sat(vm * 0.46))
+        out = mix(out, m2, smooth(ridge_mid - 0.003, ridge_mid + 0.007, v))
+    }
+    if v > ridge_low {
+        let ltex = 0.72 + 0.36 * a1_billow_fbm(vec(u * 30.0, v * 40.0, 6.2), 2)
+        let low_c = mix(scale(vec(0.036, 0.038, 0.068), ltex), vec(0.18, 0.12, 0.08), sun_wide * 0.35 * (1.0 - smooth(ridge_low, ridge_low + 0.035, v)))
+        out = mix(out, low_c, smooth(ridge_low - 0.003, ridge_low + 0.007, v))
+    }
+    if v > ridge_fg {
+        let gn = 0.5 + 0.5 * a1_billow_fbm(vec(u * 36.0, v * 52.0, 2.3), 3)
+        let gl = smooth(0.55, 0.92, gn) * (1.0 - smooth(0.10, 0.65, u)) * (1.0 - smooth(ridge_fg, ridge_fg + 0.07, v))
+        let fg_col = mix(vec(0.022, 0.020, 0.018), vec(0.42, 0.24, 0.085), gl * 0.92)
+        out = mix(out, fg_col, smooth(ridge_fg - 0.002, ridge_fg + 0.006, v))
+    }
+    out
+}
+
+priv fn a1_twilight_dusk_sky(nc_dome: IntroNcSkyDome, d: V, u: f32, v: f32, t: f32) -> V {
+    // Deep painterly midnight-indigo twilight sky powered by real NeuralClouds (`INTRO_NC_TWILIGHT`) + golden-apricot valley horizon sliver!
+    let (nc_c, nc_tr) = intro_nc_sample_sky_dome_rgba(nc_dome, d)
+    let nc_alpha = sat(1.0 - nc_tr)
+    let sky = mix(vec(0.016, 0.022, 0.14), vec(0.042, 0.052, 0.24), smooth(0.0, 0.48, v))
+    sky = mix(sky, vec(0.16, 0.14, 0.38), smooth(0.46, 0.68, v))
+
+    // Blazing golden-apricot sunset sliver hugging the distant valley horizon
+    let glow_band = (-sq((v - 0.720) / 0.036)).exp()
+    let sun_core = (-sq((u - 0.60) / 0.22)).exp()
+    sky = add(sky, scale(vec(2.25, 0.88, 0.18), glow_band * (0.45 + 0.78 * sun_core)))
+    sky = add(sky, scale(vec(2.15, 1.65, 0.48), (-sq((v - 0.726) / 0.014)).exp() * sun_core))
+
+    // Fuse real NeuralClouds twilight cumulus cathedrals with crisp under-lit dusk cloud banks!
+    let c0 = a1_cumulus_field(u * 4.4 + t * 0.02, v * 5.6, 2.4)
+    let c_lit = a1_cumulus_field(u * 4.4 + t * 0.02, v * 5.6 + 0.26, 2.4)
+    let c_hi = a1_billow_fbm(vec(u * 10.5, v * 12.0, 5.1), 3)
+    let ul_bank = (-sq((u - 0.18) / 0.24) - sq((v - 0.06) / 0.12)).exp() * 0.72
+    let r_bank = (-sq((u - 0.92) / 0.20) - sq((v - 0.56) / 0.16)).exp() * 0.66
+    let wisp_band = smooth(0.0, 0.08, v) * (1.0 - smooth(0.66, 0.74, v))
+    let cov = smooth(0.04, 0.38, c0 * 0.55 + c_hi * 0.25 + ul_bank + r_bank) * wisp_band
+    let under_lit = sat(0.18 + 0.82 * smooth(-0.24, 0.24, c0 - c_lit + 0.10))
+    let cl_sh = vec(0.065, 0.072, 0.24)
+    let cl_lav = vec(0.46, 0.38, 0.72)
+    let cl_peach = vec(1.55, 0.76, 0.44)
+    let cl_c = mix(cl_sh, cl_lav, smooth(0.12, 0.64, under_lit))
+    cl_c = mix(cl_c, cl_peach, smooth(0.58, 0.94, under_lit) * (0.30 + 0.70 * smooth(0.28, 0.70, v)))
+    let proc_out = mix(sky, cl_c, cov * 0.88)
+    let nc_twi = mul(nc_c, vec(0.56, 0.48, 0.92))
+    let out = mix(proc_out, nc_twi, sat(0.42 + 0.34 * nc_alpha) * (1.0 - smooth(0.64, 0.74, v)))
+
+    // Layered jagged California mountain ridges + dark oak tree-lines + luminous valley mist + radio tower (ZERO smooth blue mound!)
+    let jf = a1_billow_fbm(vec(u * 16.0, 1.4, 2.1), 3) * 0.014
+    let jp = a1_billow_fbm(vec(u * 14.0 + 3.7, 4.2, 5.8), 3) * 0.018
+    let jm = a1_billow_fbm(vec(u * 20.0 + 7.1, 6.8, 3.3), 3) * 0.016
+    let ridge_far = 0.728 - 0.018 * (u * 7.2 + 0.8).cos() + jf
+    let peak_r = 0.726 - 0.044 * (-sq((u - 0.78) / 0.16)).exp() - 0.016 * (u * 11.5).sin() + jp
+    let mid_r1 = 0.768 - 0.032 * (-sq((u - 0.48) / 0.18)).exp() + 0.022 * (u * 8.4 - 0.6).sin() + jm
+    if absf(u - 0.782) < 0.0014 && v > (peak_r - 0.044) && v <= peak_r + 0.005 { out = vec(0.07, 0.06, 0.15) }
+    if v > ridge_far { out = mix(out, vec(0.075, 0.095, 0.24), smooth(ridge_far, ridge_far + 0.005, v)) }
+    if v > peak_r {
+        let mist_y = (-sq((v - 0.818) / 0.044)).exp() * smooth(0.32, 0.90, u)
+        let mist_n = 0.5 + 0.5 * a1_billow_fbm(vec(u * 9.0 - t * 0.04, v * 18.0, 3.1), 3)
+        let ridge_tex = 0.72 + 0.36 * a1_billow_fbm(vec(u * 26.0, v * 36.0, 2.2), 2)
+        let m_col = mix(scale(vec(0.048, 0.062, 0.155), ridge_tex), vec(0.60, 0.65, 0.88), sat(mist_y * mist_n * 1.32))
+        out = mix(out, m_col, smooth(peak_r, peak_r + 0.005, v))
+    }
+    if v > mid_r1 {
+        let hn = 0.5 + 0.5 * a1_billow_fbm(vec(u * 24.0, v * 34.0, 4.4), 3)
+        let oak_bump = smooth(0.18, 0.56, a1_billow_fbm(vec(u * 38.0, v * 48.0, 8.2), 3))
+        let hc = mix(vec(0.032, 0.040, 0.036), vec(0.32, 0.20, 0.08), hn * (1.0 - 0.65 * oak_bump))
+        out = mix(out, hc, smooth(mid_r1, mid_r1 + 0.006, v))
+    }
+    // Rugged sunlit-rimmed twilight foreground ridge sweeping up bottom-right corner (EXACT ORIG 1F!)
+    let fg_r = 0.96 - 0.21 * smooth(0.66, 1.0, u) + 0.018 * a1_billow_fbm(vec(u * 22.0, 9.1, 4.3), 3)
+    if v > fg_r {
+        let fgn = 0.5 + 0.5 * a1_billow_fbm(vec(u * 36.0, v * 42.0, 9.5), 3)
+        let fg_col = mix(vec(0.035, 0.032, 0.055), vec(0.46, 0.36, 0.44), smooth(0.32, 0.84, fgn) * (1.0 - smooth(fg_r, fg_r + 0.065, v)))
+        out = mix(out, fg_col, smooth(fg_r, fg_r + 0.005, v))
+    }
+    out
+}
+
+impl Shader for Act1SunsetScene {
+    fn shade(scene: Act1SunsetScene, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let ray = intro_ray_for(scene.camera, scene.aspect, u, v, s)
+        let rng = Stream { state: hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x1e05) }
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+
+        let sun_dir = if scene.mode == 2 { unit(vec(0.42, 0.24, -0.86)) }
+                      else if scene.mode == 1 { unit(vec(-0.36, 0.58, 0.72)) }
+                      else { unit(vec(0.46, 0.26, 0.84)) }
+        let sun_col = if scene.mode == 2 { vec(2.05, 1.12, 0.46) }
+                      else if scene.mode == 1 { vec(2.15, 1.24, 0.50) }
+                      else { scale(vec(2.45, 1.22, 0.42), 0.26 + 0.74 * smooth(0.08, 0.65, scene.part_u)) }
+        let amb_col = if scene.mode == 2 { vec(0.18, 0.18, 0.38) }
+                      else if scene.mode == 1 { vec(0.30, 0.20, 0.24) }
+                      else { vec(0.24, 0.23, 0.34) }
+        let rim_col = if scene.mode == 2 { vec(2.05, 1.08, 0.44) }
+                      else { vec(2.85, 1.48, 0.44) }
+        let sky_env = if scene.mode == 2 { vec(0.28, 0.26, 0.52) } else { vec(0.54, 0.34, 0.38) }
+
+        let raw = V {}
+        let hit_y = 0.0f32
+        let is_giant_hit = false
+        if h.id < 0 {
+            if scene.mode == 2 { raw = a1_twilight_dusk_sky(scene.nc_dome, ray.d, u, v, scene.time) }
+            else { raw = a1_sunset_cathedral_sky(scene.nc_dome, ray.d, u, v, scene.time, scene.part_u, scene.reveal_u, scene.hand_u, scene.hand_v, scene.mode == 1) }
+        } else {
+            let pt = sample(scene.mesh, h)
+            let kind = scene.mesh.faces[h.id.to_u64()].kind
+            hit_y = pt.p.y
+            let g0 = geometric_normal(scene.mesh, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+            if kind == INTRO_KIND_EMISSIVE {
+                raw = pt.local
+            } else if kind == INTRO_KIND_CHAR || kind == INTRO_KIND_GIANT {
+                is_giant_hit = kind == INTRO_KIND_GIANT
+                // V6: Giant Guap's 3D head renders cleanly sunlit (shadow_head=false); obscured atmospherically via detached floating shadowy blur veil!
+                // Stylized palm (`INTRO_KIND_CHAR`) receives crisp real raytraced contact shadows from the Field Desk in all 3 modes!
+                raw = a1_shade_char_hd(scene.mesh, pt, n, g, wo, kind == INTRO_KIND_GIANT,
+                                       false,
+                                       sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                       scene.mode == 1 || kind == INTRO_KIND_CHAR, true, mut rng)
+            } else {
+                raw = a1_shade_world_hd(scene.mesh, pt, n, g, wo, sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                        true, true, scene.time, mut rng)
+            }
+            // Mode 0 (1E pullback): Clean lower waist emergence + EXACT ORIG reveal storm canopy (hides upper torso & head 100% at f236..250 -> smooth lift across f252..295!)
+            if scene.mode == 0 && is_giant_hit {
+                let cl_f = a1_cumulus_field(u * 4.6 + scene.time * 0.04, v * 4.4, 3.1)
+                let bg_c = a1_sunset_cathedral_sky(scene.nc_dome, ray.d, u, v, scene.time, scene.part_u, scene.reveal_u, scene.hand_u, scene.hand_v, false)
+                // 1. Lower waist emergence: driven by pull_u so by f245 his waist is ALREADY seamlessly veiled into misty sunset clouds!
+                let waist_y = 15.1 + cl_f * 0.80
+                let waist_soft = 1.0 - smooth(waist_y - 0.70, waist_y + 1.25, hit_y)
+                let waist_hard = 1.0 - smooth(14.55, 15.15, hit_y)
+                let arm_keep = 1.0 - smooth(0.28, 0.38, u)
+                let waist_mask = hi(waist_soft * (1.0 - 0.72 * arm_keep), waist_hard) * smooth(0.32, 0.78, scene.pull_u)
+                // 2. Upper storm cloud canopy: OFF at f210..226 sleeve/palm drop; at f245..252 keeps right pinstripe arm visible while hiding head 100%; at f258 reveals chest/collar/chin; lifts cleanly across f258..295!
+                let cur_h = mixf(16.8, 25.0, scene.reveal_u) + cl_f * 0.75
+                let curtain_gate = smooth(0.42, 0.82, scene.pull_u) * (1.0 - smooth(0.88, 0.99, scene.reveal_u))
+                let right_arm_keep = (1.0 - smooth(0.28, 0.48, u)) * (1.0 - smooth(18.0, 19.4, hit_y))
+                let top_curtain = smooth(cur_h - 0.65, cur_h + 0.85, hit_y) * curtain_gate * (1.0 - right_arm_keep)
+                // 3. Hand-coupled storm cloud curtain lightly hugging ONLY Giant Guap's far-right fingertips!
+                let right_hug = smooth(scene.hand_u + 0.025, scene.hand_u + 0.11, u) * smooth(-0.30, 0.22, cl_f + 0.24) * smooth(0.22, 0.55, scene.part_u)
+                let veil = sat(hi(waist_mask, hi(top_curtain, right_hug * 0.48)))
+                if veil > 0.005 {
+                    raw = mix(raw, bg_c, veil)
+                }
+            }
+        }
+        // Subtle organic multi-tone twilight-indigo & localized sunset-gold foreground cumulus puffs drifting gently across Giant Guap's lower waist & open sky (NO flat neon-yellow bar!)
+        if scene.mode == 0 && scene.part_u > 0.22 && (h.id < 0 || is_giant_hit) {
+            let band_v = bell((v - 0.65) / 0.105) * smooth(0.22, 0.56, scene.part_u) * (1.0 - smooth(0.73, 0.79, v))
+            if band_v > 0.02 {
+                let fc = a1_cumulus_field(u * 5.0 + scene.time * 0.05, v * 5.0, 6.2)
+                let fc_s = a1_cumulus_field(u * 5.0 + scene.time * 0.05 + 0.22 * (0.68 - u), v * 5.0 + 0.22 * (0.775 - v), 6.2)
+                let d_wisp = smooth(0.02, 0.42, fc) * band_v * smooth(0.26, 0.42, u)
+                if d_wisp > 0.01 {
+                    let lit_w = sat(0.20 + 0.80 * smooth(-0.26, 0.26, fc - fc_s + 0.08))
+                    let sun_l = (-sq((u - 0.68) * 2.2) - sq((v - 0.775) * 4.5)).exp()
+                    let wisp_sh = vec(0.055, 0.058, 0.145)
+                    let wisp_hi = mix(vec(0.44, 0.26, 0.34), vec(1.85, 0.84, 0.24), sat(sun_l * 1.15 + 0.18))
+                    let wisp_c = mix(wisp_sh, wisp_hi, lit_w)
+                    raw = mix(raw, wisp_c, sat(d_wisp * 0.58))
+                }
+            }
+        }
+        a1_grade(raw, u, v, if scene.mode == 0 { 0.50 + 0.18 * scene.part_u } else if scene.mode == 2 { 0.54 } else { 0.66 }, 0.14)
+    }
+}
+
+priv fn a1_render_shot_1e(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    // Sub-beat 3 (325..361): TIGHT PALM CLOSE-UP with real V4 2,724-vert 17-bone DQS stylized cupped Hand.R cradling the Field Desk!
+    if frame >= 325 {
+        let u = intro_shot_u(frame, 325, 361)
+        let breath = 0.014 * (t * 2.2).sin()
+        let m = mesh_new()
+        let f_dir = unit(vec(-0.18, -0.18, 0.97))
+        let p_norm = unit(vec(0.04, 0.980, 0.19))
+        let h_rot = intro_hand_basis(f_dir, p_norm)
+        let h_sc = 16.5f32
+        let desk_o = vec(-0.04, 0.04 + breath, 0.04)
+        let wrist_w = sub(desk_o, add(scale(f_dir, 0.082 * h_sc), scale(p_norm, 0.048 * h_sc)))
+        intro_append_stylized_hand(mut m, assets, 0, INTRO_HAND_CUPPED, INTRO_HAND_OPEN, 0.62, 0.0,
+                                   wrist_w, h_rot, h_sc, INTRO_KIND_CHAR)
+        // Crisp white shirt cuff + tailored pinstripe suit sleeve behind wrist, plus blazer lapel chest behind top-right!
+        intro_cyl(mut m, sub(wrist_w, scale(f_dir, 0.025 * h_sc)), sub(wrist_w, scale(f_dir, 0.075 * h_sc)),
+                  0.056 * h_sc, 0.060 * h_sc, 20, A1_MAT_CUFF_SHIRT, 0.0)
+        intro_cyl(mut m, sub(wrist_w, scale(f_dir, 0.065 * h_sc)), sub(wrist_w, scale(f_dir, 0.22 * h_sc)),
+                  0.068 * h_sc, 0.088 * h_sc, 20, A1_MAT_CUFF_SUIT, 0.0)
+        let j_r = euler(rad(4.0), rad(-18.0), rad(-16.0))
+        intro_box(mut m, vec(0.18, 1.32 + breath, -1.28), vec(1.15, 0.78, 0.24), j_r, A1_MAT_CUFF_SUIT, 0.0)
+        intro_box(mut m, vec(-0.06, 1.38 + breath, -1.03), vec(0.18, 0.52, 0.03), compose(j_r, euler(0.0, 0.0, rad(18.0))), A1_MAT_CUFF_SHIRT, 0.0)
+
+        intro_build_desk_ensemble(mut m, assets, desk_o, -8.0, 0.74,
+                                  IntroDeskFlags { phone: false, chair: true, blazer: true }, t)
+        let drot = euler(0.0, rad(-8.0), rad(-1.5))
+        let gp_o = intro_xform(desk_o, drot, vec(0.64 * 0.74, (0.76 + 0.372) * 0.74, -0.05 * 0.74))
+        a1_append_standing_guapagatchi(mut m, assets, gp_o, 8.0, 0.25, t)
+
+        if !build(mut m) { fail std.Malformed { at: 1 } }
+        let eye = vec(mixf(0.12, 0.18, u), mixf(0.72, 0.76, u), mixf(2.74, 2.58, u))
+        let target = vec(0.00, 0.36, 0.04)
+        let cam = intro_camera(eye, target, 38.0, 0.005, -2.0)?
+        let aspect = w.to_f32() / h.to_f32()
+        let nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_SUNSET, t * 1.2, 320, 180, 56)
+        let scene = Act1SunsetScene { mesh: move m, camera: cam, aspect, time: t, mode: 1, part_u: 1.0, pull_u: 1.0, reveal_u: 1.0, hand_u: 0.90, hand_v: 0.22, nc_dome: move nc_dome }
+        let raw = intro_render_shader(scene, w, h, spp, (frame ^ 0x10e3).to_u32())?
+        return intro_post_bloom(raw.view_of(), w, h, 0.72, 0.26, 1)
+    }
+
+    // Sub-beats 1 & 2 (210..324): 3/4-RIGHTWARD NATIVE V5 GIANT GUAP (assets.guap_giant + BOTH stylized hands + real ThreadFit blazer/tie breeze + NeuralClouds!),
+    // EXACT ORIG REVEAL TIMING: f213..235 falling desk props -> f236..250 wide palm+arm ONLY (head 100% hidden in dark clouds!) -> f252..295 smooth reveal -> continuous pullback through f324!
+    let u_all = intro_shot_u(frame, 210, 324)
+    let sleeve_u = ease(0.0, 1.0, smooth(0.0, 0.08, u_all))
+    let pull_u = ease(0.0, 1.0, smooth(0.09, 0.30, u_all))
+    let part_u = smooth(0.16, 0.92, u_all)
+    let reveal_u = ease(0.0, 1.0, smooth(0.30, 0.72, u_all))
+    let wide_drift = smooth(0.28, 1.0, u_all)
+    let m = mesh_new()
+
+    // 1. Colossal 3/4-Rightward Giant Guap (+24 deg root + +14 deg CHEST = +38 deg 3/4 rightward chest, ThreadFit XPBD storm breeze!)
+    let g_pos = vec(-0.65, -0.40, -7.80)
+    let g_yaw = 24.0f32
+    let g_sc = 12.6f32
+    let g_rot = euler(0.0, rad(g_yaw), 0.0)
+    let g_pose = a1_pose_giant_reveal(assets.guap_giant.anchors, part_u, t)
+    a1_append_giant_reveal_v2(mut m, assets, g_pose, g_pos, g_yaw, g_sc, vec(3.2 * part_u + 0.8, 1.4, 0.4), t)
+
+    // Compute exact 3D world-space shoulders, elbows & wrists directly from posed native DQS rig!
+    let r_sh_w = intro_zup_to_world(g_pose.joints[UPPER_R.to_u64()].pos, g_pos, g_rot, g_sc)
+    let r_elbow = intro_zup_to_world(g_pose.joints[FORE_R.to_u64()].pos, g_pos, g_rot, g_sc)
+    let r_wrist = intro_zup_to_world(g_pose.joints[HAND_R.to_u64()].pos, g_pos, g_rot, g_sc)
+    let l_elbow = intro_zup_to_world(g_pose.joints[(FORE_R + 8).to_u64()].pos, g_pos, g_rot, g_sc)
+    let l_wrist = intro_zup_to_world(g_pose.joints[HAND_L.to_u64()].pos, g_pos, g_rot, g_sc)
+
+    // 2. REAL V4 2,724-VERT CUPPED RIGHT PALM (`Hand.R`) slotted directly into right white shirt cuff at `r_wrist`!
+    let r_fdir = unit(vec(0.24, -0.10, 0.96))
+    let r_pnorm = unit(vec(-0.04, 0.992, 0.11))
+    let r_hrot = intro_hand_basis(r_fdir, r_pnorm)
+    let r_hsc = g_sc * 1.24
+    intro_append_stylized_hand(mut m, assets, 0, INTRO_HAND_CUPPED, INTRO_HAND_OPEN, 0.58, 0.0,
+                               r_wrist, r_hrot, r_hsc, INTRO_KIND_CHAR)
+
+    // 3. REAL V4 2,724-VERT OPEN CLOUD-PARTING LEFT HAND (`Hand.L`) slotted directly into left white shirt cuff at `l_wrist`!
+    let l_fore_d = unit(sub(l_wrist, l_elbow))
+    let l_fdir = unit(mix(l_fore_d, vec(0.46, 0.85, 0.24), 0.35))
+    let l_pnorm = unit(vec(0.84, -0.34, 0.42))
+    let l_hrot = intro_hand_basis(l_fdir, l_pnorm)
+    let l_hsc = g_sc * 1.08
+    intro_append_stylized_hand(mut m, assets, 1, INTRO_HAND_OPEN, INTRO_HAND_CUPPED, 0.16, -0.05,
+                               l_wrist, l_hrot, l_hsc, INTRO_KIND_GIANT)
+
+    // Animated vortex-ejected Miniature Field Desk items FALLING & LANDING SOLIDLY ON TOP OF HIS CUPPED PALM BED (f213..237 -> settled f238+)!
+    let palm_bed_w = add(r_wrist, add(scale(r_fdir, 0.076 * r_hsc), scale(r_pnorm, 0.054 * r_hsc)))
+    a1_build_falling_palm_desk(mut m, assets, palm_bed_w, 14.0, 0.65, frame.to_f32(), t)
+
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+
+    // Continuous fluid pullback & crane-up from f210 -> f324 (ZERO static frozen face hold!)
+    let sleeve_tgt = add(mix(r_sh_w, r_elbow, 0.50), vec(0.18, 0.14, 0.0))
+    let sleeve_eye = add(r_elbow, vec(-0.18, 0.85, 3.65))
+    let palm_eye = add(palm_bed_w, vec(0.20, 0.72, 2.95))
+    let palm_tgt = add(palm_bed_w, vec(-0.04, 0.34, 0.0))
+    let wide_eye = mix(vec(-0.28, 17.15, 5.40), vec(-0.56, 17.85, 6.95), wide_drift)
+    let wide_tgt = mix(vec(-0.78, 16.50, -6.20), vec(-0.52, 17.55, -6.20), wide_drift)
+
+    let close_eye = mix(sleeve_eye, palm_eye, sleeve_u)
+    let close_tgt = mix(sleeve_tgt, palm_tgt, sleeve_u)
+    let eye = mix(close_eye, wide_eye, pull_u)
+    let target = mix(close_tgt, wide_tgt, pull_u)
+    let fov = mixf(mixf(25.0, 36.0, sleeve_u), mixf(50.5, 53.5, wide_drift), pull_u)
+    let aspect = w.to_f32() / h.to_f32()
+    let cam = intro_camera(eye, target, fov, 0.0, 0.0)?
+    let l_push_tip = add(l_wrist, scale(l_fdir, 0.14 * l_hsc))
+    let (hand_u, hand_v) = a1_project_uv(cam, aspect, l_push_tip)
+    let nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_SUNSET, t * 1.2, 384, 216, 60)
+    let scene = Act1SunsetScene { mesh: move m, camera: cam, aspect, time: t, mode: 0, part_u, pull_u, reveal_u, hand_u, hand_v, nc_dome: move nc_dome }
+    let raw = intro_render_shader(scene, w, h, spp, (frame ^ 0x10e1).to_u32())?
+    let bloomed = intro_post_bloom(raw.view_of(), w, h, 0.68, 0.30 * (0.35 + 0.65 * part_u), 1)
+    // V6 DECOUPLED FLOATING SHADOWY BLUR VEIL: hovers atmospherically over Giant Guap's emerging face (ZERO hard skin seam, ZERO purple!)
+    let veil_op = 0.90 * smooth(0.16, 0.50, reveal_u)
+    if veil_op > 0.01 {
+        let head_c_w = intro_zup_to_world(add(g_pose.joints[HEAD.to_u64()].pos, vec(0.0, -0.05, 0.062)), g_pos, g_rot, g_sc)
+        let (hx_px, hy_px, in_front) = intro_project_world_to_px(cam, aspect, w, h, head_c_w)
+        if in_front {
+            let head_top_w = add(head_c_w, vec(0.0, 0.145 * g_sc, 0.0))
+            let head_side_w = add(head_c_w, scale(unit(cam.right), 0.126 * g_sc))
+            let (_, ty_px, _) = intro_project_world_to_px(cam, aspect, w, h, head_top_w)
+            let (sx_px, _, _) = intro_project_world_to_px(cam, aspect, w, h, head_side_w)
+            let rx_px = hi(12.0, absf(sx_px - hx_px))
+            let ry_px = hi(14.0, absf(hy_px - ty_px))
+            let blur_r = hi(8.0, rx_px * 0.40)
+            let buf = intro_bytes_to_vec(bloomed)
+            intro_apply_face_shadow_blur(mut buf, w, h, hx_px, hy_px, rx_px, ry_px, veil_op, blur_r)
+            return intro_vec_to_bytes(buf)
+        }
+    }
+    bloomed
+}
+
+// Authentic Chunky MPEG Macroblock Datamosh Composite (blends scene A & scene B through smeared 24x24 & 16x16 pixel blocks!)
+priv fn a1_post_block_datamosh(a: [u8], b: [u8], w: u64, h: u64, frame: u64, blend_u: f32) -> std.bytes.Bytes {
+    let out = Vec.filled(w * h * 3, 0u8)
+    let hf = h.to_f32()
+    let bw = if w / 28 > 22 { w / 28 } else { 22u64 }
+    let bh = if h / 42 > 8 { h / 42 } else { 8u64 }
+    for y in 0u64..h {
+        let by = y / bh
+        let v_n = y.to_f32() / hf
+        let desk_bar = smooth(0.68, 0.72, v_n)
+        for x in 0u64..w {
+            let bx = x / bw
+            let h1 = hash32(bx.to_u32().wrapping_mul(31u32) ^ by.to_u32().wrapping_mul(73u32) ^ frame.to_u32().wrapping_mul(17u32))
+            let h2 = hash32(bx.to_u32().wrapping_mul(59u32) + by.to_u32().wrapping_mul(19u32) + frame.to_u32().wrapping_mul(13u32))
+            let dx = ((h1 & 63).to_i64() - 32) * (w.to_i64() / 640)
+            let dy = (((h1 >> 6) & 31).to_i64() - 16) * (h.to_i64() / 360)
+            let sx_i = x.to_i64() + dx
+            let sy_i = y.to_i64() + dy
+            let sx = if sx_i < 0 { 0u64 } else if sx_i >= w.to_i64() { w - 1 } else { sx_i.to_u64() }
+            let sy = if sy_i < 0 { 0u64 } else if sy_i >= h.to_i64() { h - 1 } else { sy_i.to_u64() }
+            let si_a = (sy * w + sx) * 3
+            let si_b = (y * w + x) * 3
+            let di = (y * w + x) * 3
+            let use_b = ((h2 & 255).to_f32() / 255.0) < mixf(blend_u * 0.65 + 0.15, 0.92, desk_bar)
+            let pick_smear = (h2 & 3) == 0 && desk_bar < 0.5
+            let r = if use_b { b[si_b].to_f32() } else { a[si_a].to_f32() }
+            let g = if use_b { b[si_b + 1].to_f32() } else { a[si_a + 1].to_f32() }
+            let bl = if use_b { b[si_b + 2].to_f32() } else { a[si_a + 2].to_f32() }
+            if pick_smear {
+                // Chunky smeared dusk-amber / indigo compression block bleed!
+                let block_x0 = (bx * bw) % w
+                let block_y0 = (by * bh) % h
+                let bi = (block_y0 * w + block_x0) * 3
+                r = mixf(r, a[bi].to_f32() * 1.12, 0.65)
+                g = mixf(g, a[bi + 1].to_f32() * 0.98, 0.65)
+                bl = mixf(bl, b[bi + 2].to_f32() * 0.92, 0.65)
+            }
+            out.items.set(di, lo(255.0, hi(0.0, r)).to_u8())
+            out.items.set(di + 1, lo(255.0, hi(0.0, g)).to_u8())
+            out.items.set(di + 2, lo(255.0, hi(0.0, bl)).to_u8())
+        }
+    }
+    intro_vec_to_bytes(out)
+}
+
+priv fn a1_render_shot_1f_core(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    // Sub-beat 1 (362..434): Cupped-to-Flat Sculpted Giant Hand gently lowering Field Desk onto lush twilight California ridge!
+    let u = intro_shot_u(frame, 362, 434)
+    let lower_u = ease(0.0, 1.0, smooth(0.0, 0.54, u))
+    let retract_u = ease(0.0, 1.0, smooth(0.64, 0.94, u))
+    // Enters visibly cupped cradling the desk, then unfolds smoothly flat (INTRO_HAND_OPEN) as it sets onto the golden-wheat grass!
+    let open_blend = mixf(0.32, 0.94, smooth(0.06, 0.58, u))
+    let m = mesh_new()
+
+    // Organic contoured grassy California ridge sloping down from bottom-left -> center-right!
+    let nx = 44u32; let nz = 22u32
+    let cols = nx + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..(nz + 1) {
+        let vz = j.to_f32() / nz.to_f32()
+        let z = mixf(2.4, -1.8, vz)
+        for i in 0u32..cols {
+            let ux = i.to_f32() / nx.to_f32()
+            let x = mixf(-4.8, 3.8, ux)
+            let slope = -0.34 - (x + 2.4) * 0.24 - 0.14 * vz
+            let undul = 0.06 * (x * 0.9 + z * 0.6).sin() + 0.03 * (x * 2.1).cos()
+            let _ = intro_vtx(mut m, vec(x, slope + undul, z), unit(vec(0.24, 0.96, 0.14)), vec(x, slope + undul, z), INTRO_MAT_TERRAIN, 0.0, 0.0)
+        }
+    }
+    for j in 0u32..nz {
+        for i in 0u32..nx {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, INTRO_KIND_WORLD)
+        }
+    }
+    let grng = Stream { state: 0x1f88 }
+    for _ in 0u32..3200u32 {
+        let gx = mixf(-4.5, 3.6, grng.next())
+        let gz = mixf(-1.2, 2.0, grng.next())
+        let gy = -0.34 - (gx + 2.4) * 0.24 - 0.14 * ((2.4 - gz) / 4.2) + 0.06 * (gx * 0.9 + gz * 0.6).sin() - 0.018
+        let gh = mixf(0.15, 0.36, grng.next())
+        let gw = mixf(0.018, 0.036, grng.next())
+        let yaw = 0.28 + (grng.next() - 0.5) * 1.0
+        let side = vec(-yaw.sin() * gw * 0.5, 0.0, yaw.cos() * gw * 0.5)
+        let base_g = vec(gx, gy, gz)
+        let mid_g = vec(gx + yaw.cos() * gh * 0.28, gy + gh * 0.58, gz + yaw.sin() * gh * 0.28)
+        let tip = vec(gx + yaw.cos() * gh * 0.78, gy + gh * 0.92, gz + yaw.sin() * gh * 0.78)
+        let a = intro_vtx(mut m, sub(base_g, side), vec(0.0, 1.0, 0.0), vec(0.0, 0.0, 0.8), INTRO_MAT_GRASS, 0.88, 0.0)
+        let b = intro_vtx(mut m, add(base_g, side), vec(0.0, 1.0, 0.0), vec(1.0, 0.0, 0.8), INTRO_MAT_GRASS, 0.88, 0.0)
+        let c = intro_vtx(mut m, add(mid_g, scale(side, 0.62)), vec(0.0, 1.0, 0.0), vec(1.0, 0.56, 0.9), INTRO_MAT_GRASS, 0.94, 0.0)
+        let d = intro_vtx(mut m, sub(mid_g, scale(side, 0.62)), vec(0.0, 1.0, 0.0), vec(0.0, 0.56, 0.9), INTRO_MAT_GRASS, 0.94, 0.0)
+        let e = intro_vtx(mut m, tip, vec(0.0, 1.0, 0.0), vec(0.5, 1.0, 1.0), INTRO_MAT_GRASS, 1.00, 0.0)
+        quad(mut m, a, b, c, d, INTRO_KIND_WORLD)
+        mesh_face(mut m, d, c, e, INTRO_KIND_WORLD)
+    }
+    let fg_bushes: [[f32; 3]; 10] = [
+        [1.45, 0.65, 0.44], [2.15, 0.95, 0.52], [2.85, 1.15, 0.58], [3.35, 0.70, 0.48],
+        [0.85, 1.25, 0.36], [-0.45, 1.40, 0.32], [2.45, 0.15, 0.40], [1.85, 1.45, 0.45],
+        [-2.85, 1.20, 0.40], [0.25, 0.95, 0.34]
+    ]
+    for fb in fg_bushes {
+        let bx = fb[0]; let bz = fb[1]; let br = fb[2]
+        let by = -0.34 - (bx + 2.4) * 0.24 - 0.14 * ((2.4 - bz) / 4.2) + 0.06 * (bx * 0.9 + bz * 0.6).sin() - 0.02
+        for _ in 0u32..32u32 {
+            let ang = grng.next() * TAU
+            let elev = 0.16 + grng.next() * 0.82
+            let len = br * (0.35 + 0.65 * grng.next())
+            let dir = unit(vec(ang.cos() * elev.cos(), elev.sin() * 0.78, ang.sin() * elev.cos()))
+            let s0 = vec(bx + dir.x * br * 0.08, by, bz + dir.z * br * 0.08)
+            for k in 0u32..5 {
+                let lt = 0.25 + (k.to_f32() / 4.0) * 0.75
+                let c = add(s0, scale(dir, len * lt))
+                let lside = scale(perp(dir), br * 0.030)
+                let tip = add(c, scale(dir, br * 0.12))
+                let ia = intro_vtx(mut m, sub(c, lside), vec(0.0, 1.0, 0.0), vec(0.0, 0.0, 0.6), INTRO_MAT_SAGE, 0.62, 0.0)
+                let ib = intro_vtx(mut m, add(c, lside), vec(0.0, 1.0, 0.0), vec(1.0, 0.0, 0.6), INTRO_MAT_SAGE, 0.62, 0.0)
+                let ic = intro_vtx(mut m, tip, vec(0.0, 1.0, 0.0), vec(0.5, 1.0, 0.7), INTRO_MAT_SAGE, 0.75, 0.0)
+                mesh_face(mut m, ia, ib, ic, INTRO_KIND_WORLD)
+            }
+        }
+    }
+
+    let desk_x = mixf(-2.45, -2.15, lower_u)
+    let desk_y = mixf(0.50, -0.38, lower_u)
+    // Real V4 2,724-vert 17-bone DQS stylized Right Hand (`Hand.R`) morphing smoothly CUPPED -> OPEN as it lowers & releases Field Desk!
+    let f_dir = unit(vec(0.99, -0.05 + 0.05 * retract_u, 0.12))
+    let p_norm = unit(vec(0.05 - 0.05 * retract_u, 0.995, 0.08))
+    let h_rot = intro_hand_basis(f_dir, p_norm)
+    let h_sc = 12.6f32
+    let hand_seat = vec(desk_x - 2.25 * retract_u, desk_y - 0.035 - 0.22 * retract_u, 0.07)
+    let wrist_w = sub(hand_seat, add(scale(f_dir, 0.082 * h_sc), scale(p_norm, 0.046 * h_sc)))
+    intro_append_stylized_hand(mut m, assets, 0, INTRO_HAND_CUPPED, INTRO_HAND_OPEN, open_blend, 0.0,
+                               wrist_w, h_rot, h_sc, INTRO_KIND_CHAR)
+    // Crisp white shirt cuff + pinstripe suit sleeve extending smoothly off screen-left behind wrist!
+    intro_cyl(mut m, sub(wrist_w, scale(f_dir, 0.025 * h_sc)), sub(wrist_w, scale(f_dir, 0.075 * h_sc)),
+              0.056 * h_sc, 0.060 * h_sc, 20, A1_MAT_CUFF_SHIRT, 0.0)
+    intro_cyl(mut m, sub(wrist_w, scale(f_dir, 0.065 * h_sc)), sub(wrist_w, scale(f_dir, 0.24 * h_sc)),
+              0.068 * h_sc, 0.088 * h_sc, 20, A1_MAT_CUFF_SUIT, 0.0)
+
+    intro_build_desk_ensemble(mut m, assets, vec(desk_x, desk_y, 0.08), -10.0, 0.54,
+                              IntroDeskFlags { phone: true, chair: true, blazer: true }, t)
+    a1_append_standing_guapagatchi(mut m, assets, vec(desk_x + 0.16, desk_y + 0.54 * 0.76, 0.10), 10.0, 0.24, t)
+
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    let eye = vec(0.25, 0.68, 5.95)
+    let target = vec(0.20, 0.72, 0.0)
+    let cam = intro_camera(eye, target, 40.0, 0.0, 0.0)?
+    let aspect = w.to_f32() / h.to_f32()
+    let nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_TWILIGHT, t, 320, 180, 56)
+    let scene = Act1SunsetScene { mesh: move m, camera: cam, aspect, time: t, mode: 2, part_u: 1.0, pull_u: 1.0, reveal_u: 1.0, hand_u: 0.92, hand_v: 0.22, nc_dome: move nc_dome }
+    intro_render_shader(scene, w, h, spp, (frame ^ 0x10f6).to_u32())?
+}
+
+priv fn a1_render_shot_1f(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    if frame >= 435 {
+        // Authentic chunky MPEG block-smear datamosh bleed where dusk hills & twilight desk/globe emerge through pixel blocks!
+        let gu = intro_shot_u(frame, 435, 442)
+        let hill_a = a1_render_shot_1f_core(434, intro_frame_time(434), w, h, 1, assets)?
+        let desk_b = a1_render_shot_1g_core(443, intro_frame_time(443), w, h, 1, assets, 0.0, 0.0)?
+        let mosh = a1_post_block_datamosh(hill_a.view_of(), desk_b.view_of(), w, h, frame, 0.30 + 0.58 * gu)
+        return intro_post_vhs_glitch(mosh.view_of(), w, h, t, 0.18, 5.0, 0.14)
+    }
+
+    let raw = a1_render_shot_1f_core(frame, t, w, h, spp, assets)?
+    if frame >= 424 {
+        let cu = intro_shot_u(frame, 424, 434)
+        return intro_post_vhs_glitch(raw.view_of(), w, h, t, 0.12 + 0.22 * cu, 6.0 + 14.0 * cu, 0.12)
+    }
+    intro_post_bloom(raw.view_of(), w, h, 0.72, 0.24, 1)
+}
+
+// =============================================================================
+// SHOT 1G (443..478): Indigo Twilight Desk — Full-Detail Reclining Guap + Feet Crossed Up!
+// =============================================================================
+
+struct Act1TwilightDeskScene {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    time: f32,
+    nc_dome: IntroNcSkyDome
+}
+
+priv fn a1_twilight_clouds_bg(nc_dome: IntroNcSkyDome, d: V, u: f32, v: f32, t: f32) -> V {
+    // Rich deep navy-indigo twilight sky fused with real NeuralClouds (`INTRO_NC_TWILIGHT`) cauliflower violet-blue cumulus!
+    let (nc_c, nc_tr) = intro_nc_sample_sky_dome_rgba(nc_dome, d)
+    let nc_twi = mul(nc_c, vec(0.50, 0.52, 1.15))
+    let bg = mix(vec(0.018, 0.028, 0.16), vec(0.095, 0.135, 0.44), smooth(0.02, 0.78, v))
+    let c0 = a1_cumulus_field(u * 4.2 + t * 0.025, v * 5.0, 2.7)
+    let c_lit = a1_cumulus_field(u * 4.2 + t * 0.025 - 0.18, v * 5.0 + 0.24, 2.7)
+    let c_hi = a1_billow_fbm(vec(u * 9.8, v * 11.2, 6.1), 3)
+    let cov = smooth(-0.14, 0.30, c0 * 0.72 + c_hi * 0.28)
+    let lit = sat(0.18 + 0.82 * smooth(-0.26, 0.26, c0 - c_lit + 0.14))
+    let cl_c = mix(vec(0.045, 0.058, 0.24), vec(0.46, 0.44, 0.84), lit)
+    let proc_c = mix(bg, cl_c, cov * 0.88)
+    mix(proc_c, nc_twi, sat(0.50 + 0.36 * (1.0 - nc_tr)))
+}
+
+impl Shader for Act1TwilightDeskScene {
+    fn shade(scene: Act1TwilightDeskScene, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let ray = intro_ray_for(scene.camera, scene.aspect, u, v, s)
+        let rng = Stream { state: hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x1707) }
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        let sun_dir = unit(vec(-0.42, 0.52, 0.74))
+        let sun_col = vec(1.88, 1.28, 0.84)
+        let amb_col = vec(0.20, 0.22, 0.48)
+        let rim_col = vec(0.95, 0.78, 1.48)
+        let sky_env = vec(0.28, 0.28, 0.56)
+        let raw = V {}
+        if h.id < 0 {
+            raw = a1_twilight_clouds_bg(scene.nc_dome, ray.d, u, v, scene.time)
+        } else {
+            let pt = sample(scene.mesh, h)
+            let kind = scene.mesh.faces[h.id.to_u64()].kind
+            let g0 = geometric_normal(scene.mesh, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+            if kind == INTRO_KIND_EMISSIVE {
+                raw = pt.local
+            } else if kind == INTRO_KIND_CHAR {
+                raw = a1_shade_char_hd(scene.mesh, pt, n, g, wo, false, false,
+                                       sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                       true, true, mut rng)
+            } else {
+                raw = a1_shade_world_hd(scene.mesh, pt, n, g, wo, sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                        true, true, scene.time, mut rng)
+            }
+        }
+        a1_grade(raw, u, v, 0.54, 0.14)
+    }
+}
+
+priv fn a1_render_shot_1g_core(frame: u64, t: f32, w: u64, h: u64, spp: u32,
+                               assets: IntroAssets, kick_u: f32, lean_u: f32) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let m = mesh_new()
+    let top_h = 0.76f32
+    // Front-facing wide Cream Formica + Smooth Warm Walnut Desk spanning across bottom (f_0032.jpg!)
+    intro_box(mut m, vec(0.0, top_h - 0.024, 0.0), vec(1.45, 0.024, 0.42), Basis {}, INTRO_MAT_DESK_TOP, 0.0)
+    intro_box(mut m, vec(0.0, top_h - 0.068, 0.0), vec(1.42, 0.028, 0.39), Basis {}, A1_MAT_DESK_WALNUT_SMOOTH, 0.0)
+    intro_box(mut m, vec(0.0, 0.35, 0.36), vec(1.42, 0.36, 0.03), Basis {}, A1_MAT_DESK_WALNUT_SMOOTH, 0.0)
+    for sx in [-0.46f32, 0.46f32] {
+        intro_box(mut m, vec(sx, 0.35, 0.392), vec(0.008, 0.35, 0.006), Basis {}, INTRO_MAT_RUBBER, 0.0)
+    }
+
+    // Far-LEFT: Ornate Antique Brass Globe + Full 19-Bone Articulated Guapagatchi perched proudly on top facing camera/Guap!
+    intro_build_globe(mut m, vec(-0.88, top_h, 0.08), -20.0, 1.24, false)
+    let gp_y = top_h + 0.372 * 1.24
+    a1_append_standing_guapagatchi(mut m, assets, vec(-0.88, gp_y, 0.08), 18.0, 0.30, t)
+
+    // Far-RIGHT: Crisp 1980s retro beige CRT monitor rotated 3/4 LEFT w/ subtle GUAP.DAD cream/signal-yellow terminal screen twist!
+    let crt_r = euler(0.0, rad(-68.0), 0.0)
+    let crt_o = vec(0.92, top_h, 0.14)
+    intro_cyl(mut m, crt_o, add(crt_o, vec(0.0, 0.048, 0.0)), 0.135, 0.105, 20, INTRO_MAT_CRT_BEIGE, 0.0)
+    intro_box(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.225, 0.02)), vec(0.21, 0.175, 0.115), crt_r, INTRO_MAT_CRT_BEIGE, 0.0)
+    intro_box(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.225, -0.145)), vec(0.155, 0.135, 0.090), crt_r, INTRO_MAT_CRT_BEIGE, 0.0)
+    intro_box(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.232, 0.136)), vec(0.172, 0.136, 0.009), crt_r, INTRO_MAT_RUBBER, 0.0)
+    intro_pillow(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.232, 0.138)), vec(0.160, 0.124, 0.016), crt_r, INTRO_MAT_CRT_SCREEN, 0.0, false)
+    intro_draw_guapdad_crt_screen(mut m, assets, intro_xform(crt_o, crt_r, vec(0.0, 0.232, 0.1555)), crt_r, 0.146, 0.112, 0.78, t)
+    for lv in 0i32..6 {
+        intro_box(mut m, intro_xform(crt_o, crt_r, vec(-0.158, 0.15 + lv.to_f32() * 0.024, -0.145)),
+                  vec(0.004, 0.006, 0.068), crt_r, INTRO_MAT_RUBBER, 0.0)
+    }
+    intro_box(mut m, vec(0.84, top_h + 0.016, 0.24), vec(0.22, 0.016, 0.085), Basis {}, INTRO_MAT_CRT_BEIGE, 0.0)
+
+    // Lustrous Glossy Black Bakelite Rotary Phone sitting right in front of Anime Guap on desktop!
+    a1_build_hero_rotary_phone(mut m, vec(0.32, top_h, 0.14), -18.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.12, 1.0, 1.0)
+
+    // Wide glossy saddle-amber 6-button star-tufted swivel chair prominently visible center-right between Guap and CRT!
+    intro_build_swivel_chair(mut m, vec(0.46, 0.06, -0.46), -26.0, mixf(-4.0, -24.0, kick_u), 0.0, 1.34)
+
+    // FULL-DETAIL HERO ANIME GUAP: fluid forward-lean seated (443..448) -> lazily reclined with RELAXED ~58-DEG BENT KNEES RESTING ON DESK (453..478)!
+    let pose = a1_pose_feet_up(assets.guap_hero.anchors, kick_u, lean_u, t)
+    let gp_p = vec(mixf(-0.14 + 0.05 * lean_u, 0.14, kick_u), mixf(0.02 - 0.02 * lean_u, -0.02, kick_u), mixf(-0.34, -0.32, kick_u))
+    let gp_y = mixf(26.0 - 8.0 * lean_u, -22.0, kick_u)
+    a1_append_guap_with_grin(mut m, assets, pose, gp_p, gp_y, 0.0, 0.0, 1.24, false, 0,
+                             vec(0.9, 0.3, 0.0), V {}, t)
+    if kick_u > 0.55 {
+        a1_append_closed_eyes(mut m, pose, gp_p, gp_y, 1.24)
+    }
+
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    let eye = vec(0.0, 1.06, 2.02)
+    let target = vec(0.0, 0.98, 0.0)
+    let cam = intro_camera(eye, target, 37.5, 0.004, 0.0)?
+    let aspect = w.to_f32() / h.to_f32()
+    let nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_TWILIGHT, t, 320, 180, 56)
+    let scene = Act1TwilightDeskScene { mesh: move m, camera: cam, aspect, time: t, nc_dome: move nc_dome }
+    intro_render_shader(scene, w, h, spp, (frame ^ 0x1077).to_u32())?
+}
+
+priv fn a1_render_shot_1g(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    if frame >= 449 && frame <= 452 {
+        let gu = intro_shot_u(frame, 449, 452)
+        let base_a = a1_render_shot_1g_core(frame, t, w, h, 1, assets, 0.08 + 0.12 * gu, 1.0)?
+        let base_b = a1_render_shot_1g_core(frame, t, w, h, 1, assets, 0.55 + 0.30 * gu, 1.0)?
+        let mosh = a1_post_block_datamosh(base_a.view_of(), base_b.view_of(), w, h, frame, 0.35 + 0.45 * gu)
+        return intro_post_vhs_glitch(mosh.view_of(), w, h, t, 0.26, 10.0, 0.18)
+    }
+    let lean_u = if frame <= 448 { intro_shot_u(frame, 443, 448) } else { 1.0f32 }
+    let kick_u = if frame <= 448 { 0.0f32 } else { mixf(0.84, 1.0, ease(0.0, 1.0, intro_shot_u(frame, 453, 464))) }
+    let raw = a1_render_shot_1g_core(frame, t, w, h, spp, assets, kick_u, lean_u)?
+    if frame == 443 {
+        return intro_post_vhs_glitch(raw.view_of(), w, h, t, 0.20, 8.0, 0.12)
+    }
+    intro_post_bloom(raw.view_of(), w, h, 0.75, 0.18, 1)
+}
+
+// =============================================================================
+// SHOT 1H (479..559): Ultra-Glossy Obsidian Bakelite Rotary Phone + Exact 556..559 Portal Orb!
+// =============================================================================
+
+struct Act1PhoneScene {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    time: f32,
+    portal_mode: u32,  // 0=normal sunlit, 1=f556 full solarized, 2=f557 solarized+portal orb, 3=f558..559 normal + dark blue portal orb upper-left!
+    nc_dome: IntroNcSkyDome
+}
+
+priv fn a1_phone_bg_sky(nc_dome: IntroNcSkyDome, d: V, u: f32, v: f32, t: f32) -> V {
+    let sky = a1_california_storm_sky(nc_dome, d, t)
+    // Golden grass wisps/sparks streaking diagonally across the windy California air (f_0037.jpg!)
+    let wy = u * 5.2 + v * 1.4 - t * 3.4
+    let wisp = smooth(0.86, 0.98, noise(vec(wy * 4.5, (v - u * 0.25) * 28.0, 1.3))) * smooth(0.05, 0.75, v)
+    add(sky, scale(vec(1.95, 1.20, 0.35), wisp * 0.72))
+}
+
+impl Shader for Act1PhoneScene {
+    fn shade(scene: Act1PhoneScene, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let ray = intro_ray_for(scene.camera, scene.aspect, u, v, s)
+        let rng = Stream { state: hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x1808) }
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        // Warm golden late-afternoon California hillside lighting!
+        let sun_dir = unit(vec(-0.56, 0.62, 0.54))
+        let sun_col = vec(2.08, 1.56, 1.00)
+        let amb_col = vec(0.32, 0.33, 0.38)
+        let rim_col = vec(1.58, 1.44, 1.30)
+        let sky_env = vec(0.72, 0.72, 0.76)
+        let raw = V {}
+        let hit_id = 999u32
+        let hit_y = 0.0f32
+        let hit_nv = 0.5f32
+        let hit_nl = 0.5f32
+
+        if h.id < 0 {
+            raw = a1_phone_bg_sky(scene.nc_dome, ray.d, u, v, scene.time)
+        } else {
+            let pt = sample(scene.mesh, h)
+            hit_id = (pt.attr.x + 0.5).to_u32()
+            hit_y = pt.p.y
+            let g0 = geometric_normal(scene.mesh, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+            hit_nv = sat(dot(n, wo))
+            hit_nl = sat(dot(n, sun_dir))
+            raw = a1_shade_world_hd(scene.mesh, pt, n, g, wo, sun_dir, sun_col, amb_col, rim_col, sky_env,
+                                    true, true, scene.time, mut rng)
+        }
+
+        // EXACT 556..559 TIMING (verified frame-by-frame against orig_1h_end_strip.png & diag_2A_portal_fine.png!):
+        //   556 (mode 1): full-frame dark-anchored solarized flash
+        //   557 (mode 2): full-frame solarized + dark royal-indigo/cobalt portal orb upper-left
+        //   558..559 (mode 3): NORMAL sunlit glossy black phone & hill everywhere EXCEPT INSIDE the crisp circular dark-indigo portal orb upper-left!
+        if scene.portal_mode > 0 {
+            let px = (u - 0.35) * scene.aspect
+            let py = v - 0.21
+            let pr = (px * px + py * py).sqrt()
+            let orb_r = 0.31f32
+            let in_orb = smooth(orb_r + 0.014, orb_r - 0.012, pr)
+            let lum = sat(0.299 * raw.x + 0.587 * raw.y + 0.114 * raw.z)
+
+            if scene.portal_mode == 1 || scene.portal_mode == 2 {
+                let psych = raw
+                if hit_id == 999u32 {
+                    let cl_hi = smooth(0.42, 0.88, lum)
+                    let deep_co = mix(vec(0.015, 0.025, 0.34), vec(0.045, 0.080, 0.78), smooth(0.08, 0.56, lum))
+                    psych = mix(deep_co, vec(0.68, 0.74, 0.08), cl_hi * 0.58)
+                } else if hit_id == INTRO_MAT_TERRAIN || hit_id == INTRO_MAT_GRASS || hit_id == INTRO_MAT_SAGE {
+                    let red_band = smooth(0.20, 0.58, noise(vec(u * 10.0, v * 14.0, 3.1)) + 0.42 - lum * 0.88)
+                    let shade_f = 0.16 + 0.72 * lum
+                    psych = scale(mix(vec(0.03, 0.44, 0.05), vec(0.68, 0.025, 0.035), red_band), shade_f)
+                } else if hit_id == INTRO_MAT_PHONE_BLK || hit_id == A1_MAT_PHONE_DIAL_RING || hit_id == INTRO_MAT_RUBBER {
+                    let is_handset = smooth(0.885, 0.915, hit_y)
+                    let spec_h = p5(1.0 - hit_nv) * 0.42 + sat(lum * 1.35 - 0.15)
+                    let body_g = add(scale(vec(0.09, 0.28, 0.04), 0.25 + 0.85 * hit_nl), scale(vec(0.42, 0.70, 0.12), spec_h))
+                    let hand_y = add(scale(vec(0.46, 0.54, 0.02), 0.32 + 0.95 * hit_nl), scale(vec(1.18, 1.24, 0.14), spec_h))
+                    psych = mix(body_g, hand_y, is_handset)
+                } else if hit_id == INTRO_MAT_CRT_BEIGE || hit_id == INTRO_MAT_CRT_SCREEN {
+                    if hit_id == INTRO_MAT_CRT_SCREEN { psych = vec(0.56, 0.78, 0.06) }
+                    else { psych = scale(mix(vec(0.16, 0.04, 0.42), vec(0.42, 0.16, 0.76), lum), 0.64) }
+                } else if hit_id == INTRO_MAT_KEYCAP || hit_id == INTRO_MAT_CHROME {
+                    psych = scale(vec(0.52, 0.38, 0.78), 0.48 + 0.56 * lum)
+                } else {
+                    psych = mix(vec(0.20, 0.08, 0.36), vec(0.86, 0.56, 0.32), smooth(0.18, 0.74, lum))
+                }
+                raw = mix(raw, psych, 0.94)
+            }
+
+            // Frames 557..559: Dark royal-indigo/blue circular portal sphere popping in upper-left sky!
+            // In 558..559 ONLY pixels inside this circular portal invert/darken — the glossy black phone stays normal glossy black!
+            if (scene.portal_mode == 2 || scene.portal_mode == 3) && in_orb > 0.005 {
+                let portal_c = V {}
+                if hit_id == 999u32 {
+                    // Deep rich midnight-indigo & royal cobalt portal sky inside orb!
+                    let p_w = a1_billow_fbm(vec(u * 6.5, v * 8.0, 2.2), 3)
+                    portal_c = mix(vec(0.006, 0.008, 0.14), vec(0.042, 0.055, 0.56), sat(0.18 + 0.78 * lum + 0.20 * p_w))
+                } else if hit_id == INTRO_MAT_TERRAIN || hit_id == INTRO_MAT_GRASS || hit_id == INTRO_MAT_SAGE {
+                    // Deep dark crimson-maroon & dark emerald shadow hillside inside portal sphere!
+                    let r_m = smooth(0.18, 0.60, noise(vec(u * 12.0, v * 16.0, 3.1)) + 0.35 - lum * 0.75)
+                    portal_c = scale(mix(vec(0.018, 0.16, 0.04), vec(0.40, 0.016, 0.036), r_m), 0.18 + 0.66 * lum)
+                } else if hit_id == INTRO_MAT_PHONE_BLK || hit_id == A1_MAT_PHONE_DIAL_RING || hit_id == INTRO_MAT_RUBBER {
+                    // Left earpiece rim clipped by portal edge shifts to subtle dark olive-gold tint while body stays black!
+                    portal_c = mix(raw, add(scale(vec(0.22, 0.28, 0.03), 0.28 + 0.76 * hit_nl), scale(raw, 0.40)), 0.76)
+                } else {
+                    portal_c = mix(vec(0.04, 0.025, 0.22), vec(0.22, 0.12, 0.46), lum)
+                }
+                raw = mix(raw, portal_c, in_orb * (if scene.portal_mode == 2 { 0.68 } else { 0.96 }))
+            }
+        }
+        a1_grade(raw, u, v, 0.54, 0.14)
+    }
+}
+
+priv fn a1_draw_ring_arc(mut buf: Vec<u8>, w: u64, h: u64, cx_u: f32, cy_u: f32, rad_u: f32,
+                         ang0: f32, ang1: f32, thick_px: f32, alpha: f32) {
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let steps = 14u32
+    let prev_x = cx_u * wf + rad_u * hf * ang0.cos()
+    let prev_y = cy_u * hf + rad_u * hf * ang0.sin()
+    for k in 1u32..(steps + 1) {
+        let s = k.to_f32() / steps.to_f32()
+        let a = mixf(ang0, ang1, s)
+        let nx = cx_u * wf + rad_u * hf * a.cos()
+        let ny = cy_u * hf + rad_u * hf * a.sin()
+        intro_draw_line(mut buf, w, h, prev_x, prev_y, nx, ny, thick_px, vec(0.98, 0.98, 0.96), alpha, false)
+        prev_x = nx
+        prev_y = ny
+    }
+}
+
+priv fn a1_render_shot_1h(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let m = mesh_new()
+    // Lush steeply tilted warm sunlit California hillside behind the desk (6,000+ wind-swept golden grass blades + multi-leaf sagebrush!)
+    a1_build_wide_terrain(mut m, 6.0, -115.0, true)
+    a1_build_lush_grass(mut m, 0.2, -4.2, 6.4, 4.2, 6200, t * 2.2, 0x1811, 1.42, false)
+    let rng = Stream { state: 0x18a2 }
+    for _ in 0u32..24u32 {
+        let bx = mixf(-4.8, 5.8, rng.next())
+        let bz = mixf(-12.0, -2.0, rng.next())
+        a1_build_multi_leaf_sage(mut m, bx, bz, mixf(0.32, 0.58, rng.next()), t, mut rng)
+    }
+
+    // Sunlit Cream Formica Desk top right in front of lens
+    let top_h = 0.76f32
+    intro_box(mut m, vec(0.0, top_h - 0.020, 0.0), vec(0.88, 0.020, 0.42), Basis {}, INTRO_MAT_DESK_TOP, 0.0)
+    intro_box(mut m, vec(0.0, top_h - 0.060, 0.0), vec(0.84, 0.026, 0.39), Basis {}, INTRO_MAT_WALNUT, 0.0)
+
+    // Left foreground: Detailed Retro Beige CRT Monitor Bezel, Reflective Dark Glass Tube, Cooling Louvers & Mechanical Keyboard!
+    let crt_o = vec(-0.41, top_h, -0.02)
+    let crt_r = euler(0.0, rad(18.0), 0.0)
+    intro_pillow(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.21, 0.0)), vec(0.165, 0.185, 0.145), crt_r, INTRO_MAT_CRT_BEIGE, 0.0, false)
+    intro_box(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.22, 0.138)), vec(0.140, 0.150, 0.010), crt_r, INTRO_MAT_RUBBER, 0.0)
+    intro_pillow(mut m, intro_xform(crt_o, crt_r, vec(0.0, 0.22, 0.144)), vec(0.132, 0.140, 0.014), crt_r, INTRO_MAT_CRT_SCREEN, 0.0, false)
+    for lv in 0i32..7 {
+        intro_box(mut m, intro_xform(crt_o, crt_r, vec(0.164, 0.10 + lv.to_f32() * 0.019, 0.04)),
+                  vec(0.004, 0.005, 0.048), crt_r, INTRO_MAT_RUBBER, 0.0)
+    }
+    let kb_o = vec(-0.33, top_h, 0.24)
+    let kb_r = euler(rad(7.0), rad(15.0), 0.0)
+    intro_box(mut m, intro_xform(kb_o, kb_r, vec(0.0, 0.018, 0.0)), vec(0.195, 0.018, 0.088), kb_r, INTRO_MAT_CRT_BEIGE, 0.0)
+    for row in 0i32..4 {
+        for col in 0i32..7 {
+            let kx = -0.08 + col.to_f32() * 0.033
+            let kz = -0.052 + row.to_f32() * 0.030
+            intro_box(mut m, intro_xform(kb_o, kb_r, vec(kx, 0.039, kz)), vec(0.013, 0.009, 0.012), kb_r, INTRO_MAT_KEYCAP, 0.0)
+        }
+    }
+
+    // HERO LUSTROUS OBSIDIAN-BLACK BAKELITE ROTARY TELEPHONE BOUNCING & SQUASH-STRETCHING RHYTHMICALLY TO THE 120 BPM BEAT!
+    let (beat_hop, sq_y, sq_xz, alt_s, arc_p) = a1_phone_beat_env(frame)
+    let osc = (t * 86.0).sin()
+    let osc2 = (t * 62.0 + 1.1).cos()
+    let rattle_x = 0.007 * alt_s * beat_hop + 0.003 * osc
+    let rattle_y = 0.032 * beat_hop + hi(0.0, osc2) * 0.003
+    let rattle_roll = 6.4 * alt_s * beat_hop + 1.6 * osc
+    let phone_yaw = -18.0 + 4.0 * alt_s * beat_hop
+    let handset_lift = 0.24 + 1.02 * beat_hop + 0.22 * absf(osc)
+    let handset_tilt = -5.0 + 10.5 * alt_s * beat_hop + 5.0 * osc2
+    a1_build_hero_rotary_phone(mut m, vec(0.08, top_h, 0.09), phone_yaw, rattle_x, rattle_y,
+                               rattle_roll, handset_lift, handset_tilt, 1.12, sq_xz, sq_y)
+
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    let eye = vec(-0.04, top_h + 0.155, 0.65)
+    let target = vec(0.04, top_h + 0.128, 0.05)
+    let cam = intro_camera(eye, target, 36.5, 0.004, -12.5)?
+    let aspect = w.to_f32() / h.to_f32()
+    let nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_OVERCAST, t, 320, 180, 56)
+    let portal_mode = if frame == 556 { 1u32 } else if frame == 557 { 2u32 } else if frame >= 558 { 3u32 } else { 0u32 }
+    let scene = Act1PhoneScene { mesh: move m, camera: cam, aspect, time: t, portal_mode, nc_dome: move nc_dome }
+    let raw = intro_render_shader(scene, w, h, spp, (frame ^ 0x1088).to_u32())?
+
+    let buf = intro_bytes_to_vec(raw)
+    let lw = hi(1.5, w.to_f32() * 0.0022)
+    let j1 = 0.008 * alt_s * beat_hop + 0.004 * osc
+    let j2 = -0.042 * beat_hop + 0.004 * osc2
+    let vis_a = sat(arc_p * (0.84 + 0.16 * absf(osc)))
+    a1_draw_ring_arc(mut buf, w, h, 0.56 + j1, 0.30 + j2, 0.125 + 0.014 * beat_hop, rad(150.0), rad(212.0), lw, vis_a)
+    a1_draw_ring_arc(mut buf, w, h, 0.55 + j1, 0.30 + j2, 0.155 + 0.018 * beat_hop, rad(156.0), rad(206.0), lw * 0.8, vis_a * 0.8)
+    a1_draw_ring_arc(mut buf, w, h, 0.80 + j1, 0.36 + j2 * 0.8, 0.135 + 0.014 * beat_hop, rad(-42.0), rad(14.0), lw, vis_a)
+    a1_draw_ring_arc(mut buf, w, h, 0.81 + j1, 0.36 + j2 * 0.8, 0.165 + 0.018 * beat_hop, rad(-36.0), rad(8.0), lw * 0.8, vis_a * 0.8)
+    a1_draw_ring_arc(mut buf, w, h, 0.64 - j1, 0.47 + j2 * 0.6, 0.075 + 0.010 * beat_hop, rad(160.0), rad(208.0), lw * 0.75, vis_a * 0.72)
+    a1_draw_ring_arc(mut buf, w, h, 0.79 + j1, 0.60 + j2 * 0.6, 0.095 + 0.010 * beat_hop, rad(-20.0), rad(24.0), lw * 0.75, vis_a * 0.72)
+    let out = intro_vec_to_bytes(buf)
+
+    if frame == 556 || frame == 557 {
+        return intro_post_vhs_glitch(out.view_of(), w, h, t, 0.05, 3.0, 0.05)
+    }
+    out
+}
+
+// =============================================================================
+// Public Act 1 Entrypoint (Signature Locked by intro_core.blood Contract)
+// =============================================================================
+
+fn intro_render_act1(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    if frame <= 112 {
+        return a1_render_shot_1a(frame, t, w, h, spp, assets)?
+    }
+    if frame <= 162 {
+        return a1_render_shot_1b(frame, t, w, h, spp, assets)?
+    }
+    if frame <= 173 {
+        return a1_render_shot_1c(frame, t, w, h, spp, assets)?
+    }
+    if frame <= 209 {
+        return a1_render_shot_1d(frame, t, w, h, spp, assets)?
+    }
+    if frame <= 361 {
+        return a1_render_shot_1e(frame, t, w, h, spp, assets)?
+    }
+    if frame <= 442 {
+        return a1_render_shot_1f(frame, t, w, h, spp, assets)?
+    }
+    if frame <= 478 {
+        return a1_render_shot_1g(frame, t, w, h, spp, assets)?
+    }
+    a1_render_shot_1h(frame, t, w, h, spp, assets)?
+}

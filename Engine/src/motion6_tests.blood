@@ -1,0 +1,177 @@
+namespace plasma
+
+test "shot keys capture exact views, ease across zero, unwrap angles and support editing" {
+    let w=World4 {frame:28,yaw:170.0,pitch:4.0,center:V {},zoom:1.0,light:175.0}
+    set_shot6(mut w)
+    w.frame=4
+    w.yaw= -170.0
+    w.pitch=8.0
+    w.light= -175.0
+    w.zoom=3.0
+    w.center=V {x:1.0}
+    set_shot6(mut w)
+    assert has_shot6(w.director,4) && !has_shot6(w.director,0)
+    apply_shot6(mut w,0)
+    assert w.yaw== -180.0 && w.light== -180.0 && w.pitch==6.0 && w.zoom==2.0
+    assert w.center.x==0.75 && w.frame==4
+    apply_shot6(mut w,336)
+    assert w.yaw==170.0 && w.light==175.0 && w.pitch==4.0 && w.zoom==1.0
+    apply_shot6(mut w,360)
+    assert w.pitch==4.625
+    apply_shot6(mut w,432)
+    assert w.yaw== -170.0 && w.light== -175.0 && w.center.x==1.0 && w.zoom==3.0
+    w.zoom=4.0
+    set_shot6(mut w)
+    assert w.director.keys.len()==2
+    apply_shot6(mut w,48)
+    assert w.zoom==4.0
+    cut_shot6(mut w)
+    assert w.director.keys.len()==1 && !has_shot6(w.director,4)
+    apply_shot6(mut w,48)
+    assert w.zoom==1.0
+    w.frame=28
+    cut_shot6(mut w)
+    w.light=12.0
+    apply_shot6(mut w,152)
+    assert w.light==12.0 && w.director.keys.len()==0
+}
+
+fn director_bad6(line:str) -> bool {
+    let d=Director6 {}
+    try {
+        for row in std.text.lines(line) {
+            director_read6(mut d,std.text.split_whitespace(row))?
+        }
+        false
+    } catch {
+        std.Malformed {..} => true
+        std.Overflow {} => true
+    }
+}
+
+test "director records roundtrip, validate bounds and reject duplicate channels" {
+    let text="effects 1 0\nshot 31 0 -1 1.45 170 15 3.5 90\nshot 12 1 0 1 8 3 1 -30\n"
+    let d=Director6 {}
+    for row in std.text.lines(text) {
+        if row!="" {director_read6(mut d,std.text.split_whitespace(row))?}
+    }
+    let encoded=director_text6(d)
+    let parsed=Director6 {}
+    for row in std.text.lines(encoded) {
+        if row!="" {director_read6(mut parsed,std.text.split_whitespace(row))?}
+    }
+    assert parsed.water && !parsed.particles && director_text6(parsed)==encoded
+    assert parsed.keys.len()==2 && parsed.keys[0].at==31 && parsed.keys[0].zoom==3.5
+    assert parsed.keys[1].center.z==1.0 && parsed.keys[1].light== -30.0
+    assert director_bad6("effects 2 0") && director_bad6("effects 0 1\neffects 1 0")
+    assert director_bad6("shot 0 0 0 0 0 0 1 0\nshot 0 0 0 0 0 0 1 0")
+    assert director_bad6("shot 32 0 0 0 0 0 1 0")
+    assert director_bad6("shot 3 0 0 0 0 91 1 0")
+    assert director_bad6("shot 3 0 0 0 0 0 -1 0")
+    assert director_bad6("shot 3 0 0 0 0 0 1 nan")
+    assert director_bad6("shot 3 0 0 0 0 0")
+}
+
+test "phase shifts gait only, sway preserves joint lengths, foot contacts and cyclic skin" {
+    let a=pin_actor4()
+    let base=motion_pose6(a,96)
+    a.phase=8
+    assert actor_time6(a,0)==8.0
+    let phased=motion_pose6(a,0)
+    for i in 0u64..base.len() {assert length(sub(base[i].pos,phased[i].pos))==0.0}
+    actor_key4(mut a,5,0,V {z:18.0})
+    actor_key4(mut a,5,8,V {z: -11.0})
+    assert sample_angles5(a,0)[5].z==18.0 && sample_angles5(a,96)[5].z== -11.0
+    let before=motion_pose6(a,0)
+    a.sway=true
+    let after=motion_pose6(a,0)
+    let seam=motion_pose6(a,384)
+    assert length(sub(before[8].pos,after[8].pos))==0.0
+    assert length(sub(before[25].pos,after[25].pos))>0.0001
+    for i in 23u64..59u64 {
+        let j=after[i].parent.to_u64()
+        let length0=length(sub(before[i].pos,before[j].pos))
+        let length1=length(sub(after[i].pos,after[j].pos))
+        assert absf(length0-length1)<0.00001
+        assert length(sub(after[i].pos,seam[i].pos))==0.0
+    }
+    sample_actor5(mut a,45)
+    assert a.hem.len()>50
+    let id=a.hem[0].to_u64()
+    let v=a.mesh.points[id]
+    sample_actor5(mut a,280)
+    sample_actor5(mut a,429)
+    assert length(sub(v.p,a.mesh.points[id].p))==0.0
+    a.walk=false
+    assert actor_time6(a,55)== -1.0 && motion_tick6(a,55)==55
+}
+
+test "ripples and embers seek deterministically, respect visibility and test depth" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let w=World4 {}
+        world_add4(mut w,actor4("mannequin","")?)?
+        w.director.water=true
+        w.director.particles=true
+        let cam=camera4(w,320,240,false)
+        let depth=Vec.filled(320*240,-1.0e20f32)
+        let near=Vec.filled(320*240,1.0e20f32)
+        let p=Pad4 {pixels:Vec.filled(320*240,0u32),w:320,h:240}
+        let changes=0u64
+        let hits110=contacts7(w,110)
+        water6(mut p,cam,w,hits110)
+        let base=p.pixels.clone()
+        particles6(mut p,cam,w,110,near,hits110)
+        for j in 0u64..base.len() {
+            assert base[j]==p.pixels[j]
+            if base[j]!=0 {changes+=1}
+        }
+        assert changes>15
+        particles6(mut p,cam,w,110,depth,hits110)
+        let first=p.pixels.clone()
+        p.pixels=Vec.filled(320*240,0u32)
+        let hits494=contacts7(w,494)
+        water6(mut p,cam,w,hits494)
+        particles6(mut p,cam,w,494,depth,hits494)
+        let extra=0u64
+        for j in 0u64..first.len() {
+            assert p.pixels[j]==first[j]
+            if base[j]!=first[j] {extra+=1}
+        }
+        assert extra>15
+        p.pixels=Vec.filled(320*240,0u32)
+        w.objects[0].visible=false
+        let hits102=contacts7(w,102)
+        water6(mut p,cam,w,hits102)
+        particles6(mut p,cam,w,102,depth,hits102)
+        for v in p.pixels {assert v==0}
+    }
+}
+
+test "ground reflections project a visible source only into empty depth and never feed back" {
+    provide {std.sys.MemFs} {
+        let w=World4 {pitch:9.0}
+        world_add4(mut w,actor4("mannequin","")?)?
+        w.director.water=true
+        let cam=camera4(w,320,240,false)
+        let p=Pad4 {pixels:Vec.filled(320*240,0u32),w:320,h:240}
+        let depth=Vec.filled(320*240,-1.0e20f32)
+        let source=screen4(cam,vec(0.0,0.0,0.12))
+        let i=source.y.to_u64()*320+source.x.to_u64()
+        depth.items.set(i,source.z)
+        p.pixels.items.set(i,0xffffff)
+        let owner=Vec.filled(depth.len(),1u32)
+        reflection6(mut p,cam,w,0,depth,owner)
+        assert p.pixels[i]==0xffffff && depth[i]==source.z
+        let seen=0u64
+        for j in 0u64..p.pixels.len() {
+            if j==i || p.pixels[j]==0 {continue}
+            assert j>i && depth[j]< -1.0e18
+            depth.items.set(j,1.0e20)
+            p.pixels.items.set(j,0)
+            seen+=1
+        }
+        assert seen>0 && seen<=2
+        reflection6(mut p,cam,w,384,depth,owner)
+        for j in 0u64..p.pixels.len() {if j!=i {assert p.pixels[j]==0}}
+    }
+}

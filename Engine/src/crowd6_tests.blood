@@ -1,0 +1,65 @@
+namespace plasma
+
+test "stage sampler preserves seams and all patches on the authored grids" {
+    let source=pinstripe()
+    let actor=stage_pin6()
+    assert actor.source=="pinstripe" && actor.stage
+    assert actor.rig.rest.len()==59 && actor.rig.names.len()==59
+    assert actor.rest.len()==actor.mesh.points.len()
+    assert actor.rest.len()==actor.rig.weights.len()
+    assert actor.rest.len()<source.points.len()/4
+    assert actor.mesh.faces.len()>60000 && actor.mesh.faces.len()<150000
+    for k in 0u64..36u64 {
+        assert length(sub(actor.rig.anchors[k],source.anchors[k]))==0.0
+    }
+    // Verify grid endpoints, source material, position, colors, UV and
+    // binding against the original full-density generator, for each patch.
+    let offset=0u64
+    for a in source.parts {
+        let g=stage_grid6(a.mat,a.nu,a.nv)
+        assert g.cols>0 && g.cols<=a.nu && g.rows>0 && g.rows<=a.nv
+        let last=offset+(g.cols+1)*(g.rows+1)-1
+        let max=a.start+(a.nu+1)*(a.nv+1)-1
+        for i in 0u64..2u64 {
+            let j=if i==0 {offset} else {last}
+            let k=if i==0 {a.start} else {max}
+            let v=actor.rest[j]
+            let orig=source.points[k]
+            assert v.attr.z==a.mat.to_f32()
+            assert length(sub(v.p,orig.p))==0.0 && length(sub(v.local,orig.local))==0.0
+            assert v.attr.x==orig.attr.x && v.attr.y==orig.attr.y
+            for l in 0u64..4u64 {
+                assert actor.rig.weights[j].ids[l]==source.binds[k].ids[l]
+                assert actor.rig.weights[j].weights[l]==source.binds[k].weights[l]
+            }
+        }
+        offset=last+1
+    }
+    assert offset==actor.rest.len()
+    sample_actor5(mut actor,5)
+    let tip=actor.joints[13].pos
+    assert valid_v(tip)
+    sample_actor5(mut actor,117)
+    assert length(sub(actor.joints[13].pos,tip))>0.001
+    sample_actor5(mut actor,389)
+    assert length(sub(actor.joints[13].pos,tip))==0.0
+}
+
+test "edge smoothing keeps exactly two rows across viewport resizes" {
+    for w in [16u64,31u64,43u64] {
+        let h=19u64
+        let c=View4 {width:w,height:h,center:V {}}
+        let pixels=Vec.filled(w*h,0u32)
+        let ids=Vec.filled(w*h,0u32)
+        let z=Vec.filled(w*h,0.0f32)
+        let scratch:Vec<u32> = []
+        let i=w*(h/2)+w/2
+        ids.items.set(i,1)
+        pixels.items.set(i,0xffffff)
+        let box=Box {lo:V {},hi:vec(w.to_f32(),h.to_f32(),0.0)}
+        smooth5(mut pixels,z,ids,c,box,mut scratch)
+        assert scratch.len()==2*w
+        assert pixels[i-w]==pixels[i+w] && pixels[i-1]==pixels[i+1]
+        assert pixels[i-w]>0 && pixels[i-1]>0
+    }
+}

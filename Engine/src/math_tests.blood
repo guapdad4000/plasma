@@ -1,0 +1,57 @@
+namespace plasma
+
+// References are raw f32 bits from Prisma f073445, built with -ffp-contract=off.
+test "Prisma stream wraps and advances exactly once per coordinate" {
+    assert hash32(0xffffffff) == 0x6768824a
+    let s = Stream { state: 0xffffffff }
+    assert s.next().to_bits() == 0x3f24f789
+    assert s.between(-1.0,1.0).to_bits() == 0xbf3fcbe0
+    let p = s.rnd()
+    assert p.x.to_bits() == 0x3ee0bee0
+    assert p.y.to_bits() == 0x3f44a1c2
+    assert p.z.to_bits() == 0x3ef8499c
+}
+
+test "Prisma sample dimensions scramble independently after stride wraps" {
+    let tail: [u32; 17] = [
+        0x3f7f2000,0x3ea90000,0x3ec9c000,0x3ef10000,
+        0x3e8f3000,0x3f6d6800,0x3e432000,0x3f1a8000,
+        0x3ef76000,0x3e304000,0x3d816000,0x3f5ea000,
+        0x3f0c2000,0x3bd40000,0x3f210000,0x3eddf800,0x3edf4000
+    ]
+    let s = Samples { pixel: hash32(3294876), step: 3227 }
+    for i in 0u32..17u32 { assert at(s,i).to_bits() == tail[i.to_u64()] }
+    let first = Samples { pixel: 0, step: 0 }
+    assert at(first,0).to_bits() == 0x3ec13faa
+    assert at(first,1).to_bits() == 0x3e95dad8
+    assert at(first,2).to_bits() == 0x3e67f715
+    assert at(first,3).to_bits() == 0x3eda7fe9
+    assert at(first,4).to_bits() == 0x3f3ac15e
+    assert at(first,5).to_bits() == 0x3e3c404b
+}
+
+test "Prisma negative cell coordinates and analytic gradient" {
+    let p = vec(0.5,-2.25,0.375)
+    let f = field(p)
+    assert f.value.to_bits() == 0x3e7b309c
+    assert noise(p) == f.value
+    assert f.grad.x.to_bits() == 0x3e273dd6
+    assert f.grad.y.to_bits() == 0x3f85d811
+    assert f.grad.z.to_bits() == 0xbe18a529
+    assert length(field(vec(4.0,-2.0,1.0)).grad) == 0.0
+}
+
+test "Prisma Euler basis and refraction conventions" {
+    let b = euler(0.0,0.0,rad(90.0))
+    let x = vec(1.0,0.0,0.0)
+    let y = vec(0.0,1.0,0.0)
+    assert length(sub(basis_mul(b,x),y)) < 0.000001
+    assert length(sub(cross(b.x,b.y),b.z)) < 0.000001
+    assert length(unit(V {})) == 0.0
+    assert dot(perp(b.z),b.z) == 0.0
+    assert reflect(neg(y),y).y == 1.0
+    assert refract(neg(y),y,0.7).y == -1.0
+    assert length(refract(x,y,1.5)) == 0.0
+    let r = Ray { o: x, d: y }
+    assert dot(ray_at(r,2.0),y) == 2.0
+}

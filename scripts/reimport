@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Rebuild data from a disposable copy. Keep the distributed take intact.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+export PRISMA=${PRISMA:-"$root/Dependencies/prisma-render"}
+test -f "$PRISMA/include/prisma/render.hpp" || { echo 'Set PRISMA to a Prisma checkout' >&2; exit 2; }
+export PRISMA=$(cd "$PRISMA" && pwd)
+out=${1:-build/import}
+[[ ! -e "$out" ]] || { echo 'Supply a new directory' >&2; exit 2; }
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+export SOURCE="$out/Source"
+cp -a reference/Prisma/Source "$SOURCE"
+export PINSTRIPE="$SOURCE/model"
+bash import/compile "$out/extract"
+mkdir "$out/scene"
+(
+    cd "$SOURCE/flight"
+    for name in realm banks flight; do bash compile.sh "$name"; done
+    ./realm 7
+    ./banks
+    ./banks ocean
+    # Obtain both lighting caches with exactly the original translation unit.
+    ./flight 160 1 0 1 1 >/dev/null
+    "$out/extract" "$out/scene"
+)
+(cd import/clouds && blood build --release --opt 3 -o "$out/cloudpack")
+"$out/cloudpack" "$SOURCE/flight" "$out/scene/sky.vol"
+cp scene/Flight.pflight "$SOURCE/flight/sfx/Flight.wav" "$out/scene/"
+./Engine/bin/plasma flight "$out/scene/Flight.pflight" audit

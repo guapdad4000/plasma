@@ -1,0 +1,656 @@
+namespace plasma
+
+// Real-time 60 Hz Flight 1.0 geometry, AVX2 SIMD mode expansion, structured-grid LOD,
+// tie dynamics, and collider evaluation in pure Blood.
+
+struct Patch10 {
+    src_id:u32,
+    base:u64,
+    cols:u64,
+    rows:u64,
+    count:u64,
+    flags:u32,
+    kind:u32,
+    group:u32,
+    xyz_rank:u32,
+    xyz_keys:u32,
+    xyz_w:u64,
+    rgb_rank:u32,
+    rgb_keys:u32,
+    rgb_w:u64,
+    pad:u64
+}
+
+struct Level10 {
+    full:bool=false,
+    n_verts:u64=0,
+    patches:Vec<Patch10> = [],
+    patch_of:Vec<u32> = [],
+    src_idx:Vec<u32> = [],
+    rest_p:Vec<V> = [],
+    rest_c:Vec<V> = [],
+    rest_uv:Vec<V> = [],
+    seated:Vec<V> = [],
+    aloft:Vec<V> = [],
+    weights:Vec<f32> = [],
+    faces:Vec<Face> = [],
+    face_cull:Vec<u8> = [],
+    silk_base:u64=0,
+    silk_count:u64=0,
+    silk_src:Vec<u32> = [],
+    tie_patch:u64=0,
+    face_patches:[u64;2]=[0;2]
+}
+
+struct LiveScene10 {
+    base:Flight9,
+    vol:SkyData9,
+    auto_lod:Level10,
+    full_lod:Level10,
+    blade:Vec<V> = [],
+    print_lut:Vec<u8> = [],
+    hand_ids:Vec<u32> = [],
+    brow_ids:Vec<u32> = [],
+    pin_id:u32=428970
+}
+
+@derive(Copy)
+struct PoseV10 {p:V=V {},c:V=V {},l:V=V {}}
+
+struct PoseBuf10 {
+    verts:Vec<PoseV10> = [],
+    norms:Vec<V> = [],
+    xy:Vec<V> = [],
+    old_xy:Vec<V> = [],
+    hand_world:V=V {},
+    hand_screen:V=V {},
+    brow:V=V {},
+    pin:V=V {},
+    has_old:bool=false
+}
+
+priv fn build_grid_indices10(n:u64,stride:u64) -> Vec<u64> {
+    let out:Vec<u64> = []
+    if stride<=1 || n<=2 {
+        for i in 0u64..n {out.push(i)}
+        return move out
+    }
+    let i=0u64
+    while i<n {
+        out.push(i)
+        i+=stride
+    }
+    if out[out.len()-1]!=n-1 {out.push(n-1)}
+    move out
+}
+
+// Build either Full (stride 1, 954k tris) or Auto/Stage (stride 2 on dense interior
+// grids while preserving every boundary ring and fine eye/tie/disc patches).
+fn build_level10(s:Flight9,full:bool) -> Level10 {
+    let lv=Level10 {full}
+    lv.patches.reserve(s.patches.len())
+    let est=if full {s.rest.len()} else {s.rest.len()/3+32768}
+    lv.src_idx.reserve(est)
+    lv.patch_of.reserve(est)
+    lv.rest_p.reserve(est)
+    lv.rest_c.reserve(est)
+    lv.rest_uv.reserve(est)
+    lv.seated.reserve(est)
+    lv.aloft.reserve(est)
+    lv.faces.reserve(est*2)
+    lv.face_cull.reserve(est*2)
+    for pid in 0u64..s.patches.len() {
+        let sp=s.patches[pid]
+        let srows=sp.count/sp.cols
+        let decimate=!full && sp.cols>=14 && srows>=14 && pid!=575 && sp.group!=4
+        let stride=if decimate {2u64} else {1u64}
+        let xs=build_grid_indices10(sp.cols,stride)
+        let ys=build_grid_indices10(srows,stride)
+        let cols=xs.len()
+        let rows=ys.len()
+        let count=cols*rows
+        let pad=((count+7)/8)*8
+        let base=lv.rest_p.len()
+        if sp.group==2 && lv.silk_count==0 {lv.silk_base=base}
+        if pid==575 {lv.tie_patch=lv.patches.len()}
+        if pid==763 {lv.face_patches[0]=lv.patches.len()}
+        if pid==766 {lv.face_patches[1]=lv.patches.len()}
+        let local_idx:Vec<u64> = Vec.with_capacity(count)
+        for iy in 0u64..rows {
+            let sy=ys[iy]
+            for ix in 0u64..cols {
+                let sx=xs[ix]
+                let off=sy*sp.cols+sx
+                let gidx=sp.base+off
+                let r=s.rest[gidx]
+                local_idx.push(off)
+                lv.src_idx.push(gidx.to_u32())
+                lv.patch_of.push(pid.to_u32())
+                lv.rest_p.push(r.p)
+                lv.rest_c.push(r.c)
+                lv.rest_uv.push(r.uv)
+                lv.seated.push(r.seated)
+                lv.aloft.push(r.aloft)
+                if sp.group==2 {
+                    lv.silk_src.push((gidx-340450).to_u32())
+                    lv.silk_count+=1
+                }
+            }
+        }
+        let xyz_w=lv.weights.len()
+        let xr=sp.xyz.rank.to_u64()
+        for m in 0u64..xr {
+            let src_off=sp.xyz.weights.to_u64()+m*sp.count
+            for k in 0u64..count {lv.weights.push(s.weights[src_off+local_idx[k]])}
+            for _ in count..pad {lv.weights.push(0.0f32)}
+        }
+        let rgb_w=lv.weights.len()
+        let rr=sp.rgb.rank.to_u64()
+        for m in 0u64..rr {
+            let src_off=sp.rgb.weights.to_u64()+m*sp.count
+            for k in 0u64..count {lv.weights.push(s.weights[src_off+local_idx[k]])}
+            for _ in count..pad {lv.weights.push(0.0f32)}
+        }
+        let p=Patch10 {
+            src_id:pid.to_u32(),base,cols,rows,count,
+            flags:sp.flags,kind:sp.kind,group:sp.group,
+            xyz_rank:sp.xyz.rank,xyz_keys:sp.xyz.keys,xyz_w,
+            rgb_rank:sp.rgb.rank,rgb_keys:sp.rgb.keys,rgb_w,pad
+        }
+        lv.patches.push(p)
+        let width=cols.to_u32()
+        let closed:u8=if (sp.flags&1)!=0 && sp.group!=2 && sp.group!=4 {1u8} else {0u8}
+        for j in 0u64..(rows-1) {
+            for k in 0u64..(cols-1) {
+                let a=(base+j*cols+k).to_u32()
+                let b=if (sp.flags&2)==0 {a+1} else {a+width}
+                let c=a+width+1
+                let d=if (sp.flags&2)==0 {a+width} else {a+1}
+                lv.faces.push(Face {a,b,c,kind:sp.group})
+                lv.faces.push(Face {a:c,b:d,c:a,kind:sp.group})
+                lv.face_cull.push(closed)
+                lv.face_cull.push(closed)
+            }
+        }
+    }
+    lv.n_verts=lv.rest_p.len()
+    move lv
+}
+
+fn open_live10(path:str) -> LiveScene10 needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    let base=open_flight9(path)?
+    let vol=load_sky9(folder4(path))?
+    let blade=neck9(base)
+    let auto_lod=build_level10(base,false)
+    let full_lod=build_level10(base,true)
+    let print_lut=build_print_lut10()
+    let hand_ids:Vec<u32> = Vec.with_capacity(64)
+    for k in 0u64..64 {hand_ids.push((309663+k*3192/64).to_u32())}
+    let brow_ids:Vec<u32> = Vec.with_capacity(128)
+    for k in 0u64..128 {brow_ids.push((424290+k*3285/128).to_u32())}
+    LiveScene10 {
+        base:move base,vol:move vol,auto_lod:move auto_lod,full_lod:move full_lod,
+        blade:move blade,print_lut:move print_lut,hand_ids:move hand_ids,brow_ids:move brow_ids
+    }
+}
+
+fn ortho_basis10(mut q:[f32],k:u64) {
+    let x=unit(vec(q[k],q[k+1],q[k+2]))
+    let y0=vec(q[k+3],q[k+4],q[k+5])
+    let y=unit(sub(y0,scale(x,dot(y0,x))))
+    let z=cross(x,y)
+    let z0=vec(q[k+6],q[k+7],q[k+8])
+    if dot(z,z0)<0.0 {z=neg(z)}
+    q[k]=x.x;q[k+1]=x.y;q[k+2]=x.z
+    q[k+3]=y.x;q[k+4]=y.y;q[k+5]=y.z
+    q[k+6]=z.x;q[k+7]=z.y;q[k+8]=z.z
+}
+
+// Interpolate all 84 cue channels smoothly at continuous time_sec (for 60 Hz),
+// applying interactive camera pan/zoom offsets.
+fn cue_at10(track:[f32],time_sec:f32,pan:V) -> [f32;84] {
+    let max_f=(MOVIE9-1).to_f32()
+    let f=lo(max_f,hi(0.0,time_sec*24.0))
+    let a=f.floor().to_u64()
+    let b=if a+1<MOVIE9 {a+1} else {a}
+    let frac=f-a.to_f32()
+    let q:[f32;84]=[0.0;84]
+    let ia=a*STRIDE9
+    let ib=b*STRIDE9
+    if frac<=0.0001 || a==b {
+        for i in 0u64..STRIDE9 {q[i]=track[ia+i]}
+    } else {
+        for i in 0u64..STRIDE9 {q[i]=mixf(track[ia+i],track[ib+i],frac)}
+        let rc=(q[5]*q[5]+q[6]*q[6]).sqrt()
+        if rc>0.001 {q[5]/=rc;q[6]/=rc}
+        ortho_basis10(mut q,16)
+        ortho_basis10(mut q,41)
+        ortho_basis10(mut q,50)
+        ortho_basis10(mut q,59)
+        ortho_basis10(mut q,68)
+    }
+    if pan.x!=0.0 || pan.y!=0.0 || pan.z!=1.0 {
+        let span=q[4]
+        q[1]+=pan.x*span
+        q[3]+=pan.y*span*0.5625
+        q[4]=span/hi(0.25,pan.z)
+    }
+    q
+}
+
+@inline(always)
+fn gone_at10(g:u32,time_sec:f32,q:[f32]) -> bool {
+    if g==2 {return time_sec>=9.0}
+    if time_sec<755.0/24.0 {return false}
+    if g==0 {q[81]<0.56} else if g==1 {q[82]<0.42} else {q[80]<0.22}
+}
+
+@inline(always)
+fn place_at10(q:[f32],time_sec:f32,g:u32,raw:V) -> V {
+    let mini=g>=3
+    let start=if g==0 {vec(520.0,0.0,930.0)} else if g==1 {at9(q,34)} else if g==3 {vec(1390.0,0.0,480.0)} else {V {}}
+    let anchor=at9(q,if g==0 {25} else if g==1 {7} else if g==3 {28} else {31})
+    let k=if mini {g.to_u64()-1} else {g.to_u64()}
+    let local=scale(basis_mul(axes9(q,41+9*k),sub(scale(raw,930.0),start)),q[37+k])
+    let w=if mini {q[11]} else {smooth(15.28,15.67,time_sec)}
+    let near=if mini {1.0+local.y*ease(9.57,11.5,q[0])/3450.0} else {1.0}
+    let point=add(anchor,vec(local.x/near,local.y,local.z/near))
+    if w<=0.0 {return over(point,930.0)}
+    let a=at9(q,1)
+    let p=sub(add(local,anchor),a)
+    let d=hi(0.033,1.0+local.y*q[15]/q[4])
+    over(mix(point,add(a,vec(p.x/d,p.y,p.z/d)),w),930.0)
+}
+
+// Fast single-vertex pose evaluation from Flight9 for actor colliders and FX anchors.
+priv fn eval_src_point10(s:Flight9,t0:u64,t1:u64,frac:f32,q:[f32],time_sec:f32,j:u64) -> V {
+    let p=s.patches[s.patch[j].to_u64()]
+    let pt=if p.xyz.rank>0 {V {}} else {s.rest[j].p}
+    let xr=p.xyz.rank.to_u64()
+    let local=j-p.base
+    for m in 0u64..xr {
+        let a0=s.keys[p.xyz.keys.to_u64()+t0*xr+m]
+        let a=if frac>0.0001 && t0!=t1 {mix(a0,s.keys[p.xyz.keys.to_u64()+t1*xr+m],frac)} else {a0}
+        if dot(a,a)==0.0 {continue}
+        pt=add(pt,scale(a,s.weights[p.xyz.weights.to_u64()+m*p.count+local]))
+    }
+    place_at10(q,time_sec,p.group,pt)
+}
+
+priv fn eval_guards_key10(s:Flight9,frame:u64,pan:V) -> (Vec<V>,Vec<f32>) {
+    let sec=frame.to_f32()/24.0
+    let q=cue_at10(s.track,sec,pan)
+    let cs:Vec<V> = Vec.with_capacity(13)
+    let rs:Vec<f32> = Vec.with_capacity(13)
+    for i in 0u64..13 {
+        let guard=guard_span9(i)
+        let start=guard.start+(if i>=4 {424290u64} else {0u64})
+        let box=box_empty()
+        for k in 0u64..43u64 {
+            let j=start+guard.count*k/43
+            box=box_point(box,eval_src_point10(s,frame,frame,0.0,q,sec,j))
+        }
+        let ctr=mix(box.lo,box.hi,0.5)
+        let span=sub(box.hi,box.lo)
+        let r=guard.pad+0.5*hi(span.x,hi(span.y,span.z))
+        cs.push(ctr)
+        rs.push(r)
+    }
+    (move cs,move rs)
+}
+
+fn colliders_at10(mut cloth:Cloth10,s:Flight9,time_sec:f32,q:[f32]) {
+    if !cloth.enabled {
+        cloth.guards.clear()
+        return
+    }
+    let max_f=(MOVIE9-1).to_f32()
+    let f=lo(max_f,hi(0.0,time_sec*24.0))
+    let t0=f.floor().to_u64()
+    let t1=if t0+1<MOVIE9 {t0+1} else {t0}
+    let frac=f-t0.to_f32()
+    // 24 Hz keyframe cache for the 13 actor collider spheres (2.5x faster at 60 Hz!).
+    let no_pan=V {x:0.0,y:0.0,z:1.0}
+    let _=q
+    if cloth.g_f0!=t0 {
+        if cloth.g_f1==t0 {
+            cloth.g_f0=cloth.g_f1
+            std.mem.swap(mut cloth.g_c0,mut cloth.g_c1)
+            std.mem.swap(mut cloth.g_r0,mut cloth.g_r1)
+            cloth.g_f1=999999
+        } else {
+            let (c0,r0)=eval_guards_key10(s,t0,no_pan)
+            cloth.g_f0=t0
+            cloth.g_c0=move c0
+            cloth.g_r0=move r0
+        }
+    }
+    if t1!=t0 && cloth.g_f1!=t1 {
+        let (c1,r1)=eval_guards_key10(s,t1,no_pan)
+        cloth.g_f1=t1
+        cloth.g_c1=move c1
+        cloth.g_r1=move r1
+    }
+    for i in 0u64..13 {
+        let ctr=if t1!=t0 && frac>0.0001 {mix(cloth.g_c0[i],cloth.g_c1[i],frac)} else {cloth.g_c0[i]}
+        let r=if t1!=t0 && frac>0.0001 {mixf(cloth.g_r0[i],cloth.g_r1[i],frac)} else {cloth.g_r0[i]}
+        if cloth.guards.len()==i {cloth.guards.push(Guard9 {old:ctr,p:ctr,r})}
+        else {cloth.guards.items.set(i,Guard9 {old:cloth.guards[i].p,p:ctr,r})}
+    }
+}
+
+fn advance_cloth10(mut cloth:Cloth10,s:Flight9,time_sec:f32,pan:V) needs {std.tasks.Tasks} {
+    let t=lo(hi(0.0,time_sec),9.0)
+    if !cloth.enabled {
+        cloth.steps=0
+        cloth.contacts=0
+        cloth.guards.clear()
+        return
+    }
+    let target=SILK_PRE9+(t*SILK_RATE9).round().to_u64()
+    if cloth.panels.len()!=2 {rig_cloth10(mut cloth,s.drape)}
+    if target<cloth.steps || target>cloth.steps+30 {
+        let best_i=cloth.snaps.len()
+        let best_s=0u64
+        for i in 0u64..cloth.snaps.len() {
+            let st=cloth.snaps[i].steps
+            if st<=target && st>=best_s {best_s=st;best_i=i}
+        }
+        if best_i<cloth.snaps.len() {
+            load_snap10(mut cloth,cloth.snaps[best_i])
+        } else {
+            rig_cloth10(mut cloth,s.drape)
+            let q0=cue_at10(s.track,0.0,pan)
+            colliders_at10(mut cloth,s,0.0,q0)
+            for g in mut cloth.guards {g.old=g.p}
+        }
+    }
+    while cloth.steps+5<target {
+        let next_s=cloth.steps+5
+        let sec=hi(0.0,(next_s.to_f32()-SILK_PRE9.to_f32())/SILK_RATE9)
+        let qk=cue_at10(s.track,sec,pan)
+        colliders_at10(mut cloth,s,sec,qk)
+        let begin=cloth.steps
+        while cloth.steps<next_s {
+            let blend=(cloth.steps+1-begin).to_f32()/(next_s-begin).to_f32()
+            cloth_step10(mut cloth,blend)
+        }
+        if cloth.steps>=SILK_PRE9 && (cloth.steps-SILK_PRE9)%60==0 {
+            let have=for sn in cloth.snaps {if sn.steps==cloth.steps {break true}} else {false}
+            if !have {cloth.snaps.push(save_snap10(cloth))}
+        }
+    }
+    let q=cue_at10(s.track,t,pan)
+    colliders_at10(mut cloth,s,t,q)
+    if cloth.steps==0 {for g in mut cloth.guards {g.old=g.p}}
+    let begin=cloth.steps
+    while cloth.steps<target {
+        let blend=(cloth.steps+1-begin).to_f32()/(target-begin).to_f32()
+        cloth_step10(mut cloth,blend)
+    }
+    if cloth.steps>=SILK_PRE9 && (cloth.steps-SILK_PRE9)%60==0 {
+        let have=for sn in cloth.snaps {if sn.steps==cloth.steps {break true}} else {false}
+        if !have {cloth.snaps.push(save_snap10(cloth))}
+    }
+    if time_sec<9.0 {
+        std.tasks.par_for_chunks_mut<Panel10>(mut cloth.panels,1,|_:u64,mut span:[Panel10]| {
+            prepare_silk_rows10(mut span[0])
+        })
+    }
+}
+
+fn ensure_pose10(mut buf:PoseBuf10,n:u64) {
+    if buf.verts.len()!=n {
+        buf.verts=Vec.filled(n,PoseV10 {})
+        buf.norms=Vec.filled(n,V {})
+        buf.xy=Vec.filled(n,V {})
+        buf.old_xy=Vec.filled(n,V {})
+        buf.has_old=false
+    }
+}
+
+// Expand a slice [first..first+len) belonging to patch p using AVX2 f32x8 FMAs
+// in 256-vertex stack-local L1 blocks, then apply placement, silk physics, and irradiance.
+priv fn expand_block10(p:Patch10,first:u64,mut dst:[PoseV10],keys:[V],weights:[f32],
+                       rest_p:[V],rest_c:[V],seated:[V],aloft:[V],
+                       t0:u64,t1:u64,frac:f32,q:[f32],time_sec:f32,
+                       tie_off:[V],cloth:Cloth10,drape:[V],silk_src:[u32],silk_base:u64,
+                       shift0:V,shift1:V,dye:V,lift:f32) {
+    let n=dst.len()
+    let g=p.group
+    let xr=p.xyz_rank.to_u64()
+    let rr=p.rgb_rank.to_u64()
+    let q10=q[10];let q77=q[77]
+    // Process in L1-resident 256-vertex tiles for pure AVX2 register-blocked FMAs.
+    let bx:[f32;256]=[0.0;256]
+    let by:[f32;256]=[0.0;256]
+    let bz:[f32;256]=[0.0;256]
+    let cr:[f32;256]=[0.0;256]
+    let cg:[f32;256]=[0.0;256]
+    let cb:[f32;256]=[0.0;256]
+    let off0=0u64
+    while off0<n {
+        let mlen=if off0+256<=n {256u64} else {n-off0}
+        let local_start=first+off0-p.base
+        if g==2 {
+            // Silk: positions come from live 120 Hz XPBD cloth + Catmull-Rom transfer!
+            for k in 0u64..mlen {
+                let gi=first+off0+k
+                let pt=eval_silk_vertex10(cloth,drape,shift0,shift1,silk_src[gi-silk_base].to_u64())
+                let col=mul(rest_c[gi],dye)
+                let l=mix(mix(seated[gi],aloft[gi],lift),vec(0.9,0.94,0.65),0.27)
+                dst[off0+k]=PoseV10 {p:pt,c:col,l}
+            }
+            off0+=mlen
+            continue
+        }
+        if xr>0 {
+            let pad8=((mlen+7)/8)*8
+            let k8=0u64
+            let z8=splat8(0.0)
+            while k8<pad8 {
+                std.simd.f32x8.store_slice(z8,mut bx,k8)
+                std.simd.f32x8.store_slice(z8,mut by,k8)
+                std.simd.f32x8.store_slice(z8,mut bz,k8)
+                k8+=8
+            }
+            let kbase0=p.xyz_keys.to_u64()+t0*xr
+            let kbase1=p.xyz_keys.to_u64()+t1*xr
+            for m in 0u64..xr {
+                let a0=keys[kbase0+m]
+                let a=if frac>0.0001 && t0!=t1 {mix(a0,keys[kbase1+m],frac)} else {a0}
+                if a.x*a.x+a.y*a.y+a.z*a.z==0.0 {continue}
+                let ax=splat8(a.x);let ay=splat8(a.y);let az=splat8(a.z)
+                let woff=p.xyz_w+m*p.pad+local_start
+                let j=0u64
+                while j+8<=mlen {
+                    let w8=std.simd.f32x8.load_slice(weights,woff+j)
+                    let px8=std.simd.f32x8.load_slice(bx,j)
+                    let py8=std.simd.f32x8.load_slice(by,j)
+                    let pz8=std.simd.f32x8.load_slice(bz,j)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(ax,w8,px8),mut bx,j)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(ay,w8,py8),mut by,j)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(az,w8,pz8),mut bz,j)
+                    j+=8
+                }
+                while j<mlen {
+                    let w=weights[woff+j]
+                    bx[j]+=a.x*w;by[j]+=a.y*w;bz[j]+=a.z*w
+                    j+=1
+                }
+            }
+        } else {
+            for k in 0u64..mlen {
+                let r=rest_p[first+off0+k]
+                bx[k]=r.x;by[k]=r.y;bz[k]=r.z
+            }
+        }
+        if rr>0 {
+            for k in 0u64..mlen {cr[k]=0.0;cg[k]=0.0;cb[k]=0.0}
+            let rbase0=p.rgb_keys.to_u64()+t0*rr
+            let rbase1=p.rgb_keys.to_u64()+t1*rr
+            for m in 0u64..rr {
+                let a0=keys[rbase0+m]
+                let a=if frac>0.0001 && t0!=t1 {mix(a0,keys[rbase1+m],frac)} else {a0}
+                if a.x*a.x+a.y*a.y+a.z*a.z==0.0 {continue}
+                let woff=p.rgb_w+m*p.pad+local_start
+                for j in 0u64..mlen {
+                    let w=weights[woff+j]
+                    cr[j]+=a.x*w;cg[j]+=a.y*w;cb[j]+=a.z*w
+                }
+            }
+        }
+        let is_tie=p.src_id==575
+        for k in 0u64..mlen {
+            let gi=first+off0+k
+            let raw=vec(bx[k],by[k],bz[k])
+            if is_tie {raw=add(raw,tie_off[(gi-p.base)/37])}
+            let pt=place_at10(q,time_sec,g,raw)
+            let col=if rr>0 {vec(cr[k],cg[k],cb[k])} else {rest_c[gi]}
+            let l=mix(seated[gi],aloft[gi],lift)
+            if g>=3 {l=mix(l,vec(0.9,0.97,0.88),0.55*lift)}
+            else if g==1 {l=mix(l,vec(0.83,0.93,0.75),q10)}
+            else {l=mix(l,vec(0.82,0.95,0.85),0.28*lift+0.34*q77)}
+            dst[off0+k]=PoseV10 {p:pt,c:col,l}
+        }
+        off0+=mlen
+    }
+}
+
+fn evaluate_pose10(sc:LiveScene10,lv:Level10,cloth:Cloth10,prefs:Settings9,
+                   time_sec:f32,q:[f32],w:u64,h:u64,mut buf:PoseBuf10) needs {std.tasks.Tasks} {
+    ensure_pose10(mut buf,lv.n_verts)
+    let max_f=(MOVIE9-1).to_f32()
+    let f=lo(max_f,hi(0.0,time_sec*24.0))
+    let t0=f.floor().to_u64()
+    let t1=if t0+1<MOVIE9 {t0+1} else {t0}
+    let frac=f-t0.to_f32()
+    let s=sc.base
+    let tie_off:[V;8]=[V {};8]
+    if prefs.cloth && prefs.tie && sc.blade.len()>=MOVIE9*8 {
+        for j in 0u64..8 {tie_off[j]=mix(sc.blade[t0*8+j],sc.blade[t1*8+j],frac)}
+    }
+    let shift0=silk_track9(0,lo(time_sec,9.0))
+    let shift1=silk_track9(1,lo(time_sec,9.0))
+    let dye=prefs.dye
+    let lift=ease(2.55,4.44,q[0])
+    let active:[bool;5]=[
+        !gone_at10(0,time_sec,q),!gone_at10(1,time_sec,q),
+        !gone_at10(2,time_sec,q),!gone_at10(3,time_sec,q),!gone_at10(4,time_sec,q)
+    ]
+    let any_active=active[0] || active[1] || active[2] || active[3] || active[4]
+    if !any_active {
+        buf.hand_world=V {};buf.hand_screen=V {};buf.brow=V {};buf.pin=V {}
+        return
+    }
+    // Pass 1: Parallel AVX2 SIMD expansion + placement + silk transfer + irradiance.
+    let v_chunk=2048u64
+    std.tasks.par_for_chunks_mut<PoseV10>(mut buf.verts,v_chunk,|band:u64,mut dst:[PoseV10]| {
+        let begin=band*v_chunk
+        let j=0u64
+        while j<dst.len() {
+            let pid=lv.patch_of[begin+j].to_u64()
+            let p=lv.patches[pid]
+            let end=if p.base+p.count>begin+dst.len() {dst.len()} else {p.base+p.count-begin}
+            if active[p.group.to_u64()] {
+                expand_block10(p,begin+j,mut dst[j..end],s.keys,lv.weights,
+                               lv.rest_p,lv.rest_c,lv.seated,lv.aloft,
+                               t0,t1,frac,q,time_sec,tie_off,cloth,s.drape,
+                               lv.silk_src,lv.silk_base,shift0,shift1,dye,lift)
+            }
+            j=end
+        }
+    })
+    // Pass 2: Parallel surface normals on active groups.
+    let n_chunk=4096u64
+    let verts_view=buf.verts.view_of()
+    let q11=q[11];let q15=q[15];let q4=q[4];let q1=q[1];let q3=q[3]
+    let q8=q[8];let q26=q[26];let q29=q[29]
+    let factor=q15/q4
+    let w_body=smooth(15.28,15.67,time_sec)
+    std.tasks.par_for_chunks_mut<V>(mut buf.norms,n_chunk,|band:u64,mut dst:[V]| {
+        let begin=band*n_chunk
+        for j in 0u64..dst.len() {
+            let k=begin+j
+            let p=lv.patches[lv.patch_of[k].to_u64()]
+            if !active[p.group.to_u64()] {continue}
+            let x=(k-p.base)%p.cols
+            let wrap=(p.flags&1)!=0
+            let left=if x>0 {k-1} else if wrap {k+p.cols-2} else {k}
+            let right=if x+1<p.cols {k+1} else if wrap {k+2-p.cols} else {k}
+            let lower=if k>=p.base+p.cols {k-p.cols} else {k}
+            let upper=if k+p.cols<p.base+p.count {k+p.cols} else {k}
+            let nr=unit(cross(sub(verts_view[right].p,verts_view[left].p),sub(verts_view[upper].p,verts_view[lower].p)))
+            if (p.flags&2)!=0 {nr=neg(nr)}
+            if q11>0.0 && p.group!=2 {
+                let a=if p.group>=3 {q29} else if p.group==1 {q8} else {q26}
+                let v=scale(verts_view[k].p,930.0)
+                let bias=((v.x-q1)*nr.x+(v.z-q3)*nr.z)*factor
+                let wt=if p.group>=3 {q11} else {w_body}
+                nr=unit(vec(nr.x,nr.y+wt*(nr.y*(v.y-a)*factor-bias),nr.z))
+            }
+            dst[j]=nr
+        }
+    })
+    if time_sec>=367.0/24.0 {
+        for idx in lv.face_patches {
+            let p=lv.patches[idx]
+            if !active[p.group.to_u64()] || p.count<3*p.cols {continue}
+            let k=p.base+p.count-2*p.cols
+            let nr=unit(buf.norms[k])
+            for j in k..(p.base+p.count) {buf.norms.items.set(j,nr)}
+        }
+    }
+    // Pass 3: Parallel projection of active vertices to screen coordinates.
+    let wf=w.to_f32()
+    let hf=h.to_f32()
+    let inv_s=wf/q4
+    let inv_sh=hf/(q4*0.5625)
+    let q5=q[5];let q6=q[6];let q2=q[2]
+    std.tasks.par_for_chunks_mut<V>(mut buf.xy,n_chunk,|band:u64,mut dst:[V]| {
+        let begin=band*n_chunk
+        for j in 0u64..dst.len() {
+            let k=begin+j
+            let p=lv.patches[lv.patch_of[k].to_u64()]
+            if !active[p.group.to_u64()] {continue}
+            let pt=verts_view[k].p
+            let px=pt.x*930.0-q1
+            let py=pt.y*930.0-q2
+            let pz=pt.z*930.0-q3
+            dst[j]=vec(0.5*wf+(px*q5+pz*q6)*inv_s,0.5*hf+(px*q6-pz*q5)*inv_sh,py)
+        }
+    })
+    // Lightweight FX & lighting anchor points (hand, Guapagatchi brow, lapel pin).
+    if active[0] && q[0]>4.6 && q[0]<10.3 {
+        let sum_w=V {}
+        let sum_s=V {}
+        for id in sc.hand_ids {
+            let pt=eval_src_point10(s,t0,t1,frac,q,time_sec,id.to_u64())
+            sum_w=add(sum_w,pt)
+            sum_s=add(sum_s,screen9(pt,q,w,h))
+        }
+        let inv_h=1.0/sc.hand_ids.len().to_f32()
+        buf.hand_world=sub(scale(sum_w,930.0*inv_h),vec(0.0,0.0,54.0))
+        buf.hand_screen=scale(sum_s,inv_h)
+    } else {
+        buf.hand_world=V {}
+        buf.hand_screen=V {}
+    }
+    if active[3] && ((time_sec>7.35 && time_sec<9.55) || (time_sec>29.3 && time_sec<30.1)) {
+        let mn=splat(1.0e8)
+        let mx=splat(-1.0e8)
+        for id in sc.brow_ids {
+            let pt=screen9(eval_src_point10(s,t0,t1,frac,q,time_sec,id.to_u64()),q,w,h)
+            mn=vmin(mn,pt)
+            mx=vmax(mx,pt)
+        }
+        buf.brow=vec(0.5*(mx.x+mn.x),0.5*(mx.y+mn.y),0.5*(mx.x-mn.x))
+    } else {
+        buf.brow=V {}
+    }
+    if active[3] && q[0]>11.8 && q[0]<12.7 {
+        buf.pin=screen9(eval_src_point10(s,t0,t1,frac,q,time_sec,sc.pin_id.to_u64()),q,w,h)
+    } else {
+        buf.pin=V {}
+    }
+}

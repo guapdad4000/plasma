@@ -1,0 +1,89 @@
+namespace plasma
+
+test "cinema7 lens rays meet at the selected focus plane and the pinhole stays fixed" {
+    let lens=Lens7 {center:V {},distance:3.0,focus:0.25,aspect:1.45,radius:0.085}
+    let a=lens_ray7(lens,Basis {},0.3,0.6,Samples {pixel:9,step:1})
+    let b=lens_ray7(lens,Basis {},0.3,0.6,Samples {pixel:9,step:3})
+    assert length(sub(a.o,b.o))>0.001
+    let target=vec(0.275,0.55,0.25)
+    for r in [a,b] {
+        assert length(sub(ray_at(r,-2.75/r.d.z),target))<0.00001
+        assert dot(r.d,r.d)>0.9999 && dot(r.d,r.d)<1.0001
+    }
+    lens.radius=0.0
+    let c=lens_ray7(lens,Basis {},0.3,0.6,Samples {pixel:11,step:6})
+    assert length(sub(c.o,V {z:3.0}))==0.0
+}
+
+test "cinema7 rectangular film has deterministic samples and complete adaptive halos" {
+    provide {std.tasks.PoolTasks} {
+        for width in [7u64,211u64] {
+            let opt=RenderOptions {size:193,width,spp:11,workers:1,tolerance:0.2}
+            let f=integrate(BandPattern {},opt)?
+            let a=ppm(f,width,opt.size)?
+            opt.workers=3
+            let b=integrate_ppm(BandPattern {},opt)?
+            assert f.samples==b.samples && a.len()==b.data.len()
+            for i in 0u64..a.len() {assert a.view_of()[i]==b.data.view_of()[i]}
+        }
+    }
+}
+
+fn bad_cinema7(w:World4,width:u64,aperture:f32,focus:f32) -> bool needs {std.tasks.Tasks} {
+    try {
+        let image=cinema7(w,RenderOptions {size:3,spp:1,workers:1},width,aperture,focus)?
+        image.samples==0
+    } catch {std.Malformed {..} => true}
+}
+test "cinema7 rejects invalid lens and film geometry" {
+    let w=World4 {}
+    w.objects.push(test_actor4())
+    provide {std.tasks.PoolTasks} {
+        assert bad_cinema7(w,0,0.0,0.0)
+        assert bad_cinema7(w,8193,0.0,0.0)
+        assert bad_cinema7(w,3,-0.1,0.0)
+        assert bad_cinema7(w,3,std.f32.NAN,0.0)
+        assert bad_cinema7(w,3,100.1,0.0)
+        assert bad_cinema7(w,3,0.0,std.f32.INFINITY)
+        assert bad_cinema7(w,3,0.0,9.0)
+        assert !bad_cinema7(w,3,0.0,-1.0)
+    }
+}
+
+test "cinema7 renders an actual rig and responds to skin dye, lens and worker count" {
+    let w=World4 {center:vec(0.0,-0.08,1.66),pitch:1.0,yaw:8.0,zoom:5.4}
+    w.objects.push(stage_pin6())
+    prep4(mut w)
+    let opt=RenderOptions {size:40,spp:3,workers:1}
+    provide {std.tasks.PoolTasks} {
+        let a=cinema7(w,opt,52,16.0,0.06)?
+        let info=ppm_layout(a.data.view_of())?
+        assert info.width==52 && info.height==40 && a.samples==52*40*3 && a.finite
+        opt.workers=4
+        let b=cinema7(w,opt,52,16.0,0.06)?
+        let same=compare_ppm(a.data.view_of(),b.data.view_of())?
+        assert same.changed_pixels==0
+        let c=cinema7(w,opt,52,75.0,-0.35)?
+        let focus=compare_ppm(b.data.view_of(),c.data.view_of())?
+        assert focus.changed_pixels>250
+        w.objects[0].look.parts[4]=Coat6 {rgb:0x156aba,amount:1.0}
+        let d=cinema7(w,opt,52,16.0,0.06)?
+        let dye=compare_ppm(b.data.view_of(),d.data.view_of())?
+        assert dye.changed_pixels>130
+    }
+}
+
+test "cinema7 amber iris follows the head pivot and textile bumps follow pose" {
+    let pupil=face_origin(vec(-0.46,-1.10,0.011))
+    let iris=face_origin(vec(-0.46,-1.10,-0.052))
+    let a=cornea7(splat(1.0),pupil,1.0,1.0)
+    let b=cornea7(splat(1.0),iris,1.0,1.0)
+    let c=cornea7(splat(1.0),head_point6(iris,1.15,1.0),1.15,1.0)
+    assert a.color.x<0.01 && b.color.x>0.20 && b.color.x>b.color.z
+    assert length(sub(b.color,c.color))<0.001
+    let x=V {x:1.0}
+    let y=V {y:1.0}
+    let z=V {z:1.0}
+    let gradient=vec(0.30,0.04,0.26)
+    assert length(sub(bump7(x,y,y,z,gradient),vec(0.0,0.30,0.04)))<0.00001
+}

@@ -1,0 +1,908 @@
+namespace plasma
+
+// =============================================================================
+// Plasma 1.0 ThreadFit XPBD Cloth Simulation Engine (100% Pure Blood + AVX2 SIMD)
+// Ported from ThreadFit/ (`solver.blood`, `contacts.blood`, `materials.blood`, `math_simd.blood`):
+//   - Physical fabric database (`gauze`, `silk`, `cotton`, `linen`, `denim`, `wool`)
+//   - 8-Wide AVX2 Disjoint XPBD Batch Constraint Solver (`intro_tf_eight_solve`)
+//   - Exact 3-band cubic B-spline aerodynamic Breeze gust spectrum (`intro_tf_breeze_gust`)
+//   - Exact swept capsule body collision + Coulomb friction (`intro_tf_collide_capsule`)
+//   - Deterministic multi-substep garment helpers for parallel frame rendering:
+//       * `intro_threadfit_sim_suit`           (blazer coattails, lapels, wide baggy trousers)
+//       * `intro_threadfit_sim_tie`            (65 gsm silk necktie over chest capsule)
+//       * `intro_threadfit_sim_hanging_blazer` (510 gsm wool blazer hanging on filing cabinet)
+// =============================================================================
+
+const INTRO_TF_GAUZE: u64 = 0
+const INTRO_TF_SILK: u64 = 1
+const INTRO_TF_COTTON: u64 = 2
+const INTRO_TF_LINEN: u64 = 3
+const INTRO_TF_DENIM: u64 = 4
+const INTRO_TF_WOOL: u64 = 5
+
+// 48 bytes (<= 64B Copy struct limit) — exact physical parameters from ThreadFit/materials.blood
+@derive(Copy)
+struct IntroTfFabric {
+    id: u32 = 5,
+    rho: f32 = 0.51,
+    air: f32 = 0.22,
+    tangent: f32 = 0.085,
+    return_k: f32 = 45.0,
+    damping: f32 = 8.6,
+    friction: f32 = 0.35,
+    preload: f32 = 3.1,
+    warp: f32 = 0.011,
+    weft: f32 = 0.019,
+    shear: f32 = 0.045,
+    bend: f32 = 0.032
+}
+
+// 32 bytes Copy struct
+@derive(Copy)
+struct IntroTfCapsule {
+    a: V = V {},
+    ra: f32 = 0.0,
+    b: V = V {},
+    rb: f32 = 0.0
+}
+
+// 32 bytes Copy struct
+@derive(Copy)
+struct IntroTfSpring {
+    i: i32 = 0,
+    j: i32 = 0,
+    alpha: f32 = 0.0,
+    scale: f32 = 0.0,
+    w1: f32 = 0.0,
+    w2: f32 = 0.0,
+    rest_l: f32 = 0.0,
+    lambda: f32 = 0.0
+}
+
+priv struct TfTriple8 {
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>
+}
+
+priv struct TfEightBatch {
+    i: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    j: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    alpha: simd<f32, 8>,
+    scale: simd<f32, 8>,
+    w1: simd<f32, 8>,
+    w2: simd<f32, 8>,
+    rest_l: simd<f32, 8>,
+    lambda: simd<f32, 8>
+}
+
+fn intro_tf_fabric(id: u64) -> IntroTfFabric {
+    if id == INTRO_TF_GAUZE {
+        return IntroTfFabric { id: 0, rho: 0.018, air: 0.23, tangent: 0.036, return_k: 4.5, damping: 8.8, friction: 0.12, preload: 0.2, warp: 0.015, weft: 0.025, shear: 0.072, bend: 0.14 }
+    }
+    if id == INTRO_TF_SILK {
+        return IntroTfFabric { id: 1, rho: 0.065, air: 0.33, tangent: 0.038, return_k: 12.0, damping: 5.0, friction: 0.11, preload: 0.65, warp: 0.017, weft: 0.029, shear: 0.105, bend: 0.28 }
+    }
+    if id == INTRO_TF_COTTON {
+        return IntroTfFabric { id: 2, rho: 0.115, air: 0.29, tangent: 0.050, return_k: 16.0, damping: 5.8, friction: 0.16, preload: 1.0, warp: 0.0225, weft: 0.039, shear: 0.12, bend: 0.182 }
+    }
+    if id == INTRO_TF_LINEN {
+        return IntroTfFabric { id: 3, rho: 0.155, air: 0.26, tangent: 0.060, return_k: 21.0, damping: 6.2, friction: 0.20, preload: 1.35, warp: 0.019, weft: 0.033, shear: 0.088, bend: 0.115 }
+    }
+    if id == INTRO_TF_DENIM {
+        return IntroTfFabric { id: 4, rho: 0.340, air: 0.24, tangent: 0.072, return_k: 34.0, damping: 7.4, friction: 0.29, preload: 2.3, warp: 0.014, weft: 0.024, shear: 0.060, bend: 0.052 }
+    }
+    // Default INTRO_TF_WOOL (510 gsm tailored worsted suit wool)
+    IntroTfFabric { id: 5, rho: 0.510, air: 0.22, tangent: 0.085, return_k: 45.0, damping: 8.6, friction: 0.35, preload: 3.1, warp: 0.011, weft: 0.019, shear: 0.045, bend: 0.032 }
+}
+
+// -----------------------------------------------------------------------------
+// Exact ThreadFit 3-Band Cubic B-Spline Turbulent Breeze Gust Sampler (Breeze.inl)
+// -----------------------------------------------------------------------------
+
+@overflow(wrap)
+@inline(always)
+priv fn tf_breeze_val(key_in: u32) -> f32 {
+    let k1 = (key_in ^ (key_in >> 16)) * 0x7feb352du32
+    let k2 = (k1 ^ (k1 >> 15)) * 0x846ca68bu32
+    let k3 = k2 ^ (k2 >> 16)
+    ((k3 >> 8).to_f32() * (2.0 / 16777216.0) - 1.0) * 1.73205081
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn tf_breeze_band(x: f32, key: u32) -> f32 {
+    let ax = if x < 0.0 { 0.0f32 } else { x }
+    let k = ax.to_u32()
+    let s = ax - k.to_f32()
+    let t = 1.0 - s
+    let a = t * t * t
+    let b = s * s * s
+    let f = a * tf_breeze_val(key + k) +
+            (4.0 - 6.0 * s * s + 3.0 * b) * tf_breeze_val(key + k + 1) +
+            (4.0 - 6.0 * t * t + 3.0 * a) * tf_breeze_val(key + k + 2) +
+            b * tf_breeze_val(key + k + 3)
+    f * 0.24075
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn tf_breeze_air(travel: f32, key: u32) -> f32 {
+    0.805 * tf_breeze_band(travel * 0.58, key) +
+    0.515 * tf_breeze_band(travel * 1.82, key + 0x06cfa2a1u32) +
+    0.293 * tf_breeze_band(travel * 5.36, key + 0x71738b89u32)
+}
+
+@overflow(wrap)
+fn intro_tf_breeze_gust(base_wind: V, time: f32, intensity: f32, seed: u32) -> V {
+    let u = (dot(base_wind, base_wind) + 1.0e-12).sqrt()
+    if u < 1.0e-5 || intensity <= 0.0 { return base_wind }
+    let inten = lo(hi(intensity, 0.0), 0.45)
+    let dist = hi(0.0, time) * u
+    let along = lo(hi(tf_breeze_air(dist, seed), -2.1), 2.1)
+    let lat = lo(hi(tf_breeze_air(dist, seed + 0x34398aa1u32), -2.2), 2.2)
+    let up = lo(hi(tf_breeze_air(dist, seed + 0x5d935925u32), -2.2), 2.2)
+    let mean = hi(0.1, 1.0 + inten * along)
+    let cw = 0.68 * inten * lat
+    let dir = vec(base_wind.x - cw * base_wind.y, base_wind.y + cw * base_wind.x, base_wind.z + 0.32 * u * inten * up)
+    let dlen = (dot(dir, dir) + 1.0e-12).sqrt()
+    scale(dir, lo(18.0, u * mean) / dlen)
+}
+
+// -----------------------------------------------------------------------------
+// Exact ThreadFit Capsule Body Collision + Coulomb Friction (Flow.cpp / Contacts)
+// -----------------------------------------------------------------------------
+
+@inline(always)
+priv fn tf_cap_axis_t(c: IntroTfCapsule, p: V) -> f32 {
+    let ab = sub(c.b, c.a)
+    let len2 = dot(ab, ab)
+    if len2 > 1.0e-9 { sat(dot(sub(p, c.a), ab) / len2) } else { 0.0 }
+}
+
+@inline(always)
+priv fn tf_v_cap(a: V, lim: f32) -> V {
+    let s = dot(a, a)
+    if s > lim * lim && lim > 0.0 { scale(a, lim / s.sqrt()) } else { a }
+}
+
+fn intro_tf_collide_capsule(mut x: V, prev: V, cap: IntroTfCapsule, pad: f32, friction: f32) -> bool {
+    let u = tf_cap_axis_t(cap, x)
+    let ctr = mix(cap.a, cap.b, u)
+    let r = mixf(cap.ra, cap.rb, u) + pad
+    let v = sub(x, ctr)
+    let d2 = dot(v, v)
+    if d2 >= r * r { return false }
+    let d = (d2 + 1.0e-18).sqrt()
+    let prev_v = sub(prev, ctr)
+    let n = if d2 > 1.0e-12 { scale(v, 1.0 / d) }
+            else if dot(prev_v, prev_v) > 1.0e-12 { unit(prev_v) }
+            else { vec(0.0, -1.0, 0.0) }
+    let depth = hi(0.0, r - d)
+    let motion = sub(x, prev)
+    let slip = sub(motion, scale(n, dot(motion, n)))
+    x = sub(add(ctr, scale(n, r)), tf_v_cap(slip, depth * friction * 0.42))
+    true
+}
+
+// Build tight anatomical Z-up body collision capsules directly from any posed Guap `Pose`!
+fn intro_tf_pose_capsules(pose: Pose) -> Vec<IntroTfCapsule> {
+    let caps: Vec<IntroTfCapsule> = Vec.with_capacity(11)
+    let p_hips = bone_at(pose, HIPS).pos
+    let p_sp = bone_at(pose, SPINE).pos
+    let p_ch = bone_at(pose, CHEST).pos
+    let p_nk = bone_at(pose, NECK).pos
+    // Torso core + pelvis capsules (slightly inset from 90s boxy suit so outer coat drapes cleanly with zero pierce!)
+    caps.push(IntroTfCapsule { a: add(p_hips, vec(0.0, 0.01, -0.04)), ra: 0.140, b: p_sp, rb: 0.135 })
+    caps.push(IntroTfCapsule { a: p_sp, ra: 0.138, b: add(p_ch, vec(0.0, 0.005, 0.14)), rb: 0.148 })
+    caps.push(IntroTfCapsule { a: p_ch, ra: 0.125, b: p_nk, rb: 0.068 })
+    // Legs (right & left thigh + shin capsules so coattails & wide trousers NEVER clip knees/thighs!)
+    for side in 0u32..2u32 {
+        let loff = side * 4
+        let th = bone_at(pose, THIGH_R + loff).pos
+        let sh = bone_at(pose, SHIN_R + loff).pos
+        let ft = bone_at(pose, FOOT_R + loff).pos
+        caps.push(IntroTfCapsule { a: th, ra: 0.082, b: sh, rb: 0.064 })
+        caps.push(IntroTfCapsule { a: sh, ra: 0.062, b: ft, rb: 0.046 })
+    }
+    // Arms (upper + forearm)
+    for side in 0u32..2u32 {
+        let aoff = side * 8
+        let up = bone_at(pose, UPPER_R + aoff).pos
+        let fr = bone_at(pose, FORE_R + aoff).pos
+        let hd = bone_at(pose, HAND_R + aoff).pos
+        caps.push(IntroTfCapsule { a: up, ra: 0.052, b: fr, rb: 0.042 })
+        caps.push(IntroTfCapsule { a: fr, ra: 0.040, b: hd, rb: 0.032 })
+    }
+    move caps
+}
+
+// -----------------------------------------------------------------------------
+// AVX2 8-Wide Disjoint XPBD Batch Solver (exact port of ThreadFit `Project8`/`eight_solve`)
+// -----------------------------------------------------------------------------
+
+@inline(always)
+priv fn tf_splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn tf_gather8(pts: [V], idx: [i32; 8]) -> TfTriple8 {
+    let p0 = pts[idx[0].to_u64()]; let p1 = pts[idx[1].to_u64()]
+    let p2 = pts[idx[2].to_u64()]; let p3 = pts[idx[3].to_u64()]
+    let p4 = pts[idx[4].to_u64()]; let p5 = pts[idx[5].to_u64()]
+    let p6 = pts[idx[6].to_u64()]; let p7 = pts[idx[7].to_u64()]
+    let xs: [f32; 8] = [p0.x, p1.x, p2.x, p3.x, p4.x, p5.x, p6.x, p7.x]
+    let ys: [f32; 8] = [p0.y, p1.y, p2.y, p3.y, p4.y, p5.y, p6.y, p7.y]
+    let zs: [f32; 8] = [p0.z, p1.z, p2.z, p3.z, p4.z, p5.z, p6.z, p7.z]
+    TfTriple8 {
+        x: std.simd.f32x8.load_slice(xs, 0),
+        y: std.simd.f32x8.load_slice(ys, 0),
+        z: std.simd.f32x8.load_slice(zs, 0)
+    }
+}
+
+@inline(always)
+priv fn tf_scatter8(mut pts: [V], idx: [i32; 8], v: TfTriple8) {
+    let xs: [f32; 8] = [0.0; 8]
+    let ys: [f32; 8] = [0.0; 8]
+    let zs: [f32; 8] = [0.0; 8]
+    std.simd.f32x8.store_slice(v.x, mut xs, 0)
+    std.simd.f32x8.store_slice(v.y, mut ys, 0)
+    std.simd.f32x8.store_slice(v.z, mut zs, 0)
+    pts[idx[0].to_u64()] = vec(xs[0], ys[0], zs[0])
+    pts[idx[1].to_u64()] = vec(xs[1], ys[1], zs[1])
+    pts[idx[2].to_u64()] = vec(xs[2], ys[2], zs[2])
+    pts[idx[3].to_u64()] = vec(xs[3], ys[3], zs[3])
+    pts[idx[4].to_u64()] = vec(xs[4], ys[4], zs[4])
+    pts[idx[5].to_u64()] = vec(xs[5], ys[5], zs[5])
+    pts[idx[6].to_u64()] = vec(xs[6], ys[6], zs[6])
+    pts[idx[7].to_u64()] = vec(xs[7], ys[7], zs[7])
+}
+
+@inline(always)
+priv fn tf_eight_solve(mut b: TfEightBatch, mut x: [V]) {
+    let pa = tf_gather8(x, b.i)
+    let pb = tf_gather8(x, b.j)
+    let dx = pb.x - pa.x; let dy = pb.y - pa.y; let dz = pb.z - pa.z
+    let r2 = (dx * dx + dy * dy) + dz * dz
+    let len = std.simd.f32x8.sqrt(r2 + tf_splat8(1.0e-18))
+    let step = ((b.rest_l - len) - b.alpha * b.lambda) * b.scale
+    b.lambda = b.lambda + step
+    let s_l = step / len
+    let vx = dx * s_l; let vy = dy * s_l; let vz = dz * s_l
+    tf_scatter8(mut x, b.i, TfTriple8 { x: pa.x - vx * b.w1, y: pa.y - vy * b.w1, z: pa.z - vz * b.w1 })
+    tf_scatter8(mut x, b.j, TfTriple8 { x: pb.x + vx * b.w2, y: pb.y + vy * b.w2, z: pb.z + vz * b.w2 })
+}
+
+@inline(always)
+priv fn tf_spring_solve_scalar(mut e: IntroTfSpring, mut x: [V]) {
+    let ia = e.i.to_u64(); let ib = e.j.to_u64()
+    let a = x[ia]; let b = x[ib]
+    let d = sub(b, a)
+    let len = (dot(d, d) + 1.0e-18).sqrt()
+    let dl = (e.rest_l - len - e.alpha * e.lambda) * e.scale
+    e.lambda += dl
+    let v = scale(d, dl / len)
+    x[ia] = sub(a, scale(v, e.w1))
+    x[ib] = add(b, scale(v, e.w2))
+}
+
+// Pack non-overlapping springs greedily into 8-wide AVX2 disjoint batches + scalar tail!
+priv fn tf_pack_batches(n: u64, springs: [IntroTfSpring]) -> (Vec<TfEightBatch>, Vec<IntroTfSpring>) {
+    let batches: Vec<TfEightBatch> = Vec.with_capacity(springs.len() / 8 + 1)
+    let tail: Vec<IntroTfSpring> = Vec.with_capacity(64)
+    let used = Vec.filled(n, 0u32)
+    let stamp = 1u32
+    let bi: [i32; 8] = [0; 8]; let bj: [i32; 8] = [0; 8]
+    let ba: [f32; 8] = [0.0; 8]; let bs: [f32; 8] = [0.0; 8]
+    let bw1: [f32; 8] = [0.0; 8]; let bw2: [f32; 8] = [0.0; 8]
+    let bl: [f32; 8] = [0.0; 8]
+    let cnt = 0u64
+
+    for sp in springs {
+        let ia = sp.i.to_u64(); let ib = sp.j.to_u64()
+        if used[ia] == stamp || used[ib] == stamp {
+            tail.push(sp)
+            continue
+        }
+        used.items.set(ia, stamp)
+        used.items.set(ib, stamp)
+        bi[cnt] = sp.i; bj[cnt] = sp.j
+        ba[cnt] = sp.alpha; bs[cnt] = sp.scale
+        bw1[cnt] = sp.w1; bw2[cnt] = sp.w2
+        bl[cnt] = sp.rest_l
+        cnt += 1
+        if cnt == 8 {
+            batches.push(TfEightBatch {
+                i: bi, j: bj,
+                alpha: std.simd.f32x8.load_slice(ba, 0),
+                scale: std.simd.f32x8.load_slice(bs, 0),
+                w1: std.simd.f32x8.load_slice(bw1, 0),
+                w2: std.simd.f32x8.load_slice(bw2, 0),
+                rest_l: std.simd.f32x8.load_slice(bl, 0),
+                lambda: tf_splat8(0.0)
+            })
+            cnt = 0
+            stamp += 1
+        }
+    }
+    for k in 0u64..cnt {
+        tail.push(IntroTfSpring {
+            i: bi[k], j: bj[k], alpha: ba[k], scale: bs[k],
+            w1: bw1[k], w2: bw2[k], rest_l: bl[k], lambda: 0.0
+        })
+    }
+    (move batches, move tail)
+}
+
+// Core deterministic multi-substep ThreadFit XPBD grid cloth solver!
+// Solves structural warp/weft + diagonal shear + 2-hop bend springs via 8-wide AVX2 XPBD,
+// ThreadFit aerodynamic wind pressure + tangential drag, gravity, inertia, soft return_k tether,
+// and swept body-capsule collision + optional wall plane clamp!
+priv fn tf_push_spring(
+    ia: u64, ib: u64, comp: f32, inv_h2: f32,
+    invm: [f32], base_pos: [V], mut dst_sp: Vec<IntroTfSpring>
+) {
+    let w1 = invm[ia]; let w2 = invm[ib]
+    if w1 + w2 <= 0.0 { return }
+    let d = sub(base_pos[ib], base_pos[ia])
+    let rl = (dot(d, d) + 1.0e-16).sqrt()
+    let al = comp * inv_h2
+    dst_sp.push(IntroTfSpring {
+        i: ia.to_i32(), j: ib.to_i32(), alpha: al, scale: 1.0 / (al + w1 + w2),
+        w1, w2, rest_l: rl, lambda: 0.0
+    })
+}
+
+priv fn tf_sim_grid_cloth(
+    mut pos: Vec<V>,
+    base_pos: [V],
+    invm: [f32],
+    mobility: [f32],
+    cols: u64,
+    rows: u64,
+    looped: bool,
+    fab: IntroTfFabric,
+    grav: V,
+    wind: V,
+    inertia: V,
+    caps: [IntroTfCapsule],
+    cap_pad: f32,
+    tether_max: f32,
+    substeps: u32,
+    dt: f32
+) {
+    let n = cols * rows
+    if n < 4 || pos.len() < n { return }
+    let inv_h2 = 1.0 / (dt * dt)
+
+    // 1. Build Warp, Weft, Diagonal Shear & 2-Hop Bend XPBD constraints directly from grid!
+    let springs: Vec<IntroTfSpring> = Vec.with_capacity(n * 5)
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            let idx = r * cols + c
+            // Structural weft (u)
+            if c + 1 < cols { tf_push_spring(idx, idx + 1, fab.weft * 0.0012, inv_h2, invm, base_pos, mut springs) }
+            // Structural warp (v)
+            if r + 1 < rows { tf_push_spring(idx, idx + cols, fab.warp * 0.0012, inv_h2, invm, base_pos, mut springs) }
+            // Diagonal shear
+            if c + 1 < cols && r + 1 < rows {
+                tf_push_spring(idx, idx + cols + 1, fab.shear * 0.0025, inv_h2, invm, base_pos, mut springs)
+                tf_push_spring(idx + 1, idx + cols, fab.shear * 0.0025, inv_h2, invm, base_pos, mut springs)
+            }
+            // 2-hop bend resistance (preserves natural anime fabric creases!)
+            if r + 2 < rows { tf_push_spring(idx, idx + cols * 2, fab.bend * 0.008, inv_h2, invm, base_pos, mut springs) }
+            if c + 2 < cols { tf_push_spring(idx, idx + 2, fab.bend * 0.008, inv_h2, invm, base_pos, mut springs) }
+        }
+    }
+    let (batches, tail) = tf_pack_batches(n, springs.view_of())
+
+    let vel: Vec<V> = Vec.filled(n, V {})
+    let prev: Vec<V> = Vec.filled(n, V {})
+    let inv_dt = 1.0 / dt
+    let damp_f = 1.0 / (1.0 + fab.damping * dt)
+    let aero_k = (0.5 * 1.20 * fab.air) / hi(0.015, fab.rho)
+    let wind_sp = (dot(wind, wind) + 1.0e-12).sqrt()
+    let wind_div = 0.7 + 0.25 * wind_sp
+
+    // 2. Multi-substep ThreadFit XPBD loop
+    for _step in 0u32..substeps {
+        for i in 0u64..n { prev.items.set(i, pos[i]) }
+
+        // A. Forces (gravity + ThreadFit aerodynamic wind pressure/tangent + pose inertia + return_k!)
+        for r in 0u64..rows {
+            let ru = if r > 0 { r - 1 } else { r }
+            let rd = if r + 1 < rows { r + 1 } else { r }
+            for c in 0u64..cols {
+                let i = r * cols + c
+                if invm[i] <= 0.0 { continue }
+                let cl = if c > 0 { c - 1 } else if looped && cols > 2 { cols - 2 } else { c }
+                let cr = if c + 1 < cols { c + 1 } else if looped && cols > 2 { 1 } else { c }
+                let du = sub(pos[r * cols + cr], pos[r * cols + cl])
+                let dv = sub(pos[rd * cols + c], pos[ru * cols + c])
+                let n_raw = cross(du, dv)
+                let nl2 = dot(n_raw, n_raw)
+                let nrm = if nl2 > 1.0e-14 { scale(n_raw, 1.0 / nl2.sqrt()) } else { vec(0.0, -1.0, 0.0) }
+
+                let vi = vel[i]
+                let rel = sub(wind, vi)
+                let sn = dot(rel, nrm)
+                let tang = sub(rel, scale(nrm, sn))
+                let rn = (dot(rel, rel) + 1.0e-16).sqrt()
+                let k_inc = absf(sn) + (rn - absf(sn)) * 0.35
+                let t_len = (dot(tang, tang) + 1.0e-16).sqrt()
+                let lee_w = sat(0.5 + 0.5 * dot(wind, nrm) / wind_div)
+                let aero_f = scale(add(scale(nrm, 1.06 * sn * k_inc), scale(tang, fab.tangent * t_len)), aero_k * (0.72 + 0.28 * lee_w))
+
+                let delta = sub(pos[i], base_pos[i])
+                let mob = mobility[i]
+                let acc = add(
+                    add(scale(grav, mob), scale(inertia, mob)),
+                    sub(tf_v_cap(scale(aero_f, mob), 42.0), scale(delta, fab.return_k * (1.25 - 0.85 * mob)))
+                )
+                let v_next = tf_v_cap(scale(add(vi, scale(acc, dt)), damp_f), 4.5)
+                pos.items.set(i, add(pos[i], scale(v_next, dt)))
+            }
+        }
+
+        // B. Reset XPBD lambdas & run 2 Gauss-Seidel passes (forward + backward) via AVX2 8-wide SIMD!
+        for k in 0u64..batches.len() {
+            let b = batches[k]; b.lambda = tf_splat8(0.0); batches.items.set(k, b)
+        }
+        for k in 0u64..tail.len() {
+            let e = tail[k]; e.lambda = 0.0; tail.items.set(k, e)
+        }
+        for pass in 0u32..2u32 {
+            let nb = batches.len()
+            for bi in 0u64..nb {
+                let k = if pass == 0 { bi } else { nb - 1 - bi }
+                let b = batches[k]
+                tf_eight_solve(mut b, mut pos.items.slice_mut(0, n))
+                batches.items.set(k, b)
+            }
+            let nt = tail.len()
+            for ti in 0u64..nt {
+                let k = if pass == 0 { ti } else { nt - 1 - ti }
+                let e = tail[k]
+                tf_spring_solve_scalar(mut e, mut pos.items.slice_mut(0, n))
+                tail.items.set(k, e)
+            }
+            // C. Swept Body-Capsule Collision & Tether Clamp
+            for i in 0u64..n {
+                if invm[i] <= 0.0 { continue }
+                let xi = pos[i]
+                for cap in caps {
+                    let _ = intro_tf_collide_capsule(mut xi, prev[i], cap, cap_pad, fab.friction)
+                }
+                let d_lim = tf_v_cap(sub(xi, base_pos[i]), tether_max * (0.25 + 0.75 * mobility[i]))
+                pos.items.set(i, add(base_pos[i], d_lim))
+            }
+            // Enforce closed seam continuity on looped cylinder panels
+            if looped && cols > 1 {
+                for r in 0u64..rows {
+                    let row = r * cols
+                    pos.items.set(row + cols - 1, pos[row])
+                }
+            }
+        }
+
+        // D. Commit XPBD velocities
+        for i in 0u64..n {
+            if invm[i] <= 0.0 { continue }
+            vel.items.set(i, tf_v_cap(scale(sub(pos[i], prev[i]), inv_dt), 4.5))
+        }
+    }
+}
+
+priv fn tf_recompute_part_normals(mut mesh: Mesh, part: Part) {
+    let cols = part.nu + 1
+    let rows = part.nv + 1
+    let n_pts = mesh.points.len()
+    for r in 0u64..rows {
+        let ru = if r > 0 { r - 1 } else { r }
+        let rd = if r + 1 < rows { r + 1 } else { r }
+        for c in 0u64..cols {
+            let idx = part.start + r * cols + c
+            if idx >= n_pts { break }
+            let cl = if c > 0 { c - 1 } else if part.looped && cols > 2 { cols - 2 } else { c }
+            let cr = if c + 1 < cols { c + 1 } else if part.looped && cols > 2 { 1 } else { c }
+            let i_l = part.start + r * cols + cl
+            let i_r = part.start + r * cols + cr
+            let i_u = part.start + ru * cols + c
+            let i_d = part.start + rd * cols + c
+            if i_r >= n_pts || i_d >= n_pts { continue }
+            let du = sub(mesh.points[i_r].p, mesh.points[i_l].p)
+            let dv = sub(mesh.points[i_d].p, mesh.points[i_u].p)
+            let n = cross(du, dv)
+            if part.flip { n = neg(n) }
+            if dot(n, n) > 1.0e-12 {
+                let v = mesh.points[idx]
+                v.n = unit(n)
+                mesh.points.items.set(idx, v)
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Public Garment Simulation Entrypoints (Stateless & Deterministic per Frame!)
+// -----------------------------------------------------------------------------
+
+// 1. Simulate Blazer Coattails, Lapels & Wide Baggy Pinstripe Trousers on any posed Z-up Guap Mesh!
+//    - Preserves crisp 20.5-deg tailored shoulders & waist anchor while simulating real XPBD
+//      gravity, wind gusts, pose inertia & hip/thigh/shin capsule collision (zero leg pierce!).
+fn intro_threadfit_sim_suit(
+    mut mesh: Mesh,
+    model: Model,
+    pose: Pose,
+    wind_zup: V,
+    inertia_zup: V,
+    time: f32,
+    fabric_id: u64
+) {
+    let fab = intro_tf_fabric(fabric_id)
+    let gust = intro_tf_breeze_gust(wind_zup, time, 0.28, 2743u32)
+    let caps = intro_tf_pose_capsules(pose)
+    let grav_z = vec(0.0, 0.0, -9.81)
+    let n_mesh = mesh.points.len()
+    let n_mod = model.points.len()
+
+    for part in model.parts {
+        if part.mat != MAT_STRIPE { continue }
+        let cols = part.nu + 1
+        let rows = part.nv + 1
+        let count = cols * rows
+        if count < 16 || part.start + count > n_mesh || part.start + count > n_mod { continue }
+
+        // Classify panel in rest Z-up coordinates: skip cuffs/tiny strips; simulate coat hem & trousers!
+        let z_min = 9.0f32; let z_max = -9.0f32; let x_max = 0.0f32
+        for k in 0u64..count {
+            let rp = model.points[part.start + k].p
+            if rp.z < z_min { z_min = rp.z }
+            if rp.z > z_max { z_max = rp.z }
+            if absf(rp.x) > x_max { x_max = absf(rp.x) }
+        }
+        // Blazer torso shell (z ~ 0.81..1.56, wide) or baggy trousers (z < 0.94)
+        let is_coat = z_min > 0.72 && z_max > 1.25 && x_max < 0.30
+        let is_pant = z_min < 0.45 && z_max < 1.05
+        if !is_coat && !is_pant { continue }
+
+        let pos: Vec<V> = Vec.with_capacity(count)
+        let base_pos: Vec<V> = Vec.with_capacity(count)
+        let invm: Vec<f32> = Vec.with_capacity(count)
+        let mobility: Vec<f32> = Vec.with_capacity(count)
+        let any_free = false
+
+        for k in 0u64..count {
+            let idx = part.start + k
+            let p_cur = mesh.points[idx].p
+            let rp = model.points[idx].p
+            pos.push(p_cur)
+            base_pos.push(p_cur)
+            let mob = if is_coat {
+                // Pin upper chest & 20.5-deg shoulders solidly; free draping coattails below waist z=1.18!
+                ease(1.18, 0.82, rp.z)
+            } else {
+                // Pin trouser waistband cleanly; free wide-leg baggy drape & sway from mid-thigh to cuff!
+                ease(0.86, 0.20, rp.z) * (1.0 - 0.35 * ease(0.14, 0.04, rp.z))
+            }
+            if mob > 0.02 {
+                invm.push(1.0)
+                mobility.push(mob)
+                any_free = true
+            } else {
+                invm.push(0.0)
+                mobility.push(0.0)
+            }
+        }
+        if !any_free { continue }
+
+        let tether = if is_coat { 0.105f32 } else { 0.072f32 }
+        let fab_use = if is_coat {
+            IntroTfFabric {
+                id: fab.id, rho: fab.rho * 0.85, air: fab.air * 1.45, tangent: fab.tangent,
+                return_k: fab.return_k * 0.42, damping: fab.damping * 0.85, friction: fab.friction, preload: fab.preload,
+                warp: fab.warp, weft: fab.weft, shear: fab.shear, bend: fab.bend
+            }
+        } else {
+            IntroTfFabric {
+                id: fab.id, rho: fab.rho, air: fab.air * 1.25, tangent: fab.tangent,
+                return_k: fab.return_k * 0.55, damping: fab.damping * 0.90, friction: fab.friction, preload: fab.preload,
+                warp: fab.warp, weft: fab.weft, shear: fab.shear, bend: fab.bend
+            }
+        }
+        tf_sim_grid_cloth(
+            mut pos, base_pos.view_of(), invm.view_of(), mobility.view_of(),
+            cols, rows, part.looped, fab_use, grav_z, gust, inertia_zup,
+            caps.view_of(), 0.011, tether, 11u32, 0.0125
+        )
+        for k in 0u64..count {
+            let idx = part.start + k
+            let v = mesh.points[idx]
+            v.p = pos[k]
+            mesh.points.items.set(idx, v)
+        }
+        tf_recompute_part_normals(mut mesh, part)
+    }
+}
+
+// 2. Simulate Silk Necktie (`MAT_TIE`, 65 gsm `INTRO_TF_SILK`) on any posed Z-up Guap Mesh!
+//    Pinned at collar knot, collides cleanly against posed chest/spine capsules (zero chest clip!).
+fn intro_threadfit_sim_tie(
+    mut mesh: Mesh,
+    model: Model,
+    pose: Pose,
+    wind_zup: V,
+    inertia_zup: V,
+    time: f32
+) {
+    let fab = intro_tf_fabric(INTRO_TF_SILK)
+    let gust = intro_tf_breeze_gust(wind_zup, time, 0.32, 8191u32)
+    let caps = intro_tf_pose_capsules(pose)
+    let grav_z = vec(0.0, 0.0, -9.81)
+    let n_mesh = mesh.points.len()
+    let n_mod = model.points.len()
+
+    for part in model.parts {
+        if part.mat != MAT_TIE { continue }
+        let cols = part.nu + 1
+        let rows = part.nv + 1
+        let count = cols * rows
+        if count < 8 || part.start + count > n_mesh || part.start + count > n_mod { continue }
+
+        let pos: Vec<V> = Vec.with_capacity(count)
+        let base_pos: Vec<V> = Vec.with_capacity(count)
+        let invm: Vec<f32> = Vec.with_capacity(count)
+        let mobility: Vec<f32> = Vec.with_capacity(count)
+        let any_free = false
+
+        for k in 0u64..count {
+            let idx = part.start + k
+            let p_cur = mesh.points[idx].p
+            let rp = model.points[idx].p
+            pos.push(p_cur)
+            base_pos.push(p_cur)
+            let mob = ease(1.44, 1.05, rp.z)
+            if mob > 0.02 {
+                invm.push(1.0)
+                mobility.push(mob)
+                any_free = true
+            } else {
+                invm.push(0.0)
+                mobility.push(0.0)
+            }
+        }
+        if !any_free { continue }
+
+        // Silk tie has softer return_k so it swings dramatically with wind & body acceleration!
+        let silk_tie = IntroTfFabric {
+            id: fab.id, rho: fab.rho, air: fab.air * 1.65, tangent: fab.tangent,
+            return_k: 2.8, damping: fab.damping * 0.85, friction: fab.friction, preload: fab.preload,
+            warp: fab.warp, weft: fab.weft, shear: fab.shear, bend: fab.bend
+        }
+        tf_sim_grid_cloth(
+            mut pos, base_pos.view_of(), invm.view_of(), mobility.view_of(),
+            cols, rows, part.looped, silk_tie, grav_z, gust, inertia_zup,
+            caps.view_of(), 0.014, 0.19, 12u32, 0.0125
+        )
+        for k in 0u64..count {
+            let idx = part.start + k
+            let v = mesh.points[idx]
+            v.p = pos[k]
+            mesh.points.items.set(idx, v)
+        }
+        tf_recompute_part_normals(mut mesh, part)
+    }
+}
+
+// 3. Simulate Couture Tailored Black Wool Blazer hanging on the Filing Cabinet!
+//    Runs real ThreadFit XPBD (`INTRO_TF_WOOL` 510 gsm) pinned along the walnut wishbone hanger,
+//    billowing organically in the hillside breeze and colliding cleanly against the cabinet side wall!
+fn intro_threadfit_sim_hanging_blazer(
+    mut dst: Mesh,
+    cab_o: V,
+    cab_r: Basis,
+    sc: f32,
+    wind_world: V,
+    time: f32
+) {
+    let s = sc
+    // Brass bracket & peg anchored to cabinet right wall
+    intro_box_bev(mut dst, intro_xform(cab_o, cab_r, vec(0.227 * s, 1.258 * s, 0.010 * s)),
+                  vec(0.005 * s, 0.022 * s, 0.014 * s), cab_r, INTRO_MAT_BRASS, 0.0, 0.0, 0.002 * s, INTRO_KIND_WORLD)
+    intro_cyl(mut dst, intro_xform(cab_o, cab_r, vec(0.228 * s, 1.258 * s, 0.010 * s)),
+              intro_xform(cab_o, cab_r, vec(0.278 * s, 1.258 * s, 0.010 * s)), 0.0055 * s, 0.0055 * s, 10, INTRO_MAT_BRASS, 0.0)
+    intro_sphere(mut dst, intro_xform(cab_o, cab_r, vec(0.281 * s, 1.258 * s, 0.010 * s)), 0.008 * s, cab_r, 8, 6, INTRO_MAT_BRASS, 0.0)
+
+    let pivot = intro_xform(cab_o, cab_r, vec(0.264 * s, 1.256 * s, 0.010 * s))
+    let gust_w = intro_tf_breeze_gust(wind_world, time, 0.34, 4129u32)
+    // Transform world wind into cabinet local Y-up frame (`+X` outward from cabinet side wall)
+    let w_loc = vec(dot(gust_w, cab_r.x), dot(gust_w, cab_r.y), dot(gust_w, cab_r.z))
+    let sway_rad = rad(lo(hi(w_loc.z * 0.85 + 1.4 * (time * 1.7 + 0.3).sin(), -6.5), 6.5))
+    let b_rot = compose(cab_r, euler(sway_rad * 0.55, 0.0, sway_rad * 0.25))
+
+    // Walnut hanger & brass hook
+    intro_tube(mut dst, intro_xform(pivot, b_rot, vec(0.0, 0.010 * s, 0.0)),
+               intro_xform(pivot, b_rot, vec(0.016 * s, 0.004 * s, 0.0)),
+               intro_xform(pivot, b_rot, vec(0.016 * s, -0.028 * s, 0.0)),
+               intro_xform(pivot, b_rot, vec(0.028 * s, -0.070 * s, 0.0)), 0.0038 * s, 10, 8, INTRO_MAT_BRASS)
+    intro_tube(mut dst, intro_xform(pivot, b_rot, vec(0.036 * s, -0.104 * s, -0.188 * s)),
+               intro_xform(pivot, b_rot, vec(0.032 * s, -0.052 * s, -0.072 * s)),
+               intro_xform(pivot, b_rot, vec(0.032 * s, -0.052 * s,  0.072 * s)),
+               intro_xform(pivot, b_rot, vec(0.036 * s, -0.104 * s,  0.188 * s)), 0.012 * s, 14, 10, INTRO_MAT_WALNUT)
+
+    // Filing cabinet side-wall collision capsule (local hanger space: cabinet wall at x <= -0.032)
+    let cab_caps: [IntroTfCapsule; 1] = [
+        IntroTfCapsule { a: vec(-0.22, -0.05, 0.0), ra: 0.20, b: vec(-0.22, -0.95, 0.0), rb: 0.20 }
+    ]
+    let fab_base = intro_tf_fabric(INTRO_TF_WOOL)
+    let fab_coat = IntroTfFabric {
+        id: fab_base.id, rho: 0.28, air: 0.42, tangent: fab_base.tangent,
+        return_k: 9.5, damping: 5.4, friction: fab_base.friction, preload: 1.2,
+        warp: fab_base.warp, weft: fab_base.weft, shear: fab_base.shear, bend: fab_base.bend
+    }
+    let grav_y = vec(0.0, -9.81, 0.0)
+
+    // Helper to simulate & emit one ThreadFit XPBD blazer cloth sheet in hanger-local space -> world!
+    let nu = 12u64; let nv = 14u64
+    let cols = nu + 1; let rows = nv + 1
+    let count = cols * rows
+
+    // A. Back + Satin Lining Shell (pinned along curved hanger top row j=0..1)
+    let p_back: Vec<V> = Vec.with_capacity(count)
+    let b_back: Vec<V> = Vec.with_capacity(count)
+    let im_back: Vec<f32> = Vec.with_capacity(count)
+    let mb_back: Vec<f32> = Vec.with_capacity(count)
+    for j in 0u64..rows {
+        let v = j.to_f32() / nv.to_f32()
+        for i in 0u64..cols {
+            let u = i.to_f32() / nu.to_f32() * 2.0 - 1.0
+            let au = absf(u)
+            let z = u * (0.176 - 0.020 * bell((v - 0.56) / 0.24) + 0.010 * smooth(0.68, 1.0, v))
+            let y_top = -0.042 - 0.074 * (au * au)
+            let y = mixf(y_top, -0.665, v)
+            let x = 0.012 + 0.020 * (1.0 - au * au) + 0.009 * (u * 7.5).sin() * smooth(0.18, 0.88, v)
+            let q = vec(x, y, z)
+            p_back.push(q); b_back.push(q)
+            let mob = ease(0.08, 0.94, v)
+            im_back.push(if j <= 1 { 0.0f32 } else { 1.0f32 })
+            mb_back.push(mob)
+        }
+    }
+    tf_sim_grid_cloth(mut p_back, b_back.view_of(), im_back.view_of(), mb_back.view_of(),
+                      cols, rows, false, fab_coat, grav_y, w_loc, V {}, cab_caps, 0.012, 0.14, 10u32, 0.012)
+    let start_b = dst.points.len().to_u32()
+    for k in 0u64..count {
+        let q = p_back[k]
+        let wp = intro_xform(pivot, b_rot, scale(q, s))
+        let _ = intro_vtx(mut dst, wp, vec(1.0, 0.0, 0.0), q, INTRO_MAT_BLAZER_SATIN, 0.0, 0.0)
+    }
+    intro_recompute_grid_normals(mut dst, start_b, cols.to_u32(), rows.to_u32(), false, false)
+    for j in 0u32..nv.to_u32() {
+        for i in 0u32..nu.to_u32() {
+            let a = start_b + j * cols.to_u32() + i
+            quad(mut dst, a, a + 1, a + cols.to_u32() + 1, a + cols.to_u32(), INTRO_KIND_WORLD)
+        }
+    }
+
+    // Rolled Tailored Collar around hanger neck
+    intro_tube(mut dst,
+        intro_xform(pivot, b_rot, vec(0.052 * s, -0.068 * s, -0.072 * s)),
+        intro_xform(pivot, b_rot, vec(0.028 * s, -0.036 * s, -0.048 * s)),
+        intro_xform(pivot, b_rot, vec(0.028 * s, -0.036 * s,  0.048 * s)),
+        intro_xform(pivot, b_rot, vec(0.052 * s, -0.068 * s,  0.072 * s)),
+        0.015 * s, 14, 10, INTRO_MAT_BLAZER)
+
+    // B. Left & Right Front Blazer Quarters + Satin Lapels + Tailored Sleeves (real ThreadFit XPBD!)
+    for side in [-1.0f32, 1.0f32] {
+        let p_q: Vec<V> = Vec.with_capacity(count)
+        let b_q: Vec<V> = Vec.with_capacity(count)
+        let im_q: Vec<f32> = Vec.with_capacity(count)
+        let mb_q: Vec<f32> = Vec.with_capacity(count)
+        for j in 0u64..rows {
+            let v = j.to_f32() / nv.to_f32()
+            for i in 0u64..cols {
+                let u = i.to_f32() / nu.to_f32()
+                // Deep tailored V-neck opening down to button stance (v=0.46), slightly curved cutaway at hem!
+                let z_in = side * (mixf(0.068, 0.008, ease(0.0, 0.46, v)) + 0.024 * smooth(0.84, 1.0, v))
+                let z_out = side * (0.178 - 0.022 * bell((v - 0.56) / 0.24) + 0.010 * smooth(0.68, 1.0, v))
+                let z = mixf(z_in, z_out, u)
+                let y_top = -0.052 - 0.066 * (u * u)
+                let y_bot = -0.665 + 0.028 * (1.0 - u) * (1.0 - u)
+                let y = mixf(y_top, y_bot, v)
+                let x = 0.056 + 0.024 * (u * PI).sin() * (1.0 - 0.28 * v) + 0.009 * ((u * 4.5 + v * 2.4).sin()) * smooth(0.18, 0.92, v)
+                let q = vec(x, y, z)
+                p_q.push(q); b_q.push(q)
+                im_q.push(if j <= 1 { 0.0f32 } else { 1.0f32 })
+                mb_q.push(ease(0.08, 0.96, v))
+            }
+        }
+        tf_sim_grid_cloth(mut p_q, b_q.view_of(), im_q.view_of(), mb_q.view_of(),
+                          cols, rows, false, fab_coat, grav_y, w_loc, V {}, cab_caps, 0.015, 0.16, 11u32, 0.012)
+        let start_q = dst.points.len().to_u32()
+        for k in 0u64..count {
+            let q = p_q[k]
+            let wp = intro_xform(pivot, b_rot, scale(q, s))
+            let _ = intro_vtx(mut dst, wp, vec(1.0, 0.0, 0.0), q, INTRO_MAT_BLAZER, 0.0, 0.0)
+        }
+        intro_recompute_grid_normals(mut dst, start_q, cols.to_u32(), rows.to_u32(), false, side < 0.0)
+        for j in 0u32..nv.to_u32() {
+            for i in 0u32..nu.to_u32() {
+                let a = start_q + j * cols.to_u32() + i
+                if side > 0.0 { quad(mut dst, a, a + 1, a + cols.to_u32() + 1, a + cols.to_u32(), INTRO_KIND_WORLD) }
+                else { quad(mut dst, a, a + cols.to_u32(), a + cols.to_u32() + 1, a + 1, INTRO_KIND_WORLD) }
+            }
+        }
+
+        // Crisp Satin Tailored Notched Lapel Ribbon riding directly on simulated front quarter!
+        let lap_rows = 7u64
+        let start_l = dst.points.len().to_u32()
+        for j in 0u64..lap_rows {
+            let lv = j.to_f32() / (lap_rows - 1).to_f32()
+            let base_in = p_q[j * cols]
+            let lap_w = 0.036 * (0.45 + 0.55 * (lv * PI).sin()) * (1.0 - 0.65 * smooth(0.68, 1.0, lv))
+            let inner_p = add(base_in, vec(0.008, 0.0, 0.0))
+            let outer_p = add(base_in, vec(0.014, 0.008 * (1.0 - lv), side * lap_w))
+            let _ = intro_vtx(mut dst, intro_xform(pivot, b_rot, scale(inner_p, s)),
+                              intro_xform(V {}, b_rot, vec(0.95, 0.08, -side * 0.25)), inner_p, INTRO_MAT_BLAZER_SATIN, 0.0, 0.0)
+            let _ = intro_vtx(mut dst, intro_xform(pivot, b_rot, scale(outer_p, s)),
+                              intro_xform(V {}, b_rot, vec(0.95, 0.12, side * 0.25)), outer_p, INTRO_MAT_BLAZER_SATIN, 0.0, 0.0)
+        }
+        for j in 0u32..(lap_rows - 1).to_u32() {
+            let a = start_l + j * 2
+            if side > 0.0 { quad(mut dst, a, a + 1, a + 3, a + 2, INTRO_KIND_WORLD) }
+            else { quad(mut dst, a, a + 2, a + 3, a + 1, INTRO_KIND_WORLD) }
+        }
+
+        // Horn Suit Buttons on right front stance
+        if side > 0.0 {
+            let b1 = add(p_q[7 * cols + 1], vec(0.011, 0.0, 0.0))
+            let b2 = add(p_q[9 * cols + 1], vec(0.011, 0.0, 0.0))
+            intro_sphere(mut dst, intro_xform(pivot, b_rot, scale(b1, s)), 0.0085 * s, b_rot, 8, 6, INTRO_MAT_PHONE_BLK, 0.0)
+            intro_sphere(mut dst, intro_xform(pivot, b_rot, scale(b2, s)), 0.0085 * s, b_rot, 8, 6, INTRO_MAT_PHONE_BLK, 0.0)
+        }
+
+        // Tailored Hanging Sleeve Tube (smooth domed shoulder cap -> tapered buttoned cuff, ThreadFit XPBD!)
+        let snu = 10u64; let snv = 12u64
+        let scols = snu + 1; let srows = snv + 1
+        let scnt = scols * srows
+        let p_sl: Vec<V> = Vec.with_capacity(scnt)
+        let b_sl: Vec<V> = Vec.with_capacity(scnt)
+        let im_sl: Vec<f32> = Vec.with_capacity(scnt)
+        let mb_sl: Vec<f32> = Vec.with_capacity(scnt)
+        for j in 0u64..srows {
+            let v = j.to_f32() / snv.to_f32()
+            // Smooth rounded shoulder cap pinch at v=0 -> natural drape -> tapered wrist cuff!
+            let cap_round = smooth(0.0, 0.14, v)
+            let r_x = mixf(0.040, 0.030, v) * (0.58 + 0.42 * cap_round)
+            let r_z = mixf(0.044, 0.034, v) * (0.58 + 0.42 * cap_round)
+            let cy = mixf(-0.118, -0.625, v)
+            let cz = side * (0.168 + 0.026 * smooth(0.0, 0.22, v) + 0.010 * (v * PI).sin() - 0.012 * v)
+            let cx = 0.048 + 0.014 * (v * PI).sin()
+            for i in 0u64..scols {
+                let ang = TAU * i.to_f32() / snu.to_f32()
+                let sa = ang.sin()
+                // Raise inner side of sleeve cap smoothly into the sloped shoulder seam!
+                let cap_lift = (1.0 - cap_round) * (0.020 * (1.0 - side * sa))
+                let q = vec(cx + r_x * ang.cos(), cy + cap_lift, cz + r_z * sa)
+                p_sl.push(q); b_sl.push(q)
+                im_sl.push(if j <= 1 { 0.0f32 } else { 1.0f32 })
+                mb_sl.push(ease(0.10, 0.96, v))
+            }
+        }
+        tf_sim_grid_cloth(mut p_sl, b_sl.view_of(), im_sl.view_of(), mb_sl.view_of(),
+                          scols, srows, true, fab_coat, grav_y, w_loc, V {}, cab_caps, 0.014, 0.15, 10u32, 0.012)
+        let start_sl = dst.points.len().to_u32()
+        for k in 0u64..scnt {
+            let q = p_sl[k]
+            let wp = intro_xform(pivot, b_rot, scale(q, s))
+            let _ = intro_vtx(mut dst, wp, vec(1.0, 0.0, 0.0), q, INTRO_MAT_BLAZER, 0.0, 0.0)
+        }
+        intro_recompute_grid_normals(mut dst, start_sl, scols.to_u32(), srows.to_u32(), true, false)
+        for j in 0u32..snv.to_u32() {
+            for i in 0u32..snu.to_u32() {
+                let a = start_sl + j * scols.to_u32() + i
+                quad(mut dst, a, a + 1, a + scols.to_u32() + 1, a + scols.to_u32(), INTRO_KIND_WORLD)
+            }
+        }
+    }
+}

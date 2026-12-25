@@ -1,0 +1,170 @@
+namespace plasma
+
+fn at9(q:[f32],k:u64) -> V {vec(q[k],q[k+1],q[k+2])}
+fn axes9(q:[f32],k:u64) -> Basis {Basis {x:at9(q,k),y:at9(q,k+3),z:at9(q,k+6)}}
+fn cue9(s:Flight9,t:u64) -> [f32] {s.track[t*STRIDE9..(t+1)*STRIDE9]}
+
+// Each block reconstructs only its own vertices. No per-frame mesh file
+// or frame-sized cache of previous character poses is needed.
+fn expand9(s:Flight9,t:u64,patch:Patch9,first:u64,mut dst:[Vertex]) {
+    for j in 0u64..dst.len() {
+        let r=s.rest[first+j]
+        dst[j]=Vertex {p:if patch.xyz.rank.to_u64()>0 {V {}} else {r.p},
+                       local:if patch.rgb.rank.to_u64()>0 {V {}} else {r.c},attr:r.uv}
+    }
+    for m in 0u64..patch.xyz.rank.to_u64() {
+        let a=s.keys[patch.xyz.keys.to_u64()+t*patch.xyz.rank.to_u64()+m]
+        if dot(a,a)==0.0 {continue}
+        let off=patch.xyz.weights.to_u64()+m*patch.count+first-patch.base
+        for j in 0u64..dst.len() {dst[j].p=add(dst[j].p,scale(a,s.weights[off+j]))}
+    }
+    for m in 0u64..patch.rgb.rank.to_u64() {
+        let a=s.keys[patch.rgb.keys.to_u64()+t*patch.rgb.rank.to_u64()+m]
+        if dot(a,a)==0.0 {continue}
+        let off=patch.rgb.weights.to_u64()+m*patch.count+first-patch.base
+        for j in 0u64..dst.len() {dst[j].local=add(dst[j].local,scale(a,s.weights[off+j]))}
+    }
+}
+
+// Eight cross sections of the blade. Integrate in the actor's local
+// frame with a moving knot and a unilateral stop at the shirt surface.
+fn neck9(s:Flight9) -> Vec<V> {
+    let offsets=Vec.filled(MOVIE9*8,V {})
+    if !s.prefs.cloth || !s.prefs.tie {return move offsets}
+    let blade=s.patches[575]
+    let rows=Vec.filled(296,Vertex {})
+    let p=[V {};8]
+    let lag=[V {};8]
+    let prev=[V {};8]
+    for t in 0u64..MOVIE9 {
+        let q=cue9(s,t)
+        expand9(s,t,blade,blade.base,mut rows)
+        let target=[V {};8]
+        for j in 0u64..8 {
+            let a=V {}
+            for k in 0u64..36 {a=add(a,rows[j*37+k].p)}
+            target[j]=over(a,36.0)
+        }
+        if t==0 {p=target;lag=target;prev=target;continue}
+        let speed=s.prefs.wind*(0.12+ease(2.8,6.0,q[0])+q[11]*0.67)
+        for substep in 1u64..6 {
+            let u=substep.to_f32()*0.2
+            let time=(t.to_f32()-1.0+u)/24.0
+            let guide=[V {};8]
+            for j in 0u64..8 {
+                guide[j]=mix(prev[j],target[j],u)
+                if j>=6 {p[j]=guide[j];continue}
+                let vel=scale(sub(p[j],lag[j]),0.93)
+                lag[j]=p[j]
+                let air=(time*14.0-j.to_f32()*0.46).sin()
+                let load=vec(speed*(1.8*air+3.0*rad(q[79]).sin()),-speed*(2.8+1.3*air),-2.2)
+                let acc=add(load,scale(sub(guide[j],p[j]),188.0*s.prefs.stiffness))
+                p[j]=add(add(p[j],vel),over(acc,14400.0))
+            }
+            for it in 0u64..5 {
+                for k in 0u64..6 {
+                    let j=5-k
+                    let d=sub(p[j],p[j+1])
+                    let len=length(sub(guide[j],guide[j+1]))
+                    let correction=scale(unit(d),length(d)-len)
+                    if j==5 {p[j]=sub(p[j],correction)}
+                    else {
+                        p[j]=sub(p[j],scale(correction,0.5))
+                        p[j+1]=add(p[j+1],scale(correction,0.5))
+                    }
+                    let delta=sub(p[j],guide[j])
+                    delta.y=lo(delta.y,0.0)
+                    p[j]=add(guide[j],scale(delta,lo(1.0,0.035/hi(1.0e-7,length(delta)))))
+                }
+            }
+        }
+        for j in 0u64..6 {offsets[t*8+j]=sub(p[j],target[j])}
+        prev=target
+    }
+    move offsets
+}
+fn place9(q:[f32],t:u64,g:u32,raw:V) -> V {
+    let mini=g>=3
+    let start=if g==0 {vec(520.0,0.0,930.0)} else if g==1 {at9(q,34)} else if g==3 {vec(1390.0,0.0,480.0)} else {V {}}
+    let anchor=at9(q,if g==0 {25} else if g==1 {7} else if g==3 {28} else {31})
+    let k=if mini {g.to_u64()-1} else {g.to_u64()}
+    let local=scale(basis_mul(axes9(q,41+9*k),sub(scale(raw,930.0),start)),q[37+k])
+    let w=if mini {q[11]} else {smooth(15.28,15.67,t.to_f32()/24.0)}
+    let near=if mini {1.0+local.y*ease(9.57,11.5,q[0])/3450.0} else {1.0}
+    let point=add(anchor,vec(local.x/near,local.y,local.z/near))
+    if w<=0.0 {return over(point,930.0)}
+    let a=at9(q,1)
+    let p=sub(add(local,anchor),a)
+    let d=hi(0.033,1.0+local.y*q[15]/q[4])
+    over(mix(point,add(a,vec(p.x/d,p.y,p.z/d)),w),930.0)
+}
+fn actors9(s:Flight9,t:u64,offsets:[V],mut points:Vec<Vertex>) needs {std.tasks.Tasks} {
+    let q=cue9(s,t)
+    std.tasks.par_for_chunks_mut<Vertex>(mut points,4096,|band:u64,mut dst:[Vertex]| {
+        let begin=band*4096
+        let j=0u64
+        while j<dst.len() {
+            let id=s.patch[begin+j].to_u64()
+            let p=s.patches[id]
+            let end=if p.base+p.count>begin+dst.len() {dst.len()} else {p.base+p.count-begin}
+            expand9(s,t,p,begin+j,mut dst[j..end])
+            if p.group!=2 {
+                for k in j..end {
+                    let raw=dst[k].p
+                    if id==575 {raw=add(raw,offsets[t*8+(begin+k-p.base)/37])}
+                    dst[k].p=place9(q,t,p.group,raw)
+                }
+            } else {
+                for k in j..end {dst[k].local=mul(dst[k].local,s.prefs.dye)}
+            }
+            j=end
+        }
+    })
+}
+fn normal9(points:[Vertex],k:u64,p:Patch9,t:u64,q:[f32]) -> V {
+    let x=(k-p.base)%p.cols
+    let wrap=(p.flags&1)!=0
+    let left=if x>0 {k-1} else if wrap {k+p.cols-2} else {k}
+    let right=if x+1<p.cols {k+1} else if wrap {k+2-p.cols} else {k}
+    let lower=if k>=p.base+p.cols {k-p.cols} else {k}
+    let upper=if k+p.cols<p.base+p.count {k+p.cols} else {k}
+    let n=unit(cross(sub(points[right].p,points[left].p),sub(points[upper].p,points[lower].p)))
+    if (p.flags&2)!=0 {n=neg(n)}
+    if q[11]>0.0 && p.group!=2 {
+        let a=if p.group>=3 {q[29]} else if p.group==1 {q[8]} else {q[26]}
+        let v=scale(points[k].p,930.0)
+        let factor=q[15]/q[4]
+        let bias=((v.x-q[1])*n.x+(v.z-q[3])*n.z)*factor
+        let w=if p.group>=3 {q[11]} else {smooth(15.28,15.67,t.to_f32()/24.0)}
+        n=unit(vec(n.x,n.y+w*(n.y*(v.y-a)*factor-bias),n.z))
+    }
+    n
+}
+fn screen9(point:V,q:[f32],w:u64,h:u64) -> V {
+    let p=sub(scale(point,930.0),at9(q,1))
+    vec((0.5+(p.x*q[5]+p.z*q[6])/q[4])*w.to_f32(),
+        (0.5+(p.x*q[6]-p.z*q[5])/(q[4]*0.5625))*h.to_f32(),p.y)
+}
+fn project9(points:[Vertex],q:[f32],w:u64,h:u64) -> Vec<V> needs {std.tasks.Tasks} {
+    let xy=Vec.filled(points.len(),V {})
+    std.tasks.par_for_chunks_mut<V>(mut xy,8192,|band:u64,mut out:[V]| {
+        for k in 0u64..out.len() {out[k]=screen9(points[band*8192+k].p,q,w,h)}
+    })
+    move xy
+}
+
+// A seek must give the same collision history as sequential playback.
+// Only the vertices read by guard_silk9 affect those earlier steps.
+fn preroll9(s:Flight9,t:u64,mut points:Vec<Vertex>) {
+    let q=cue9(s,t)
+    for i in 0u64..13 {
+        let guard=guard_span9(i)
+        let start=guard.start+(if i>=4 {424290u64} else {0u64})
+        for k in 0u64..43 {
+            let j=start+guard.count*k/43
+            let patch=s.patches[s.patch[j].to_u64()]
+            expand9(s,t,patch,j,mut points[j..j+1])
+            points[j].p=place9(q,t,patch.group,points[j].p)
+        }
+    }
+}

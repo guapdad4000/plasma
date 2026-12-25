@@ -1,0 +1,127 @@
+namespace plasma
+
+// Sum a moving interval in source coordinates and transpose to make the
+// vertical pass the same operation. Treat the area outside the frame as dark.
+fn smear9(mut out:Vec<f32>,src:[f32],width:u64,height:u64,r:u64) needs {std.tasks.Tasks} {
+    let inv=1.0/(2*r+1).to_f32()
+    std.tasks.par_for_chunks_mut<f32>(mut out,height*24,|band:u64,mut pixels:[f32]| {
+        let first=band*24
+        let n=pixels.len()/height
+        for j in 0u64..n {
+            let row=first+j
+            let total=0.0f32
+            for x in 0u64..r {
+                if x<height {total+=src[row+x*width]}
+            }
+            for x in 0u64..height {
+                if x+r<height {total+=src[row+(x+r)*width]}
+                if x>r {total-=src[row+(x-r-1)*width]}
+                pixels[x+height*j]=hi(0.0,total)*inv
+            }
+        }
+    })
+}
+
+fn aura9(mut rgb:Vec<V>,group:[u8],w:u64,h:u64,strength:f32) needs {std.tasks.Tasks} {
+    if strength<=0.00001 {return}
+    let mask=Vec.filled(w*h,0.0f32)
+    let tmp=Vec.filled(w*h,0.0f32)
+    let found=false
+    for i in 0u64..mask.len() {
+        if group[i]==1 {mask.items.set(i,1.0);found=true}
+    }
+    if !found {return}
+    let radii=[3.0f32,16.0f32,66.0f32]
+    let radiance=[vec(3.95,2.89,0.118),vec(1.35,0.86,0.013),vec(0.51,0.221,0.002)]
+    for k in 0u64..3 {
+        let r=hi(1.0,radii[k]*w.to_f32()/1920.0+0.5).to_u64()
+        for _ in 0u64..2 {
+            smear9(mut tmp,mask,w,h,r)
+            smear9(mut mask,tmp,h,w,r)
+        }
+        let color=scale(radiance[k],strength)
+        std.tasks.par_for_chunks_mut<V>(mut rgb,16384,|band:u64,mut pixels:[V]| {
+            for j in 0u64..pixels.len() {
+                let i=band*16384+j
+                let a=if group[i]==1 {0.36*hi(0.0,1.0-mask[i])} else {mask[i]}
+                pixels[j]=add(pixels[j],scale(color,a))
+            }
+        })
+    }
+}
+fn shell9(q:[f32],v:V) -> V {
+    add(triplet9(q,7),scale(orient9(q,50,v),q[38]))
+}
+fn charge9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],screen:[V]) -> f32 {
+    let t=q[0]
+    let d=f.d
+    let tug=bell((t-7.766)/0.087)
+    let strength=q[10]*(0.87+0.37*bell((t-6.44)/0.18)+0.71*bell((t-7.26)/0.09)+0.82*tug)
+    let yellow=vec(1.0,0.684,0.027)
+    let honey=vec(1.0,0.39,0.008)
+    let lemon=vec(1.0,0.88,0.21)
+    let summon=ease(4.75,5.22,t)*ease(6.97,6.64,t)
+    let handle=fx_stage9(f,q,shell9(q,turn(vec(0.0,0.0,0.3645*930.0*0.58),rad(7.4))))
+    let palm=handle
+    if summon>0.0 {
+        // Reach right palm, 57 by 56 vertices in the imported patch table.
+        if screen.len()>=312855 {
+            let sum=V {}
+            for i in 309663u64..312855 {sum=add(sum,screen[i])}
+            palm=add(over(sum,3192.0),sub(fx_stage9(f,q,V {z: -38.0}),fx_stage9(f,q,V {})))
+        }
+        let u=summon*(0.89+0.11*(t*15.0).cos())
+        let k=f.w/q[4]
+        dab9(mut ops,palm,k*87.0,k*43.0,scale(yellow,0.16*u),true)
+        dab9(mut ops,palm,k*39.0,k*13.0,scale(lemon,0.29*u),true)
+        dab9(mut ops,handle,k*88.0,k*30.0,scale(yellow,0.34*u),true)
+        let ray=sub(handle,palm)
+        let size=hi(1.0,length(mul(ray,vec(1.0,1.0,k))))
+        dab9(mut ops,mix(palm,handle,0.5),size*0.39,k*26.0,scale(yellow,0.071*u),true,ray.y.atan2(ray.x))
+        for j in 0u64..3 {
+            let phase=fract(0.5+(t-5.0)*1.32+j.to_f32()/3.0)
+            let r=(44.0+23.0*(PI*phase).sin())*lo(1.0,size/(k*228.0))
+            let center=mix(handle,palm,phase)
+            let prev=V {}
+            for i in 0u64..73 {
+                let a=TAU*i.to_f32()/72.0
+                let off=scale(vec(a.cos(),a.sin(),0.18*a.sin()+0.06*a.cos()),r)
+                let c=add(center,sub(fx_stage9(f,q,off),fx_stage9(f,q,V {})))
+                let gain=u*sq((PI*phase).sin())*sq(0.51+0.49*(a*2.0+t*8.0+j.to_f32()).cos())
+                if i>0 {
+                    stroke9(mut ops,prev,c,1.37*d,scale(lemon,0.73*gain))
+                    stroke9(mut ops,prev,c,5.0*d,scale(yellow,0.12*gain))
+                }
+                prev=c
+            }
+        }
+        star9(mut ops,handle,scale(lemon,u*(0.43+0.14*(14.0*t).sin())),6.4*d,0.065)
+    }
+    if tug>0.003 {
+        star9(mut ops,handle,scale(lemon,tug),16.0*d,-0.50)
+        dab9(mut ops,handle,55.0*d,36.0*d,scale(yellow,0.7*tug))
+    }
+    let seed=Stream {state:8021}
+    for i in 0u64..238 {
+        let z=seed.rnd()
+        let l=fract(seed.next()+t*(0.42+0.31*z.z))
+        let a=TAU*z.x+(0.6+0.67*z.y)*t
+        let r=156.0+z.y*148.0
+        let p=fx_stage9(f,q,shell9(q,vec(r*a.cos(),r*0.8*a.sin(),-171.0+l*434.0)))
+        let k=(PI*l).sin()*strength*(0.2+0.84*sq((t*5.0+z.y*54.0).sin()))
+        if i<78 {
+            let off=scale(vec(a.cos()*62.0,a.sin()*61.0,(a*2.0).sin()*13.0),(PI*l).sin())
+            p=add(mix(handle,palm,l),sub(fx_stage9(f,q,off),fx_stage9(f,q,V {})))
+            k*=summon
+        }
+        if k<0.01 {continue}
+        let color=scale(mix(honey,lemon,z.y),k)
+        dab9(mut ops,p,0.66+d*z.z*1.48,0.86+d*z.z*3.68,scale(color,1.8),true,0.28*a.cos())
+        dab9(mut ops,p,d*7.0,d*7.0,scale(color,0.206),true)
+    }
+    for i in 0u64..4 {
+        let p=fx_stage9(f,q,shell9(q,vec(if i%2==1 {142.0} else {-142.0},-45.0,if i<2 {139.0} else {-142.0})))
+        star9(mut ops,p,scale(lemon,bell((t-5.81-i.to_f32()*0.292)/0.112)*strength),9.0*d,0.21)
+    }
+    strength
+}

@@ -1,0 +1,146 @@
+namespace plasma
+
+// All transforms below use the orthographic editor view. Positive light
+// depth points toward the key. The 24-bit depth buffer keeps the maximum.
+@derive(Copy)
+struct Sun8 {axes:Basis,radius:f32,range:f32}
+fn sun8(cam:View4,angle:f32) -> Sun8 {
+    let z=if live_mode8(cam) {key8(angle)} else {turn(unit(vec(-0.9,1.01,0.81)),rad(angle))}
+    let x=unit(cross(V {y:1.0},z))
+    let r=hi(0.21,1.32*hi(1.0,cam.width.to_f32()/cam.height.to_f32())/cam.zoom)
+    Sun8 {axes:Basis {x,y:cross(z,x),z},radius:r,range:hi(2.0,r*2.0)}
+}
+fn sun_matrix8(a:Actor4,cam:View4,s:Sun8) -> [f32;16] {
+    let view=raster_axes(cam)
+    let b=rot(a.rotation.x,a.rotation.y,a.rotation.z)
+    let x=scale(raster_dot(b,basis_mul(view,s.axes.x)),a.size/s.radius)
+    let y=scale(raster_dot(b,basis_mul(view,s.axes.y)),a.size/s.radius)
+    let z=scale(raster_dot(b,basis_mul(view,s.axes.z)),a.size/s.range)
+    let o=raster_dot(s.axes,raster_dot(view,sub(a.position,cam.center)))
+    [x.x,y.x,z.x,0.0f32,x.y,y.y,z.y,0.0f32,x.z,y.z,z.z,0.0f32,
+     o.x/s.radius,o.y/s.radius,o.z/s.range,1.0f32]
+}
+
+// Reuse only the parameter-grid index stream. Position data comes from
+// this frame, after skinning, expression targets and cloth deformation.
+// Imported meshes have arbitrary topology and rebuild their indices.
+fn map_indices8(mut stream:Index8,a:Actor4) -> bool needs {Driver8} {
+    let n=a.mesh.faces.len()
+    let key=1+level7(a).to_u64()+4*a.look.cut.to_u64()+16*flag4(a.look.tie_on)+
+            32*flag4(a.look.case_on)+64*flag4(a.look.braids==0.0)
+    let cache=a.source=="pinstripe"
+    if cache && stream.key==key && stream.count==n*3 && stream.points==a.mesh.points.len() {return true}
+    stream.key=0
+    if n==0 || n>6000000 {return false}
+    let ids:Vec<u32> = Vec.with_capacity(n*3)
+    let size=a.mesh.points.len()
+    for f in a.mesh.faces {
+        if f.a.to_u64()>=size || f.b.to_u64()>=size || f.c.to_u64()>=size {return false}
+        ids.push(f.a)
+        ids.push(f.b)
+        ids.push(f.c)
+    }
+    if !upload8(mut stream,ids) {return false}
+    stream.points=size
+    if cache {stream.key=key}
+    true
+}
+fn issue8(mut state:Device8,w:World4,cam:View4) -> bool needs {Driver8,std.tasks.Tasks} {
+    let sun=sun8(cam,w.light)
+    let n=w.objects.len()
+    state.indices.reserve(n)
+    while state.indices.len()<n {state.indices.push(Index8 {})}
+    let last=n
+    for i in 0u64..n {
+        if w.objects[i].visible && w.objects[i].mesh.faces.len()>0 {last=i}
+    }
+    let first=true
+    for i in 0u64..n {
+        let a=w.objects[i]
+        if !a.visible || a.mesh.faces.len()==0 {continue}
+        if !map_indices8(mut state.indices[i],a) {return false}
+        let m=sun_matrix8(a,cam,sun)
+        if !submit8(mut state.positions,a.mesh.points,state.indices[i],m,flag4(first).to_u32()+2*flag4(i==last).to_u32()) {return false}
+        first=false
+        state.draws+=1
+    }
+    !first
+}
+
+// A small percentage-closer filter. Ramp into contact instead of a
+// binary depth threshold to avoid visible banding on moving cheeks.
+@inline(always)
+fn blocker8(d:f32,t:f32,scale_z:f32) -> f32 {sat((d-t)*scale_z)}
+@inline(always)
+fn in_shadow8(map:[f32],p:V,s:Sun8) -> f32 {
+    let t=0.5*MAP8.to_f32()/s.radius
+    let x=dot(s.axes.x,p)*t+0.5*MAP8.to_f32()
+    let y=dot(s.axes.y,p)*t+0.5*MAP8.to_f32()
+    if x<2.0 || y<2.0 || x>=MAP8.to_f32()-2.0 || y>=MAP8.to_f32()-2.0 {return 0.0}
+    let x0=(x-0.5).to_u64()
+    let y0=(y-0.5).to_u64()
+    let index=y0*MAP8+x0
+    let fx=x-0.5-x0.to_f32()
+    let fy=y-0.5-y0.to_f32()
+    let q=(dot(s.axes.z,p)+s.range+1.4/t)/(2.0*s.range)
+    let f=s.range*t*0.62
+    let a=blocker8(map[index],q,f)
+    let b=blocker8(map[index+1],q,f)
+    let c=blocker8(map[index+MAP8],q,f)
+    let d=blocker8(map[index+MAP8+1],q,f)
+    let top=a+(b-a)*fx
+    top+((c+(d-c)*fx)-top)*fy
+}
+
+// Portable fallback for displays without hardware. March from the
+// receiver toward the light in the existing view-space depth field.
+@inline(always)
+fn contact8(z:[f32],i:u64,x:u64,y:u64,cam:View4,key:V,pitch:f32) -> f32 {
+    let result=0.0f32
+    for k in 0u64..6u64 {
+        let step=2.0+k.to_f32()*(2.0+0.51*k.to_f32())
+        let u=x.to_f32()+0.5+key.x*step
+        let v=y.to_f32()+0.5-key.y*step
+        if u<0.0 || u>=cam.width.to_f32() || v<0.0 || v>=cam.height.to_f32() {break}
+        let gap=(z[v.to_u64()*cam.width+u.to_u64()]-z[i])*pitch-key.z*step
+        result=hi(result,sat((gap-1.1)*0.28)*sat(1.6-gap*0.008)*(1.0-0.10*k.to_f32()))
+    }
+    result
+}
+fn shadow8(mut pixels:Vec<u32>,depth:[f32],ids:[u32],map:[f32],cam:View4,light:f32)
+    needs {std.tasks.Tasks} {
+    let width=cam.width
+    let height=cam.height
+    if width==0 || height==0 || pixels.len()!=width*height || depth.len()!=pixels.len() || ids.len()!=pixels.len() {return}
+    let gpu=map.len()==MAP8*MAP8
+    let s=sun8(cam,light)
+    let b=raster_axes(cam)
+    let offset=raster_offset(cam)
+    let pitch=raster_scale(cam)
+    let inv=1.0/pitch
+    let floor=gpu && b.z.z>0.014 && cam.center.z<1.55/cam.zoom
+    std.tasks.par_for_chunks_mut<u32>(mut pixels,width*16,|band:u64,mut stripe:[u32]| {
+        let start=band*width*16
+        let rows=stripe.len()/width
+        let first=start/width
+        for r in 0u64..rows {
+            let y=((first+r).to_f32()+0.5-offset.y)*(-inv)
+            let z0=if floor {(-cam.center.z-y*b.y.z)/b.z.z} else {2.0*s.radius}
+            let ground=floor && absf(z0)<s.radius
+            let j=r*width
+            for x in 0u64..width {
+                let i=start+j+x
+                let solid=ids[i]!=0
+                if !solid && !ground {continue}
+                let shade=if gpu {
+                    let point=vec((x.to_f32()+0.5-offset.x)*inv,y,if solid {depth[i]} else {z0})
+                    in_shadow8(map,point,s)
+                } else {contact8(depth,i,x,first+r,cam,s.axes.z,pitch)}
+                if shade<=0.0 {continue}
+                let c=stripe[j+x]
+                stripe[j+x]=mix4(c,if solid {0x171024u32} else {0x0a0812u32},
+                    (shade*(if solid {81.0f32} else {120.0f32})).to_u32())
+            }
+        }
+    })
+}

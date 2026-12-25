@@ -1,0 +1,36 @@
+namespace plasma
+
+// Prisma examples/triangle. Missing vertex normals deliberately exercise
+// the geometric normal fallback in the common studio shader.
+fn triangle_mesh() -> Mesh {
+    let mesh = mesh_new()
+    let a = put(mut mesh,Vertex { p:vec(-0.8,-0.65,0.0) })
+    let b = put(mut mesh,Vertex { p:vec(0.8,-0.65,0.0) })
+    let c = put(mut mesh,Vertex { p:vec(0.0,0.75,0.0) })
+    mesh_face(mut mesh,a,b,c,SOLID)
+    mesh
+}
+
+@derive(Copy)
+struct TriangleCoral { tint: V }
+
+impl StudioMaterial for TriangleCoral {
+    fn finish(shader: TriangleCoral, point: Vertex, kind: u32) -> Finish {
+        Finish { base:mul(vec(0.85,0.11,0.06),shader.tint) }
+    }
+}
+
+fn triangle_frame(name: str, opt: RenderOptions, ctl: Controls) -> Encoded
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    if name != "triangle" || !ctl.yaw.is_finite() { fail std.Malformed { at:0 } }
+    let mesh = triangle_mesh()
+    for p in mut mesh.points { p.p = turn(p.p,rad(ctl.yaw)) }
+    if !build(mut mesh) { fail std.Malformed { at:1 } }
+    let scene = StudioShot<TriangleCoral> {
+        mesh: move mesh,
+        studio: Studio { lights:[], ambient:splat(0.7) },
+        material: TriangleCoral { tint:vec(ctl.red,ctl.green,ctl.blue) },
+        background: vec(0.04,0.05,0.08), span: 2.0
+    }
+    integrate_ppm(scene,opt)?
+}

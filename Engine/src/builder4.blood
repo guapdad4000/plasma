@@ -1,0 +1,85 @@
+namespace plasma
+
+// Edit the rest skeleton separately from additive keys. Authoring creates
+// only leaves, so the parent-before-child order survives every operation.
+fn rig_root4(mut a:Actor4) fails {std.Malformed} {
+    if a.angles.len()!=0 || a.path=="" {fail std.Malformed {at:0}}
+    let b=scene_bounds4(a.mesh.points)
+    let root=scale(add(b.hi,b.lo),0.5)
+    root.z=b.lo.z
+    let q=triple4(root)
+    actor_bind4(mut a,"Root - $q")?
+}
+fn rig_extend4(mut a:Actor4,parent:u64) fails {std.Malformed} {
+    let n=a.rig.rest.len()
+    if parent>=n || n>=128 || a.source=="pinstripe" {fail std.Malformed {at:n}}
+    let id=n
+    let name="Joint$id"
+    while a.rig.names.contains(name) {id+=1;name="Joint$id"}
+    let box=scene_bounds4(a.rest)
+    let span=sub(box.hi,box.lo)
+    let offset=hi(0.0001,0.115*hi(span.x,hi(span.y,span.z)))
+    let child=add(a.rig.rest[parent].origin,V {z:offset})
+    if length(child)>1.0e8 || length(sub(child,a.rig.rest[parent].origin))<0.000001 {fail std.Malformed {at:n}}
+    rig4_add(mut a.rig,name,parent.to_u32(),child)
+    a.angles.push(V {})
+    bind_end4(mut a)?
+}
+fn rig_leaf4(a:Actor4,j:u64) -> bool {
+    if j==0 || j>=a.rig.rest.len() || a.source=="pinstripe" || (j<22 && a.rig.kind!=0) {return false}
+    for q in a.rig.rest {if q.parent.to_u64()==j {return false}}
+    true
+}
+fn rig_prune4(mut a:Actor4,j:u64) -> u64 fails {std.Malformed} {
+    if !rig_leaf4(a,j) {fail std.Malformed {at:j}}
+    let target=a.rig.rest[j].parent.to_u64()
+    try {
+        let _=a.rig.rest.remove(j)?
+        let _=a.rig.names.remove(j)?
+        let _=a.angles.remove(j)?
+    } catch {std.NotFound {} => {fail std.Malformed {at:j}}}
+    for q in mut a.rig.rest {
+        if q.parent!=255 && q.parent.to_u64()>j {q.parent-=1}
+    }
+    let count:u64=0
+    for i in 0u64..a.keys.len() {
+        let k=a.keys[i]
+        if k.id==j {continue}
+        if k.id>j {k.id-=1}
+        a.keys.items.set(count,k)
+        count+=1
+    }
+    a.keys.truncate(count)
+    bind_end4(mut a)?
+    target
+}
+
+// Reach IK writes two local rotations. Key those same channels together so
+// an end-effector can be animated directly without hunting for its parents.
+fn reach_id4(a:Actor4,j:u64) -> u64 {
+    if j>=a.rig.rest.len() {return 255}
+    let mid=a.rig.rest[j].parent.to_u64()
+    if mid>=j || a.rig.rest[mid].parent.to_u64()>=mid {return 255}
+    mid
+}
+fn chain_key4(a:Actor4,j:u64,t:u64,tool:u32) -> bool {
+    if tool!=2 {return has_key4(a,j,t)}
+    let mid=reach_id4(a,j)
+    if mid==255 {return false}
+    has_key4(a,mid,t) && has_key4(a,a.rig.rest[mid].parent.to_u64(),t)
+}
+fn key_track4(mut a:Actor4,id:u64,t:u64,erase:bool) {
+    if erase {
+        for k in 0u64..a.keys.len() {
+            let key=a.keys[k]
+            if key.at==t && key.id==id {
+                let _=a.keys.remove(k) ?? key
+                a.cache= -2
+                return
+            }
+        }
+    } else {
+        let v=actor_angles4(a,t)[id]
+        actor_key4(mut a,id,t,v)
+    }
+}

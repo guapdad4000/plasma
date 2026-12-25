@@ -1,0 +1,102 @@
+namespace plasma
+
+test "60 Hz schedules every distinct time sample and returns after exactly five walks" {
+    let seen:[bool;384]=[false;384]
+    for j in 0u64..384u64 {
+        let tick=pose_tick5(0,j,60)
+        assert !seen[tick]
+        seen[tick]=true
+        let start=due5(j,60)
+        assert slot5(start,60)==j && slot5(due5(j+1,60)-1,60)==j
+    }
+    assert pose_tick5(0,384,60)==0 && due5(384,60)==6400000000
+    assert pose_tick5(23,77,60)==277
+    assert pose_tick5(7,32,25)==84 && due5(32,25)==1280000000
+    assert sample_seconds5(77,60)==sample_seconds5(32,25)
+    for i in 0u64..77u64 {assert sample_seconds5(i+1,60)>sample_seconds5(i,60)}
+    for j in [360000u64,1278967u64,987654323u64] {
+        assert slot5(due5(j,60),60)==j && slot5(due5(j,60)-1,60)==j-1
+    }
+}
+test "subframe keys wrap over frame zero and mesh cache distinguishes samples at the same authored frame" {
+    provide {std.sys.MemFs} {
+        let a=actor4("mannequin","")?
+        actor_key4(mut a,12,30,V {z:170.0})
+        actor_key4(mut a,12,2,V {z: -170.0})
+        assert absf(sample_angles5(a,0)[12].z-180.0)<0.0001
+        let angle=sample_angles5(a,5)[12].z
+        assert angle>180.0 && angle<190.0 && angle==sample_angles5(a,389)[12].z
+        sample_actor5(mut a,0)
+        let hand=a.joints[13].pos
+        sample_actor5(mut a,5)
+        assert a.cache==5 && length(sub(hand,a.joints[13].pos))>0.0001
+        actor_refresh4(mut a,0)
+        assert length(sub(hand,a.joints[13].pos))<0.000001
+    }
+}
+test "the full-detail editor preserves original projected pixels on every shared sample, even after resize" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        app.width=401
+        app.height=237
+        app.now=1000000000
+        play4(mut app)
+        for frame in 0u64..7u64 {
+            if frame==4 {app.width=237;app.height=401}
+            editor_draw5(mut app,1000000000+due5(12*frame,60))?
+            let live=app.pixels.clone()
+            assert app.subtick==0 && app.world.frame==frame*5
+            app.ui.rate=25
+            editor_draw5(mut app,1000000000+due5(5*frame,25))?
+            let mut_count=0u64
+            for y in 65u64..(app.height-150) {
+                for x in 0u64..app.width {
+                    let k=y*app.width+x
+                    if live[k]!=app.pixels[k] {mut_count+=1}
+                }
+            }
+            assert mut_count==0
+            app.ui.rate=60
+        }
+    }
+}
+test "post filters only the affected area and adjacent pixels including at screen edges" {
+    let a=View4 {width:131,height:95,center:V {}}
+    let pixels=Vec.filled(a.width*a.height,0x603040u32)
+    let full=Box {lo:V {},hi:vec(130.0,94.0,0.0)}
+    let tmp:Vec<u32> = []
+    for x in [0u64,1u64,35u64,129u64,130u64] {
+        let z=Vec.filled(pixels.len(),-1.0e20f32)
+        let ids=Vec.filled(pixels.len(),0u32)
+        let index=45*a.width+x
+        ids.items.set(index,1)
+        z.items.set(index,0.0)
+        let before=pixels.clone()
+        before.items.set(index,0xffffff)
+        let after=before.clone()
+        let p=vec(x.to_f32(),45.0,0.0)
+        smooth5(mut before,z,ids,a,full,mut tmp)
+        for s in mut tmp {s=0}
+        smooth5(mut after,z,ids,a,Box {lo:p,hi:p},mut tmp)
+        for j in 0u64..before.len() {assert after[j]==before[j]}
+    }
+}
+test "studio HDR roundtrips without changing revision one documents, while invalid switches fail" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        let before=document4(app.world)
+        assert std.text.starts_with(before,"PLASMA4 1\n")
+        handle4(mut app,edit_key4(108,0))?
+        let text=document4(app.world)
+        assert std.text.starts_with(text,"PLASMA4 2\n") && parse4(text,".")?.hdr
+        assert doc_rejected4("PLASMA4 2\nview 0 0 1 0 0 1 0 1 0 0 2\nitem triangle\ntransform 0 0 0 0 0 0 1 1 1 1 1 0")
+        handle4(mut app,edit_key4(122,4))?
+        assert document4(app.world)==before
+        app.now=3000000000
+        handle4(mut app,edit_key4(106,0))?
+        camera_tick5(mut app,6000000000)
+        assert absf(app.world.light-75.0)<0.0001 && moving5(app)
+        handle4(mut app,edit_key4(0xff1b,0))?
+        assert !app.camera.sweep && !app.camera.spin
+    }
+}

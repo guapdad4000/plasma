@@ -1,0 +1,108 @@
+namespace plasma
+
+struct Pit {p:DPoint,right:DPoint,n:DPoint,up:DPoint,size:f64}
+fn berry_skin(t:f64,a:f64) -> DPoint {
+    let r=246.0*t.sin()*(1.0+0.395*t.cos())
+    dp(r*a.sin(),270.0*t.cos()-26.0-21.0*(-18.0*t*t).exp(),0.93*r*a.cos())
+}
+fn berry_pit(t:f64,a:f64) -> Pit {
+    let right=dunit(dp(a.cos(),0.0,-0.93*a.sin()))
+    let up=dunit(dsub(berry_skin(t-0.0001,a),berry_skin(t+0.0001,a)))
+    let n=dunit(dcross(right,up))
+    Pit {p:berry_skin(t,a),right,n,up:dcross(n,right),size:dmin(1.0,1.38-0.22*t)}
+}
+fn berry_pits() -> Vec<Pit> {
+    let pits:Vec<Pit> = []
+    let angles:[f64;9]=[0.54,0.83,1.09,1.34,1.59,1.84,2.1,2.37,2.66]
+    let counts:[u64;9]=[14,18,20,20,18,16,14,11,7]
+    for i in 0u64..9u64 {
+        for k in 0u64..counts[i] {
+            let a=D_TAU*(k.to_f64()+(i%2).to_f64()*0.5)/counts[i].to_f64()
+            pits.push(berry_pit(angles[i],a))
+        }
+    }
+    pits
+}
+fn berry_body(mut m:Mesh,pits:[Pit]) {
+    for j in 0u64..289u64 {
+        let t=D_PI*(j.to_f64()/288.0)
+        let near:Vec<u64> = []
+        let y=berry_skin(t,0.0).y
+        for k in 0u64..pits.len() {
+            if (pits[k].p.y-y).abs()<48.0 {near.push(k)}
+        }
+        for i in 0u64..384u64 {
+            let f=berry_pit(t,D_TAU*(i.to_f64()/384.0))
+            let depth:f64=0.0
+            for k in near {
+                let q=pits[k]
+                let d=dsub(f.p,q.p)
+                if ddot(d,d)>2304.0 {continue}
+                let h=(dsq(ddot(d,q.right)/20.0)+dsq(ddot(d,q.up)/27.0))/dsq(q.size)
+                depth+=q.size*(7.4*(-1.43*h).exp()-1.3*(-2.35*dsq(h-1.13)).exp())
+            }
+            let p=down(dadd(f.p,dscale(f.n,-depth)))
+            put(mut m,Vertex {p,attr:V {x:3.0}})
+        }
+    }
+    pop_patch(mut m,384,288,GEL,true)
+}
+fn berry_pips(mut m:Mesh,pits:[Pit]) {
+    for q in pits {
+        for j in 0u64..17u64 {
+            let t=D_PI*(j.to_f64()/16.0)
+            let h=t.cos()
+            let r=t.sin()*(1.0+0.23*h)
+            for i in 0u64..20u64 {
+                let a=D_TAU*(i.to_f64()/20.0)
+                let p=dadd(q.p,dscale(q.n,q.size*(-6.35+2.75*h*h+5.1*r*a.cos())))
+                p=dadd(p,dscale(q.up,q.size*h*12.0))
+                p=dadd(p,dscale(q.right,q.size*r*6.25*a.sin()))
+                put(mut m,Vertex {p:down(p),attr:V {x:3.0}})
+            }
+        }
+        pop_patch(mut m,20,16,ACCENT,true)
+    }
+}
+fn berry_leaves(mut m:Mesh) {
+    for k in 0u64..7u64 {
+        let a=D_TAU*k.to_f64()/7.0
+        let front=a.cos()
+        let len=201.0+6.0*front+12.0*dsq(a.sin())
+        for j in 0u64..47u64 {
+            let v=j.to_f64()/46.0
+            let d=len*v
+            let s=(D_PI*v).sin()
+            let width=(51.0+8.0*front)*s.pow(0.82)*(1.35-0.57*v)
+            let lift=s*(41.0-7.0*front)
+            for i in 0u64..31u64 {
+                let x=2.0*(i.to_f64()/30.0)-1.0
+                let w=width*x
+                let y=225.0+lift+(-21.0-9.0*front)*v*v-14.0*x*x*s+4.0*(-x*x*60.0).exp()*s
+                let p=down(dp(a.sin()*d+front*w,y,front*d-a.sin()*w))
+                put(mut m,Vertex {p,attr:down(dp(x,v,front))})
+            }
+        }
+        pop_patch(mut m,30,46,SOLID,false)
+    }
+    for j in 0u64..41u64 {
+        let v=j.to_f64()/40.0
+        let r=(21.0-7.0*v)*dmin(1.0,15.0*(1.0-v)).sqrt()
+        for i in 0u64..32u64 {
+            let a=D_TAU*(i.to_f64()/32.0)
+            let p=down(dp(36.0*v*v+r*a.sin(),214.0+101.0*v,9.0*v+r*a.cos()))
+            put(mut m,Vertex {p,attr:V {x:3.0}})
+        }
+    }
+    pop_patch(mut m,32,40,SOLID,true)
+}
+fn strawberry_mesh() -> Mesh {
+    let m=mesh_new()
+    let pits=berry_pits()
+    berry_body(mut m,pits)
+    berry_pips(mut m,pits)
+    berry_leaves(mut m)
+    let count=m.points.len()
+    pop_finish(mut m,true,count)
+    m
+}

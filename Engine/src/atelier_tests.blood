@@ -1,0 +1,89 @@
+namespace plasma
+
+test "Atelier retains the benchmark topology and part ids" {
+    let bottle = atelier_mesh("perfume")?
+    assert bottle.points.len() == 19121 && bottle.faces.len() == 38112
+    let liquid = 0u64
+    for face in bottle.faces {
+        let a = bottle.points[face.a.to_u64()].attr.x
+        assert a == bottle.points[face.b.to_u64()].attr.x
+        assert a == bottle.points[face.c.to_u64()].attr.x
+        if a == AT_TOP.to_f32() {
+            liquid += 1
+            assert face.kind == CRYSTAL
+        }
+    }
+    assert liquid == 480
+    let alloy = atelier_mesh("alloy")?
+    assert alloy.points.len() == 32256 && alloy.faces.len() == 64512
+    let ball = atelier_mesh("lens")?
+    assert ball.points.len() == 24386 && ball.faces.len() == 48768
+}
+
+test "Atelier label, cavity, and meniscus respect face side and fill height" {
+    let scene = at_scene("marine",Controls { density:0.5 })?
+    let v = Vertex { local:vec(0.0,1.09,0.56), attr:splat(AT_BOTTLE.to_f32()) }
+    assert !at_material(scene,v,true).clear
+    assert at_material(scene,v,false).albedo.z == 0.43
+    v.local.x = 0.7
+    assert at_material(scene,v,true).inside.ior == 1.518
+    v.attr = splat(AT_CAVITY.to_f32())
+    let liquid = at_material(scene,v,true)
+    assert liquid.inside.ior == 1.36 && liquid.outside.ior == 1.518
+    assert liquid.inside.absorption.x == 1.85
+    v.local.y = 1.9
+    assert at_material(scene,v,true).inside.ior == 1.0
+    v.attr = splat(AT_TOP.to_f32())
+    assert at_material(scene,v,false).outside.ior == 1.0
+}
+
+fn verify_ppm_rgb(img: Encoded, width: u64, x: u64, y: u64, r: u8, g: u8, b: u8) -> bool {
+    let data = img.data.view_of()
+    let i = data.len()-3*(width*width-x-y*width)
+    absf(data[i].to_f32()-r.to_f32()) <= 1.0 &&
+    absf(data[i+1].to_f32()-g.to_f32()) <= 1.0 &&
+    absf(data[i+2].to_f32()-b.to_f32()) <= 1.0
+}
+
+test "Prisma Atelier adaptive 80 px, 12 spp and triangle 256 px, 4 spp reference pixels" {
+    provide { std.tasks.PoolTasks } {
+        let opt = RenderOptions { size:80, spp:12, workers:2, tolerance:0.12 }
+        let ctl = Controls { yaw:14.0 }
+        let amber = atelier_frame("perfume",opt,ctl)?
+        assert amber.finite && amber.samples > 51200 && amber.samples < 76800
+        assert verify_ppm_rgb(amber,80,33,48,206,193,171) && verify_ppm_rgb(amber,80,57,50,228,109,35)
+        let blue = atelier_frame("marine",opt,ctl)?
+        assert blue.finite && verify_ppm_rgb(blue,80,57,50,34,159,222)
+        let alloy = atelier_frame("alloy",opt,ctl)?
+        assert alloy.finite && verify_ppm_rgb(alloy,80,41,25,250,214,164)
+        let ball = atelier_frame("lens",opt,ctl)?
+        assert ball.finite && verify_ppm_rgb(ball,80,33,48,231,187,103)
+        let coral = triangle_frame("triangle",RenderOptions { size:256, spp:4, workers:2 },Controls {})?
+        assert coral.finite && verify_ppm_rgb(coral,256,128,128,202,78,58)
+        assert verify_ppm_rgb(coral,256,1,1,56,63,80)
+    }
+}
+
+fn same_frame(a: Encoded, b: Encoded) -> bool {
+    if !a.finite || !b.finite || a.samples != b.samples || a.data.len() != b.data.len() { return false }
+    for i in 0u64..a.data.len() {
+        if a.data.view_of()[i] != b.data.view_of()[i] { return false }
+    }
+    true
+}
+
+test "Atelier turns and light sweeps retain still-image parity with one shared BVH" {
+    provide { std.tasks.PoolTasks } {
+        let ctl = Controls { yaw:14.0, aperture:0.08, light:11.0 }
+        let opt = RenderOptions { size:32, spp:3, workers:2 }
+        let shot = at_scene("perfume",ctl)?
+        let first = integrate_ppm(shot,opt)?
+        assert same_frame(first,atelier_frame("perfume",opt,ctl)?)
+        ctl.yaw = 370.0
+        ctl.light = -47.0
+        at_reframe(mut shot,ctl)?
+        let next = integrate_ppm(shot,opt)?
+        assert !same_frame(first,next)
+        assert same_frame(next,atelier_frame("perfume",opt,ctl)?)
+    }
+}

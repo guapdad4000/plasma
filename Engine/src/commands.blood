@@ -1,0 +1,139 @@
+namespace plasma
+
+// Render the same still recipe as a proof sheet without reading back files.
+fn sheet(jobs:[Job],path:str,cols:u64) needs {std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed} {
+    if jobs.len()==0 || cols<1 || cols>jobs.len() || !std.text.ends_with(path,".png") {fail std.Malformed {at:0}}
+    let size=jobs[0].opts.size
+    let gap=if size>=300 {4u64} else {2u64}
+    let rows=(jobs.len()+cols-1)/cols
+    let w=cols*(size+gap)-gap
+    let h=rows*(size+gap)-gap
+    if w>8192 || h>8192 {fail std.Malformed {at:0}}
+    for j in jobs {
+        if j.mode!="still" || j.opts.size!=size {fail std.Malformed {at:0}}
+    }
+    let data=std.bytes.Bytes.with_capacity(3*w*h)
+    data.resize(3*w*h,14)
+    for k in 0u64..jobs.len() {
+        let j=jobs[k]
+        let f=scene_frame(j,j.ctl)?
+        let pixels=f.data.view_of()
+        let info=ppm_layout(pixels)?
+        if info.width!=size || info.height!=size {fail std.Malformed {at:k}}
+        let x=(k%cols)*(size+gap)
+        let y=(k/cols)*(size+gap)
+        for r in 0u64..size {
+            data.copy_from_slice(3*(w*(y+r)+x),pixels,info.start+3*size*r,3*size)
+        }
+    }
+    let head=png_header(w,h,1)
+    let body=png_frame(data.view_of(),w,h,0,1,1)?
+    head.push_bytes(body.view_of())
+    std.sys.Fs.write_atomic(path,head.view_of())?
+}
+
+fn catalog() needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let text="{\"engine\":\"Plasma\",\"version\":\"1.0.0\",\"scene_commands\":[\"flight\",\"gpu\",\"viewport8\",\"live60\",\"cast\",\"detail\",\"audit\",\"edit\",\"bench5\",\"live5\",\"snapshot\",\"play60\",\"cycle60\",\"trace\",\"cinema\",\"cinema60\",\"skin60\"],\"language\":\"Blood\",\"presets\":["
+    let first=true
+    for n in presets() {
+        if !first {std.text.push(mut text,",")}
+        first=false
+        let formats="png ppm apng"
+        if can_mesh(n) {std.text.push(mut formats," obj glb")}
+        if n=="pinstripe" {std.text.push(mut formats," rig")}
+        if lab_name(n) {std.text.push(mut formats," ply")}
+        let flags="size yaw"
+        if !cloud_name(n) {std.text.push(mut flags," spp workers adaptive seed")}
+        if has_light(n) {std.text.push(mut flags," light sweep")}
+        if has_light(n) && !atelier_name(n) {std.text.push(mut flags," scale")}
+        if n=="nectar" {std.text.push(mut flags," elevation offset focus")}
+        if n=="pinstripe" {std.text.push(mut flags," pose lens advance")}
+        if lab_name(n) {std.text.push(mut flags," time advance")}
+        if n=="perfume" || n=="marine" {std.text.push(mut flags," label")}
+        if n=="perfume" {std.text.push(mut flags," marine")}
+        if pop_name(n) || ruby_name(n) || n=="nectar" {std.text.push(mut flags," macro")}
+        if atelier_name(n) || pop_name(n) || ruby_name(n) || n=="knot" {std.text.push(mut flags," rough")}
+        if n=="perfume" || n=="marine" || lab_name(n) || coin_name(n) {std.text.push(mut flags," density")}
+        if atelier_name(n) || n=="glass" || n=="nectar" {std.text.push(mut flags," aperture")}
+        if n!="pinstripe" && n!="glass" && !coin_name(n) && !atelier_name(n) {std.text.push(mut flags," rgb")}
+        std.text.push(mut text,"{\"name\":\"$n\",\"formats\":\"$formats\",\"flags\":\"$flags frames fps turn\"}")
+    }
+    std.text.push(mut text,"]}\n")
+    std.sys.Stdio.write_out(text)?
+}
+
+fn job_command(args:[str]) -> bool
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    let cmd=args[0]
+    if cmd=="studio" || cmd=="spin" {render_asset(args)?;return true}
+    if cmd=="depth-bench" && args.len()==1 {depth_bench()?;return true}
+    if cmd=="catalog" && args.len()==1 {catalog()?;return true}
+    if cmd=="compare" && args.len()==3 {compare_files(args[1],args[2])?;return true}
+    if cmd=="still" || cmd=="animate" || cmd=="mesh" || cmd=="rig" || cmd=="points" {
+        let j=try {read_job(args)?} catch {
+            std.Malformed {at} => {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("Invalid $cmd job. See plasma catalog for available flags and formats.\n"))?
+                fail std.Malformed {at}
+            }
+            _ => ?
+        }
+        run_job(j,j.output)?
+        return true
+    }
+    if cmd=="verify" || cmd=="run" || cmd=="sheet" || cmd=="validate" {
+        let expected:u64=if cmd=="run" || cmd=="verify" {3} else if cmd=="sheet" {4} else {2}
+        if args.len()!=expected {fail std.Malformed {at:0}}
+        let raw=std.sys.Fs.read_regular_bounded(args[1],262144)?
+        let jobs=try {read_recipe(std.text.from_utf8_slice(raw.view_of())?)?}
+            catch {std.Malformed {at} => {
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("Invalid recipe at line $at. Check scene, options and unique output filenames.\n"))?
+                fail std.Malformed {at}
+            }}
+        let count=jobs.len()
+        if cmd=="validate" {
+            std.sys.Stdio.write_out("{\"valid\":true,\"jobs\":$count}\n")?
+            return true
+        }
+        if cmd=="sheet" {
+            if args[1]==args[2] {fail std.Malformed {at:2}}
+            sheet(jobs,args[2],whole(args[3],1,256)?)?
+            return true
+        }
+        if cmd=="verify" {verify_jobs(jobs,args[2])?;return true}
+        let folder=args[2]
+        std.sys.Fs.create_dir(folder)?
+        for j in jobs {
+            let leaf=j.output
+            run_job(j,"$folder/$leaf")?
+        }
+        return true
+    }
+    false
+}
+
+// Compare one current render at a time with archived original rasters.
+// A successful comparison can have nonzero differences. Report the actual
+// counts so that a caller can apply a project-specific tolerance.
+fn verify_jobs(jobs:[Job],folder:str)
+    needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+    let exact:u64=0
+    let pixels:u64=0
+    let changed:u64=0
+    for job in jobs {
+        if job.mode!="still" || !std.text.ends_with(job.output,".ppm") {fail std.Malformed {at:0}}
+    }
+    for j in jobs {
+        let leaf=j.output
+        let original=std.sys.Fs.read_regular_bounded_nofollow("$folder/$leaf",PPM_MAX_FILE)?
+        let fresh=scene_frame(j,j.ctl)?
+        let result=compare_ppm(original.view_of(),fresh.data.view_of())?
+        let details=std.text.trim(ppm_report(result))
+        std.sys.Stdio.write_out("{\"file\":\"$leaf\",\"result\":$details}\n")?
+        if result.changed_pixels==0 {exact+=1}
+        changed+=result.changed_pixels
+        pixels+=result.width*result.height
+    }
+    let count=jobs.len()
+    std.sys.Stdio.write_out("{\"cases\":$count,\"exact_frames\":$exact,\"pixels\":$pixels,\"changed_pixels\":$changed}\n")?
+}

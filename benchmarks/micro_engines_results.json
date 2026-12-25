@@ -1,0 +1,175 @@
+{
+  "host": "AMD Ryzen AI 9 HX PRO 370 (12C / 24T)",
+  "date": "2026-12-25",
+  "pre_run_loadavg": "2.39 2.84 5.87 1/3643 2288922",
+  "notes": {
+    "bob_version": "bob 1.2 (bob-linux-x86_64, 1.16 MB static binary, Sculta-Pipe compatible)",
+    "sculta_reference": "Sculta binary not installed locally; Bob 1.2 official repo reports Bob averaging ~2.0x faster than Sculta (up to 3.1x) across its 31-part benchmark suite.",
+    "baku_reference": "Baku wraps a warm headless Blender session via Psychoscript (ba CLI not installed locally; Blender 5.2.3 LTS Cycles CPU measured directly below)."
+  },
+  "test_a_simple_knot_800x800_4spp": {
+    "plasma_blood_pathtracer": {
+      "median_ms": 199.09,
+      "min_ms": 198.22,
+      "max_ms": 205.71,
+      "trials_ms": [
+        198.22,
+        199.09,
+        205.71
+      ],
+      "peak_rss_mib": 13.13,
+      "output_bytes": 494697
+    },
+    "prisma_cpp20": {
+      "median_ms": 470.74,
+      "min_ms": 453.98,
+      "max_ms": 476.85,
+      "trials_ms": [
+        476.85,
+        470.74,
+        453.98
+      ],
+      "peak_rss_mib": 15.66,
+      "output_bytes": 1920015
+    },
+    "bob_1_2": {
+      "median_ms": 314.12,
+      "min_ms": 308.87,
+      "max_ms": 334.51,
+      "trials_ms": [
+        308.87,
+        334.51,
+        314.12
+      ],
+      "peak_rss_mib": 92.7,
+      "output_bytes": 263476
+    },
+    "threejs_chrome_webgl": {
+      "median_ms": 448.1,
+      "min_ms": 444.64,
+      "max_ms": 481.25,
+      "trials_ms": [
+        448.1,
+        444.64,
+        481.25
+      ],
+      "peak_rss_mib": 232.73,
+      "output_bytes": 166250
+    },
+    "blender_5_2_cycles_cpu": {
+      "median_ms": 676.16,
+      "min_ms": 660.52,
+      "max_ms": 683.85,
+      "trials_ms": [
+        676.16,
+        660.52,
+        683.85
+      ],
+      "peak_rss_mib": 337.43,
+      "output_bytes": 378610
+    }
+  },
+  "test_b_pinstripe_character_800x800_4spp": {
+    "plasma_blood_realtime_snapshot": {
+      "median_ms": 120.92,
+      "min_ms": 120.08,
+      "max_ms": 128.39,
+      "trials_ms": [
+        120.08,
+        128.39,
+        120.92
+      ],
+      "peak_rss_mib": 82.33,
+      "output_bytes": 391711
+    },
+    "plasma_blood_pathtracer": {
+      "median_ms": 333.69,
+      "min_ms": 317.13,
+      "max_ms": 346.93,
+      "trials_ms": [
+        333.69,
+        317.13,
+        346.93
+      ],
+      "peak_rss_mib": 80.98,
+      "output_bytes": 400684
+    },
+    "prisma_cpp20": {
+      "median_ms": 400.45,
+      "min_ms": 382.55,
+      "max_ms": 405.18,
+      "trials_ms": [
+        400.45,
+        405.18,
+        382.55
+      ],
+      "peak_rss_mib": 134.63,
+      "output_bytes": 1920015
+    },
+    "bob_1_2": {
+      "median_ms": 2517.08,
+      "min_ms": 2516.04,
+      "max_ms": 2541.03,
+      "trials_ms": [
+        2516.04,
+        2541.03,
+        2517.08
+      ],
+      "peak_rss_mib": 529.69,
+      "output_bytes": 241209
+    },
+    "blender_5_2_cycles_cpu": {
+      "median_ms": 2144.32,
+      "min_ms": 2094.87,
+      "max_ms": 2153.96,
+      "trials_ms": [
+        2144.32,
+        2094.87,
+        2153.96
+      ],
+      "peak_rss_mib": 610.21,
+      "output_bytes": 402462
+    }
+  },
+  "test_c_realtime_single_frame_ms": {
+    "plasma_bench5_pinstripe_raw": "{\"mode\":\"bench5\",\"width\":1120,\"height\":760,\"triangles\":613155,\"authored_triangles\":613155,\"live\":0,\"auto\":0,\"lod_switches\":0,\"shadow_mode\":0,\"renderer\":\"\",\"gpu_maps_with_warmup\":0,\"gpu_draws_with_warmup\":0,\"frames\":120,\"elapsed_ns\":670812782,\"fps\":178.88747,\"mean_ns\":5589800,\"p50_ns\":5548520,\"p95_ns\":6337768,\"p99_ns\":6656318,\"max_ns\":7738136,\"work_over_16ms67\":0,\"slots_skipped\":0,\"repeated_slots\":0,\"bytes_per_frame\":0}"
+  },
+  "plasma_evolution_knot_800x800_4spp": {
+    "plasma_1_0": {
+      "median_ms": 199.09,
+      "min_ms": 198.22,
+      "max_ms": 205.71,
+      "trials_ms": [
+        198.22,
+        199.09,
+        205.71
+      ],
+      "peak_rss_mib": 13.13,
+      "output_bytes": 494697
+    },
+    "plasma_0_3": {
+      "median_ms": 205.45,
+      "min_ms": 204.7,
+      "max_ms": 209.61,
+      "trials_ms": [
+        209.61,
+        205.45,
+        204.7
+      ],
+      "peak_rss_mib": 9.66,
+      "output_bytes": 494697
+    },
+    "plasma_0_8": {
+      "median_ms": 206.44,
+      "min_ms": 201.62,
+      "max_ms": 207.22,
+      "trials_ms": [
+        207.22,
+        206.44,
+        201.62
+      ],
+      "peak_rss_mib": 11.76,
+      "output_bytes": 494697
+    }
+  }
+}

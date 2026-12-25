@@ -1,0 +1,53 @@
+namespace plasma
+
+test "Static GLB preserves OBJ coordinates and derives a missing normal from the triangle" {
+    let data=static_glb(triangle_mesh(),"triangle")?
+    let d=data.view_of()
+    assert std.bytes.load_u32_le(d,0)==0x46546c67 && std.bytes.load_u32_le(d,4)==2
+    assert std.bytes.load_u32_le(d,8).to_u64()==d.len()
+    let end=20+std.bytes.load_u32_le(d,12).to_u64()
+    assert end%4==0 && std.bytes.load_u32_le(d,16)==0x4e4f534a
+    let doc=std.json.Doc.parse_bytes(d[20..end])?
+    assert doc.root().is_object()
+    let text=std.text.from_utf8_slice(d[20..end])?
+    assert std.text.contains(text,"\"name\":\"Coral\"")
+    assert std.text.contains(text,"\"componentType\":5123")
+    let start=end+8
+    assert start+std.bytes.load_u32_le(d,end).to_u64()==d.len()
+    assert std.bytes.load_u32_le(d,end+4)==0x004e4942
+    assert length(sub(read_vector(d,start),vec(-0.8,-0.65,0.0)))==0.0
+    assert length(sub(read_vector(d,start+12),V {z:1.0}))<0.000001
+    for i in 0u64..3 {assert std.bytes.load_u16_le(d,start+72+2*i).to_u64()==i}
+}
+
+test "Static GLB remaps shared vertices per material and escapes scene names" {
+    let mesh=triangle_mesh()
+    mesh_face(mut mesh,0,2,1,CRYSTAL)
+    let data=static_glb(mesh,"sample \"prism\"")?
+    let d=data.view_of()
+    let end=20+std.bytes.load_u32_le(d,12).to_u64()
+    let doc=std.json.Doc.parse_bytes(d[20..end])?
+    assert doc.root().is_object()
+    let text=std.text.from_utf8_slice(d[20..end])?
+    assert std.text.contains(text,"KHR_materials_transmission")
+    assert std.text.contains(text,"\"material\":0") && std.text.contains(text,"\"material\":1")
+    assert std.bytes.load_u32_le(d,end)==160
+    assert read_vector(d,end+8+12).z< -0.99
+    assert read_vector(d,end+8+80+12).z>0.99
+}
+
+fn static_invalid(m:Mesh) -> bool {
+    try {
+        let data=static_glb(m,"sample")?
+        data.len()==0
+    } catch {std.Malformed {..} => true}
+}
+test "Static GLB rejects missing geometry, out-of-range indices and invalid positions" {
+    assert static_invalid(mesh_new())
+    let m=triangle_mesh()
+    m.faces.push(Face {a:0,b:1,c:3,kind:SOLID})
+    assert static_invalid(m)
+    let q=triangle_mesh()
+    q.points.items.set(0,Vertex {p:splat(std.f32.INFINITY)})
+    assert static_invalid(q)
+}

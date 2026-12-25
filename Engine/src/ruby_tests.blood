@@ -1,0 +1,63 @@
+namespace plasma
+
+test "Ruby preserves all 89 cells and 66 styles in the Lab 01 generator's order" {
+    let body = ruby_mesh()
+    assert body.points.len() == 40668 && body.faces.len() == 80716
+    assert body.faces[72267].kind == GEL && body.faces[72268].kind == ACCENT
+    assert length(sub(body.points[0].p,vec(0.075828485,0.27475193,0.66529065))) < 0.000001
+    assert length(sub(body.points[36312].p,vec(0.090309605,0.4394671,0.86763704))) < 0.000001
+}
+
+test "Lab 01 lighting variants match C++ at 80 px, four samples" {
+    provide { std.tasks.PoolTasks } {
+        let opt = RenderOptions { size:80, spp:4, workers:2 }
+        let berry = ruby_frame("ruby",opt,Controls {})?
+        assert berry.finite && verify_ppm_rgb(berry,80,41,25,164,2,6)
+        let smooth = ruby_frame("smooth",opt,Controls {})?
+        assert smooth.finite && verify_ppm_rgb(smooth,80,41,25,172,2,7)
+        let front = ruby_frame("front",opt,Controls {})?
+        assert front.finite && verify_ppm_rgb(front,80,41,25,236,43,46)
+        let detail = ruby_frame("macro",opt,Controls {})?
+        assert detail.finite && verify_ppm_rgb(detail,80,39,16,114,1,5)
+    }
+}
+
+test "Velvet reuses a full strand hierarchy on turns and restores the exact initial image" {
+    provide { std.tasks.PoolTasks } {
+        let scene = ruby_scene("velvet",Controls {})?
+        assert scene.coat.strands.len() == 138340 && scene.coat.order.len() == 138340
+        let opt = RenderOptions { size:80, spp:4, workers:2 }
+        let start = integrate_ppm(scene,opt)?
+        assert start.finite && verify_ppm_rgb(start,80,39,16,147,92,87)
+        ruby_rotate(mut scene,24.0)?
+        let turned = integrate_ppm(scene,opt)?
+        assert turned.finite && verify_ppm_rgb(turned,80,28,16,148,6,12)
+        ruby_rotate(mut scene,0.0)?
+        opt.workers = 1
+        let reset = integrate_ppm(scene,opt)?
+        assert reset.data.len() == start.data.len()
+        for i in 0u64..start.data.len() {
+            assert start.data.view_of()[i] == reset.data.view_of()[i]
+        }
+    }
+}
+
+test "Ruby studio light sweep and body turn match fresh stills" {
+    provide { std.tasks.PoolTasks } {
+        let ctl = Controls { yaw:7.0, light:13.0, scale:1.22 }
+        let opt = RenderOptions { size:32, spp:3, workers:2 }
+        let shot = ruby_scene("front",ctl)?
+        let first = integrate_ppm(shot,opt)?
+        assert same_frame(first,ruby_frame("front",opt,ctl)?)
+        ctl.light = -31.0
+        ruby_reframe(mut shot,ctl)?
+        let swept = integrate_ppm(shot,opt)?
+        assert !same_frame(first,swept)
+        assert same_frame(swept,ruby_frame("front",opt,ctl)?)
+        ctl.yaw = 58.0
+        ruby_reframe(mut shot,ctl)?
+        let turned = integrate_ppm(shot,opt)?
+        assert !same_frame(swept,turned)
+        assert same_frame(turned,ruby_frame("front",opt,ctl)?)
+    }
+}

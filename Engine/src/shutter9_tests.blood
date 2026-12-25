@@ -1,0 +1,81 @@
+namespace plasma
+
+fn shutter_lenses9() -> Vec<f32> {
+    let q=Vec.filled(2*STRIDE9,0.0f32)
+    for u in 0u64..2u64 {
+        let k=u*STRIDE9
+        q[k+4]=256.0
+        q[k+5]=1.0
+        q[k+15]=1.0
+        q[k+16]=1.0
+        q[k+20]=1.0
+        q[k+24]=1.0
+        q[k+37]=1.0
+        q[k+38]=1.0
+        q[k+39]=1.0
+        q[k+40]=1.0
+        q[k+75]=1.0
+    }
+    q
+}
+fn blank_shutter9(n:u64) -> Film9 {
+    Film9 {rgb:Vec.filled(n,V {}),velocity:Vec.filled(n,V {}),depth:Vec.filled(n,98.0f32*930.0),group:Vec.filled(n,5u8)}
+}
+
+test "shutter9 trails a moving subject across parallel strips while protecting foreground depth" {
+    let c=Lens9 {w:256,h:53,r:1,t:1}
+    let q=shutter_lenses9()
+    let film=blank_shutter9(c.w*c.h)
+    let k=48*c.w+120
+    film.rgb[k]=vec(1.0,0.0,0.0)
+    film.velocity[k]=V {y:128.0}
+    film.group[k]=2
+    film.depth[k]=2.0
+    film.group[k+c.w]=0
+    film.depth[k+c.w]=1.0
+    film.rgb[k+c.w]=V {z:1.0}
+    provide {std.tasks.PoolTasks} {shutter9(mut film,c,q,0.0)}
+    assert film.rgb[k].x==1.0 && film.velocity[k].y==128.0 && film.rgb[k-c.w].x==0.0
+    provide {std.tasks.PoolTasks} {shutter9(mut film,c,q,0.54)}
+    assert film.velocity[k].y>6.0 && film.velocity[k].y<0.026*256.0
+    assert film.rgb[k].x>0.09 && film.rgb[k].x<0.6 && film.rgb[k-c.w].x>0.1
+    assert film.rgb[k-3*c.w].x>film.rgb[k+3*c.w].x
+    assert film.rgb[k+c.w].x==0.0 && film.rgb[k+c.w].z==1.0
+}
+
+test "shutter9 cancels spinning CD reflections and reconstructs both camera flows" {
+    let c=Lens9 {w:256,h:144,r:1,t:1}
+    let q=shutter_lenses9()
+    let film=blank_shutter9(c.w*c.h)
+    let k=72*c.w+144
+    film.group[k]=4
+    film.velocity[k]=vec(0.0, -5.0,0.0)
+    film.rgb[k]=V {x:1.0}
+    provide {std.tasks.PoolTasks} {shutter9(mut film,c,q,0.54)}
+    assert length(film.velocity[k])==0.0 && film.rgb[k].x==1.0
+    assert length(film.velocity[k+1])<0.0001
+    q[STRIDE9+1]=14.0
+    provide {std.tasks.PoolTasks} {shutter9(mut film,c,q,0.54)}
+    assert film.velocity[0].x< -3.0 && absf(film.velocity[0].y)<0.0001
+    q[STRIDE9+11]=1.0
+    q[STRIDE9+12]=0.5
+    film.depth[0]=4.0*930.0
+    provide {std.tasks.PoolTasks} {shutter9(mut film,c,q,0.54)}
+    assert film.velocity[0].x< -8.0 && film.velocity[1].x> -1.0
+    assert film.velocity[1].x<0.0 && absf(film.velocity[1].y)<0.0001
+}
+
+test "shutter9 tiny constant frames stay constant at the borders and in partial strips" {
+    let q=shutter_lenses9()
+    for h in [1u64,49u64,111u64] {
+        let c=Lens9 {w:3,h,r:1,t:1}
+        let film=blank_shutter9(c.w*c.h)
+        for i in 0u64..film.rgb.len() {
+            film.rgb[i]=V {z:1.0}
+            film.group[i]=(i%6).to_u8()
+            film.velocity[i]=vec(500.0, -500.0,0.0)
+        }
+        provide {std.tasks.PoolTasks} {shutter9(mut film,c,q,1.0)}
+        for v in film.rgb {assert absf(v.z-1.0)<0.0001 && v.y==0.0}
+    }
+}

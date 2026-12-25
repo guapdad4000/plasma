@@ -1,0 +1,37 @@
+# Blood compiler caches & build artifacts
+.blood/
+**/.blood/
+/build/
+/Engine/bin/
+/benchmarks/bin/
+/benchmarks/out/
+
+# Node / Python / OS clutter
+**/node_modules/
+**/__pycache__/
+*.pyc
+.DS_Store
+
+# Bundled upstream tarballs & private C++ reference snapshots
+/Dependencies/
+/SHA256SUMS
+
+# Large generated video masters & raw RGB intermediates
+/Masters/
+/Review/*.mp4
+/Review/*.frames.tsv
+/Review/.flight-*
+*.rgb
+*.ppm
+
+# Proprietary GUAP.DAD / Handsome Helpdesk / Dashing Digital brand assets
+# (Keep private — separate from MIT/Apache-2.0 Plasma engine source!)
+/Assets/*Logo.pimg
+/Assets/DashingDigital*.pimg
+/Assets/PixelGuap.pimg
+
+# Launch rendered media (keep Markdown walkthrough & viral copy tracked!)
+/Launch/videos/*.mp4
+/Launch/infographics/*.png
+/Launch/infographics/**/*.png
+/Launch/screenshots/*.png

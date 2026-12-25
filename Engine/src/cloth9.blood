@@ -1,0 +1,230 @@
+namespace plasma
+
+// Flight V5. The meshes have physical units of metres. The sculpt is
+// resolved at 83,840 vertices but the dynamics need only 2,213 particles.
+// Each grid has one more row and column of points than of cells.
+const SILK_COUNT9:u64=83840
+const SILK_RATE9:f32=120.0
+const SILK_PRE9:u64=36
+
+@derive(Copy)
+struct Loom9 {offset:u64,base:u64,nu:u64,nv:u64,du:u64,dv:u64}
+fn loom9(panel:u64) -> Loom9 {
+    if panel==0 {Loom9 {offset:0,base:0,nu:38,nv:18,du:7,dv:8}}
+    else {Loom9 {offset:38715,base:741,nu:45,nv:31,du:8,dv:4}}
+}
+@derive(Copy)
+struct Knot9 {p:V,rest:V,v:V=V {},inv:f32=1.0,touched:bool=false}
+@derive(Copy)
+struct Thread9 {a:u32,b:u32,rest:f32,compliance:f32,lambda:f32=0.0}
+@derive(Copy)
+struct Guard9 {old:V,p:V,r:f32}
+
+struct Cloth9 {
+    wind:f32=1.0,stiffness:f32=1.0,enabled:bool=true,
+    gravity:f32=9.81,density:f32=0.085,
+    steps:u64=0,contacts:u64=0,warp:u64=0,seam:u64=0,nodes:Vec<Knot9> = [],links:Vec<Thread9> = [],
+    scratch:Vec<V> = [],prior:Vec<V> = [],guards:Vec<Guard9> = []
+}
+
+fn join_silk9(mut state:Cloth9,i:u64,j:u64,compliance:f32) {
+    let d=length(sub(state.nodes[i].rest,state.nodes[j].rest))
+    if d>0.00001 {state.links.push(Thread9 {a:i.to_u32(),b:j.to_u32(),rest:d,compliance})}
+}
+fn weave9(mut state:Cloth9,raw:[V],grid:Loom9) {
+    let width=grid.nu+1
+    let stride=grid.nu*grid.du+1
+    for y in 0u64..(grid.nv+1) {
+        for x in 0u64..width {
+            let p=raw[grid.offset+y*grid.dv*stride+x*grid.du]
+            let pin=x==0
+            let i=state.nodes.len()
+            state.nodes.push(Knot9 {p,rest:p,inv:if pin {0.0f32} else {1.0f32}})
+            // Warp and weft resist extension. Both cell diagonals
+            // resist shear. Two-hop chords resist changes in curvature.
+            if x>0 {join_silk9(mut state,i,i-1,0.00000018)}
+            if y>0 {join_silk9(mut state,i,i-width,0.00000018)}
+            if x>0 && y>0 {
+                join_silk9(mut state,i,i-width-1,0.000025)
+                join_silk9(mut state,i-1,i-width,0.000025)
+            }
+            if x>1 {join_silk9(mut state,i,i-2,0.00043)}
+            if y>1 {join_silk9(mut state,i,i-width*2,0.00043)}
+        }
+    }
+}
+fn rig_silk9(mut state:Cloth9,raw:[V]) {
+    state.steps=0
+    state.contacts=0
+    state.nodes.clear()
+    state.links.clear()
+    state.nodes.reserve(2213)
+    state.links.reserve(13278)
+    for panel in 0u64..2u64 {weave9(mut state,raw,loom9(panel))}
+    // Sweep the stiffest, shortest constraints last. Around the bunched
+    // seams the shortest edges can be a hundredth of the longest ones.
+    let ordered:Vec<Thread9> = Vec.with_capacity(state.links.len())
+    for edge in state.links {if edge.compliance>0.000001 {ordered.push(edge)}}
+    state.warp=ordered.len()
+    for group in 0u64..4u64 {
+        if group==2 {state.seam=ordered.len()}
+        for edge in state.links {
+            if edge.compliance>0.000001 {continue}
+            let bucket=if edge.rest>0.035 {0u64} else if edge.rest>0.015 {1u64} else if edge.rest>0.007 {2u64} else {3u64}
+            if bucket==group {ordered.push(edge)}
+        }
+    }
+    state.links=ordered
+    state.scratch=Vec.filled(361*32,V {})
+    state.prior=Vec.filled(state.nodes.len(),V {})
+}
+
+// Keep the lift and exit cues from Actors::at. The support moves as a
+// unit, so neither warp nor weft gets stretched by the shot's trajectory.
+// Only the gathered edge of each piece follows the track exactly.
+fn silk_track9(panel:u64,t:f32) -> V {
+    let d=if panel==0 {0.64f32} else {0.48f32}
+    let shift=smooth(2.55,3.43,t)*smooth(4.75,3.82,t)
+    let gather=ease(2.79,5.29,t)
+    let lift=smooth(7.58-0.18*d,8.79-0.12*d,t)
+    over(vec(209.0*shift+gather*(132.0*d+38.0)+2350.0*lift,
+             gather*106.0+238.0*lift,
+             gather*(47.0+147.0*d)+(751.0+242.0*d)*lift),930.0)
+}
+
+@inline(always)
+fn silk_wind9(p:V,t:f32,blast:f32) -> V {
+    // Advected eddies in stage coordinates. The same spatial field
+    // reaches the two panels at different times. No vertex phase offset.
+    let a=6.6*p.x+2.3*p.z-5.1*t
+    let b=15.7*p.x-8.1*p.z+4.0*p.y-12.4*t
+    let c=27.0*p.y+9.1*p.z-14.7*t
+    vec(1.26+0.47*(1.8*t+2.2*p.z).sin()+1.9*blast,
+        -0.16+1.02*a.sin()+0.48*b.sin()+0.18*c.sin(),
+        1.12+0.89*(a+0.71).cos()+0.46*(b+0.8).cos()+0.21*c.cos()+1.18*blast)
+}
+
+fn predict_silk9(mut state:Cloth9,grid:Loom9,track:V,inertia:V,t:f32) {
+    let dt=1.0/SILK_RATE9
+    let drag=0.5*1.225*1.12/state.density
+    let w=grid.nu+1
+    let blast=bell((t-7.39)/0.078)+0.70*bell((t-7.77)/0.14)
+    // Work entirely in the translating frame. Normals must come from
+    // one consistent pose, including the cells at the open selvages.
+    let prior=state.prior
+    for y in 0u64..(grid.nv+1) {
+        for x in 0u64..w {
+            let i=grid.base+y*w+x
+            let node=state.nodes[i]
+            if node.inv==0.0 {continue}
+            let du=sub(prior[if x<grid.nu {i+1} else {i}],prior[if x>0 {i-1} else {i}])
+            let dv=sub(prior[if y<grid.nv {i+w} else {i}],prior[if y>0 {i-w} else {i}])
+            let n=unit(cross(du,dv))
+            let air=sub(scale(silk_wind9(add(node.p,track),t,blast),state.wind),node.v)
+            let speed=within4(dot(air,n),-6.0,6.0)
+            let pressure=scale(n,drag*speed*absf(speed))
+            // The flying set uses distributed elastic suspension to
+            // preserve its draped silhouette. Allow the hems more play.
+            let hem=sq(2.0*y.to_f32()/grid.nv.to_f32()-1.0)
+            let spring=(302.0-59.0*hem)*state.stiffness.sqrt()
+            let tether=scale(sub(node.rest,node.p),spring)
+            let accel=add(add(tether,pressure),add(add(inertia,V {z: -state.gravity}),scale(air,0.86)))
+            let v=scale(add(node.v,scale(accel,dt)),1.0/(1.0+3.15*dt))
+            state.nodes[i].p=add(node.p,scale(v,dt))
+        }
+    }
+}
+
+// XPBD distance constraint. Compliance is normalized by particle mass.
+// Keep the multiplier between solver iterations, clear on a new substep.
+fn project_silk9(mut nodes:[Knot9],mut links:[Thread9],alpha_scale:f32,warp:u64,seam:u64) {
+    for pass in 0u64..8u64 {
+        let start=if pass<4 {0u64} else {warp}
+        for k in start..links.len() {
+            let link=links[k]
+            let i=link.a.to_u64()
+            let j=link.b.to_u64()
+            let a=nodes[i]
+            let b=nodes[j]
+            let r=sub(a.p,b.p)
+            let d=length(r)
+            if d<0.0000001 {continue}
+            let alpha=link.compliance*alpha_scale
+            let lambda=if pass==0 {0.0f32} else {link.lambda}
+            let dl=(link.rest-d-alpha*lambda)/(a.inv+b.inv+alpha)
+            links[k].lambda=lambda+dl
+            let delta=scale(r,dl/d)
+            nodes[i].p=add(a.p,scale(delta,a.inv))
+            nodes[j].p=sub(b.p,scale(delta,b.inv))
+        }
+    }
+    // A textile's yarns lock at strain. Extra unilateral
+    // sweeps arrest local kinks on the millimetre-scale folded edges.
+    for pass in 0u64..38u64 {
+        let first=if pass<13 {warp} else {seam}
+        let changed=false
+        for k in first..links.len() {
+            let link=links[k]
+            let i=link.a.to_u64()
+            let j=link.b.to_u64()
+            let a=nodes[i]
+            let b=nodes[j]
+            let r=sub(a.p,b.p)
+            let s=dot(r,r)
+            let rest=sq(link.rest)
+            if s>=rest*0.96 && s<=rest*1.04 {continue}
+            if s<1.0e-14 || a.inv+b.inv==0.0 {continue}
+            changed=true
+            let d=s.sqrt()
+            let goal=link.rest*if s>rest {1.015f32} else {0.985f32}
+            let delta=scale(r,(goal-d)/(d*(a.inv+b.inv)))
+            nodes[i].p=add(a.p,scale(delta,a.inv))
+            nodes[j].p=sub(b.p,scale(delta,b.inv))
+        }
+        if !changed {break}
+    }
+}
+fn silk_step9(mut state:Cloth9,blend:f32) {
+    let t=(state.steps.to_f32()+1.0-SILK_PRE9.to_f32())/SILK_RATE9
+    let dt=1.0/SILK_RATE9
+    for i in 0u64..state.nodes.len() {state.prior[i]=state.nodes[i].p}
+    for panel in 0u64..2u64 {
+        let shift=silk_track9(panel,t-dt)
+        let inertia=scale(sub(scale(shift,2.0),add(silk_track9(panel,t-2.0*dt),silk_track9(panel,t))),SILK_RATE9*SILK_RATE9)
+        predict_silk9(mut state,loom9(panel),shift,inertia,t)
+    }
+    let upper=silk_track9(0,t)
+    let lower=silk_track9(1,t)
+    for i in 0u64..state.nodes.len() {
+        let node=state.nodes[i]
+        if node.inv==0.0 {continue}
+        let offset=if i<741 {upper} else {lower}
+        let p=add(node.p,offset)
+        let touched=false
+        for g in state.guards {
+            let center=mix(g.old,g.p,blend)
+            let delta=sub(p,center)
+            let d2=dot(delta,delta)
+            if d2>=sq(g.r) {continue}
+            let n=if d2<1.0e-12 {V {z:1.0}} else {over(delta,d2.sqrt())}
+            p=add(center,scale(n,g.r))
+            touched=true
+        }
+        if touched {
+            node.p=sub(p,offset)
+            state.contacts+=1
+        }
+        node.touched=touched
+        state.nodes.items.set(i,node)
+    }
+    project_silk9(mut state.nodes,mut state.links,SILK_RATE9*SILK_RATE9/state.stiffness,state.warp,state.seam)
+    for i in 0u64..state.nodes.len() {
+        let node=state.nodes[i]
+        let v=scale(sub(node.p,state.prior[i]),SILK_RATE9)
+        // Inelastic impacts and a velocity bound keep a cut or teleported
+        // collider from injecting unbounded energy into the next step.
+        node.v=scale(v,lo(if node.touched {0.67f32} else {1.0f32},4.0/hi(0.001,length(v))))
+        state.nodes.items.set(i,node)
+    }
+    state.steps+=1
+}

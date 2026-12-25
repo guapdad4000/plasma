@@ -1,0 +1,528 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// ThreadFit Pure-Blood Math, AVX2 8-Wide SIMD, Swept Capsules & Breeze Sampler
+// Coordinate convention: Right-Handed, Z-up, metres, seconds.
+// =============================================================================
+
+const PI: f32 = 3.14159265358979323846
+const TAU: f32 = 6.28318530717958647692
+
+@inline(always) fn sqrtf(x: f32) -> f32 { x.sqrt() }
+@inline(always) fn sqrt64(x: f64) -> f64 { x.sqrt() }
+@inline(always) fn sinf(x: f32) -> f32 { x.sin() }
+@inline(always) fn cosf(x: f32) -> f32 { x.cos() }
+@inline(always) fn tanf(x: f32) -> f32 { x.sin() / x.cos() }
+@inline(always) fn atan2f(y: f32, x: f32) -> f32 { y.atan2(x) }
+@inline(always) fn floorf(x: f32) -> f32 { x.floor() }
+@inline(always) fn ceilf(x: f32) -> f32 { x.ceil() }
+@inline(always) fn expf(x: f32) -> f32 { x.exp() }
+@inline(always) fn powf(x: f32, p: f32) -> f32 { x.pow(p) }
+
+@derive(Copy)
+struct V {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    z: f32 = 0.0
+}
+
+@inline(always)
+fn v3(x: f32, y: f32, z: f32) -> V { V { x, y, z } }
+
+@inline(always)
+fn v_zero() -> V { V { x: 0.0, y: 0.0, z: 0.0 } }
+
+@inline(always)
+fn lo(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline(always)
+fn hi(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline(always)
+fn clamp(x: f32, l: f32, h: f32) -> f32 { lo(hi(x, l), h) }
+
+@inline(always)
+fn sat(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+
+@inline(always)
+fn ramp(x: f32) -> f32 {
+    let a = sat(x)
+    a * a * (3.0 - 2.0 * a)
+}
+
+@inline(always)
+fn lerp1(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@inline(always)
+fn fabsf(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+@inline(always)
+fn f_good(x: f32) -> bool { x == x && fabsf(x) < 1.0e18 }
+
+@inline(always)
+fn v_good(a: V) -> bool { f_good(a.x) && f_good(a.y) && f_good(a.z) }
+
+@inline(always)
+fn v_add(a: V, b: V) -> V { V { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline(always)
+fn v_sub(a: V, b: V) -> V { V { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline(always)
+fn v_mul(a: V, s: f32) -> V { V { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+@inline(always)
+fn v_neg(a: V) -> V { V { x: -a.x, y: -a.y, z: -a.z } }
+
+@inline(always)
+fn v_dot(a: V, b: V) -> f32 { (a.x * b.x + a.y * b.y) + a.z * b.z }
+
+@inline(always)
+fn v_cross(a: V, b: V) -> V {
+    V {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+@inline(always)
+fn v_len2(a: V) -> f32 { v_dot(a, a) }
+
+@inline(always)
+fn v_len(a: V) -> f32 { sqrtf(v_dot(a, a) + 1.0e-18) }
+
+@inline(always)
+fn v_len_exact(a: V) -> f32 { sqrtf(v_dot(a, a)) }
+
+@inline(always)
+fn v_unit(a: V) -> V {
+    let l = v_len(a)
+    v_mul(a, 1.0 / l)
+}
+
+@inline(always)
+fn v_unit_safe(a: V) -> V {
+    let l2 = v_dot(a, a)
+    if l2 > 1.0e-24 { v_mul(a, 1.0 / sqrtf(l2)) } else { v_zero() }
+}
+
+@inline(always)
+fn v_cap(a: V, limit: f32) -> V {
+    let s = v_dot(a, a)
+    if s > limit * limit { v_mul(a, limit / sqrtf(s)) } else { a }
+}
+
+@inline(always)
+fn v_mix(a: V, b: V, t: f32) -> V {
+    V { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+}
+
+@inline(always)
+fn v_max_abs(a: V) -> f32 { hi(hi(fabsf(a.x), fabsf(a.y)), fabsf(a.z)) }
+
+@inline(always)
+fn v_eq_bits(a: V, b: V) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+// =============================================================================
+// 3x3 Rotation Matrix & Basis Spin (matches live.py spin_from_basis)
+// Columns are actor local axes expressed in world coordinates.
+// =============================================================================
+
+@derive(Copy)
+struct Mat3 {
+    // Row-major entries m[row][col]
+    m00: f32 = 1.0, m01: f32 = 0.0, m02: f32 = 0.0,
+    m10: f32 = 0.0, m11: f32 = 1.0, m12: f32 = 0.0,
+    m20: f32 = 0.0, m21: f32 = 0.0, m22: f32 = 1.0
+}
+
+fn mat3_id() -> Mat3 { Mat3 {} }
+
+fn mat3_rot_z(yaw: f32) -> Mat3 {
+    let c = cosf(yaw)
+    let s = sinf(yaw)
+    Mat3 { m00: c, m01: -s, m02: 0.0, m10: s, m11: c, m12: 0.0, m20: 0.0, m21: 0.0, m22: 1.0 }
+}
+
+// world = R * local
+@inline(always)
+fn mat3_mul_v(r: Mat3, v: V) -> V {
+    V {
+        x: r.m00 * v.x + r.m01 * v.y + r.m02 * v.z,
+        y: r.m10 * v.x + r.m11 * v.y + r.m12 * v.z,
+        z: r.m20 * v.x + r.m21 * v.y + r.m22 * v.z
+    }
+}
+
+// local = R^T * world  (equals row_vec @ R in numpy!)
+@inline(always)
+fn mat3_tmul_v(r: Mat3, v: V) -> V {
+    V {
+        x: r.m00 * v.x + r.m10 * v.y + r.m20 * v.z,
+        y: r.m01 * v.x + r.m11 * v.y + r.m21 * v.z,
+        z: r.m02 * v.x + r.m12 * v.y + r.m22 * v.z
+    }
+}
+
+// Local angular velocity (rad/s) from previous and current local-to-world bases.
+fn spin_from_basis(prev: Mat3, now: Mat3, rate: f32) -> V {
+    // d = prev^T * now
+    let d00 = prev.m00 * now.m00 + prev.m10 * now.m10 + prev.m20 * now.m20
+    let d01 = prev.m00 * now.m01 + prev.m10 * now.m11 + prev.m20 * now.m21
+    let d02 = prev.m00 * now.m02 + prev.m10 * now.m12 + prev.m20 * now.m22
+    let d10 = prev.m01 * now.m00 + prev.m11 * now.m10 + prev.m21 * now.m20
+    let d11 = prev.m01 * now.m01 + prev.m11 * now.m11 + prev.m21 * now.m21
+    let d12 = prev.m01 * now.m02 + prev.m11 * now.m12 + prev.m21 * now.m22
+    let d20 = prev.m02 * now.m00 + prev.m12 * now.m10 + prev.m22 * now.m20
+    let d21 = prev.m02 * now.m01 + prev.m12 * now.m11 + prev.m22 * now.m21
+    let d22 = prev.m02 * now.m02 + prev.m12 * now.m12 + prev.m22 * now.m22
+    let a = v3(0.5 * (d21 - d12), 0.5 * (d02 - d20), 0.5 * (d10 - d01))
+    let sn = v_len_exact(a)
+    let cs = 0.5 * (d00 + d11 + d22 - 1.0)
+    let theta = atan2f(sn, cs)
+    let scale = if sn < 1.0e-7 { rate } else { rate * theta / sn }
+    v_mul(a, scale)
+}
+
+// Exact Rodrigues transport for co-moving turning frames (Inertia.inl)
+@inline(always)
+fn transport_rodrigues(v: V, spin: V, h: f32) -> V {
+    let w2 = v_dot(spin, spin)
+    if w2 < 1.0e-12 { return v }
+    let w = sqrtf(w2)
+    let th = w * h
+    let axis = v_mul(spin, 1.0 / w)
+    let s = sinf(th)
+    let c = cosf(th)
+    let dot_av = v_dot(axis, v)
+    let cr = v_cross(axis, v)
+    v_add(v_sub(v_mul(v, c), v_mul(cr, s)), v_mul(axis, dot_av * (1.0 - c)))
+}
+
+// =============================================================================
+// 8-Wide AVX2 SIMD Vector Helpers (matches batches.inl, Project8.inl, WindBatch.inl)
+// =============================================================================
+
+@inline(always)
+fn splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+struct Triple8 {
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>
+}
+
+@inline(always)
+fn t8_zero() -> Triple8 { Triple8 { x: splat8(0.0), y: splat8(0.0), z: splat8(0.0) } }
+
+@inline(always)
+fn t8_splat(v: V) -> Triple8 { Triple8 { x: splat8(v.x), y: splat8(v.y), z: splat8(v.z) } }
+
+@inline(always)
+fn t8_add(a: Triple8, b: Triple8) -> Triple8 {
+    Triple8 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline(always)
+fn t8_sub(a: Triple8, b: Triple8) -> Triple8 {
+    Triple8 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline(always)
+fn t8_mul(a: Triple8, f: simd<f32, 8>) -> Triple8 {
+    Triple8 { x: a.x * f, y: a.y * f, z: a.z * f }
+}
+
+// Keep scalar addition order (no FMA) so SIMD matches scalar bit-for-bit for LocalSleep!
+@inline(always)
+fn t8_dot(a: Triple8, b: Triple8) -> simd<f32, 8> {
+    (a.x * b.x + a.y * b.y) + a.z * b.z
+}
+
+@inline(always)
+fn t8_cross(a: Triple8, b: Triple8) -> Triple8 {
+    Triple8 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+@inline(always)
+fn t8_norm(a: Triple8) -> simd<f32, 8> {
+    std.simd.f32x8.sqrt(t8_dot(a, a) + splat8(1.0e-18))
+}
+
+@inline(always)
+fn t8_select(mask: simd<bool, 8>, a: Triple8, b: Triple8) -> Triple8 {
+    Triple8 {
+        x: std.simd.f32x8.select(mask, a.x, b.x),
+        y: std.simd.f32x8.select(mask, a.y, b.y),
+        z: std.simd.f32x8.select(mask, a.z, b.z)
+    }
+}
+
+// Keep scalar add/mul order (no FMA) so SIMD matches scalar bit-for-bit
+@inline(always)
+fn t8_blend(a: Triple8, b: Triple8, t: simd<f32, 8>) -> Triple8 {
+    Triple8 {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t
+    }
+}
+
+@inline(always)
+fn t8_limit(v: Triple8, r: simd<f32, 8>) -> Triple8 {
+    let s = t8_dot(v, v)
+    let mask = s > (r * r)
+    let safe = std.simd.f32x8.select(mask, s, splat8(1.0))
+    let scaled = t8_mul(v, r / std.simd.f32x8.sqrt(safe))
+    t8_select(mask, scaled, v)
+}
+
+@inline(always)
+fn f8_sat(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.min(std.simd.f32x8.max(x, splat8(0.0)), splat8(1.0))
+}
+
+@inline(always)
+fn f8_abs(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.max(x, splat8(0.0) - x)
+}
+
+// Gather 8 V sites into Triple8 from an array of V
+@inline(always)
+fn t8_gather_v(pts: [V], idx: [i32; 8]) -> Triple8 {
+    let p0 = pts[idx[0].to_u64()]; let p1 = pts[idx[1].to_u64()]
+    let p2 = pts[idx[2].to_u64()]; let p3 = pts[idx[3].to_u64()]
+    let p4 = pts[idx[4].to_u64()]; let p5 = pts[idx[5].to_u64()]
+    let p6 = pts[idx[6].to_u64()]; let p7 = pts[idx[7].to_u64()]
+    let xs: [f32; 8] = [p0.x, p1.x, p2.x, p3.x, p4.x, p5.x, p6.x, p7.x]
+    let ys: [f32; 8] = [p0.y, p1.y, p2.y, p3.y, p4.y, p5.y, p6.y, p7.y]
+    let zs: [f32; 8] = [p0.z, p1.z, p2.z, p3.z, p4.z, p5.z, p6.z, p7.z]
+    Triple8 {
+        x: std.simd.f32x8.load_slice(xs, 0),
+        y: std.simd.f32x8.load_slice(ys, 0),
+        z: std.simd.f32x8.load_slice(zs, 0)
+    }
+}
+
+@inline(always)
+fn t8_scatter_v(mut pts: [V], idx: [i32; 8], v: Triple8) {
+    let xs: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ys: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let zs: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    std.simd.f32x8.store_slice(v.x, mut xs, 0)
+    std.simd.f32x8.store_slice(v.y, mut ys, 0)
+    std.simd.f32x8.store_slice(v.z, mut zs, 0)
+    pts[idx[0].to_u64()] = V { x: xs[0], y: ys[0], z: zs[0] }
+    pts[idx[1].to_u64()] = V { x: xs[1], y: ys[1], z: zs[1] }
+    pts[idx[2].to_u64()] = V { x: xs[2], y: ys[2], z: zs[2] }
+    pts[idx[3].to_u64()] = V { x: xs[3], y: ys[3], z: zs[3] }
+    pts[idx[4].to_u64()] = V { x: xs[4], y: ys[4], z: zs[4] }
+    pts[idx[5].to_u64()] = V { x: xs[5], y: ys[5], z: zs[5] }
+    pts[idx[6].to_u64()] = V { x: xs[6], y: ys[6], z: zs[6] }
+    pts[idx[7].to_u64()] = V { x: xs[7], y: ys[7], z: zs[7] }
+}
+
+// =============================================================================
+// Capsules, SweepBounds, and Swept Capsule Collision (Flow.cpp + SweepBounds.inl)
+// =============================================================================
+
+@derive(Copy)
+struct Capsule {
+    a: V = V {},
+    ra: f32 = 0.0,
+    b: V = V {},
+    rb: f32 = 0.0
+}
+
+fn cap_make(ax: f32, ay: f32, az: f32, ra: f32, bx: f32, by: f32, bz: f32, rb: f32) -> Capsule {
+    Capsule { a: v3(ax, ay, az), ra, b: v3(bx, by, bz), rb }
+}
+
+@inline(always)
+fn cap_axis_t(c: Capsule, p: V) -> f32 {
+    let ab = v_sub(c.b, c.a)
+    let len2 = v_dot(ab, ab)
+    if len2 > 1.0e-9 { sat(v_dot(v_sub(p, c.a), ab) / len2) } else { 0.0 }
+}
+
+@inline(always)
+fn cap_lerp(a: Capsule, b: Capsule, u: f32) -> Capsule {
+    Capsule {
+        a: v_mix(a.a, b.a, u),
+        ra: lerp1(a.ra, b.ra, u),
+        b: v_mix(a.b, b.b, u),
+        rb: lerp1(a.rb, b.rb, u)
+    }
+}
+
+@derive(Copy)
+struct SweepBounds {
+    low: V = V {},
+    high: V = V {}
+}
+
+fn sweep_bounds_new(a: Capsule, b: Capsule, pad: f32) -> SweepBounds {
+    let ux = lo(lo(a.a.x, a.b.x), lo(b.a.x, b.b.x))
+    let uy = lo(lo(a.a.y, a.b.y), lo(b.a.y, b.b.y))
+    let uz = lo(lo(a.a.z, a.b.z), lo(b.a.z, b.b.z))
+    let vx = hi(hi(a.a.x, a.b.x), hi(b.a.x, b.b.x))
+    let vy = hi(hi(a.a.y, a.b.y), hi(b.a.y, b.b.y))
+    let vz = hi(hi(a.a.z, a.b.z), hi(b.a.z, b.b.z))
+    let r = hi(hi(a.ra, b.ra), hi(a.rb, b.rb)) + pad
+    let guard = (1.0 + r + fabsf(ux) + fabsf(uy) + fabsf(uz) + fabsf(vx) + fabsf(vy) + fabsf(vz)) * 0.00001
+    let m = r + guard
+    SweepBounds {
+        low: v3(ux - m, uy - m, uz - m),
+        high: v3(vx + m, vy + m, vz + m)
+    }
+}
+
+@inline(always)
+fn sweep_possible(box: SweepBounds, x: V, y: V) -> bool {
+    !((x.z > box.high.z && y.z > box.high.z) || (x.z < box.low.z && y.z < box.low.z) ||
+      (x.y > box.high.y && y.y > box.high.y) || (x.y < box.low.y && y.y < box.low.y) ||
+      (x.x > box.high.x && y.x > box.high.x) || (x.x < box.low.x && y.x < box.low.x))
+}
+
+// Exact ThreadFit swept-sphere capsule test (Flow.cpp `collide` lines 54-83)
+fn collide_swept(mut x: V, last: V, a: Capsule, b: Capsule, pad: f32, friction: f32) -> bool {
+    let u0 = cap_axis_t(b, x)
+    let v0 = cap_axis_t(a, last)
+    let p0 = v_mix(b.a, b.b, u0)
+    let q0 = v_mix(a.a, a.b, v0)
+    let end = v_sub(x, p0)
+    let start = v_sub(last, q0)
+    let r0 = lerp1(b.ra, b.rb, u0) + pad
+    let d2 = v_dot(end, end)
+    let motion = v_sub(end, start)
+    let h2 = v_dot(motion, motion)
+    let dir = v_zero()
+    if h2 > 1.0e-9 {
+        let k = -v_dot(start, motion)
+        if k > 0.0 && k < h2 {
+            let t = k / h2
+            let near = v_add(start, v_mul(motion, t))
+            let radius = lerp1(lerp1(a.ra, a.rb, v0) + pad, r0, t)
+            let z = radius * radius - v_dot(near, near)
+            if z > 0.0 && v_dot(start, start) > radius * radius * 0.94 {
+                dir = v_unit(v_add(start, v_mul(motion, hi(0.0, t - sqrtf(z / h2)))))
+            }
+        }
+    }
+    if v_dot(dir, dir) < 0.1 {
+        if d2 >= r0 * r0 { return false }
+        dir = if d2 > 1.0e-12 {
+            v_unit(end)
+        } else if v_dot(start, start) > 1.0e-12 {
+            v_unit(start)
+        } else {
+            v3(0.0, 1.0, 0.0)
+        }
+    }
+    let depth = hi(0.0, r0 - v_dot(end, dir))
+    let slide = v_sub(motion, v_mul(dir, v_dot(motion, dir)))
+    x = v_sub(v_add(x, v_mul(dir, depth)), v_cap(slide, friction * depth))
+    let u1 = cap_axis_t(b, x)
+    let p1 = v_mix(b.a, b.b, u1)
+    let r1 = lerp1(b.ra, b.rb, u1) + pad
+    let s = v_sub(x, p1)
+    if v_dot(s, s) < r1 * r1 {
+        let sn = if v_dot(s, s) > 1.0e-12 { v_unit(s) } else { dir }
+        x = v_add(p1, v_mul(sn, r1))
+    }
+    true
+}
+
+// =============================================================================
+// WindSource & Exact Breeze Gust Sampler (Breeze.inl)
+// =============================================================================
+
+@derive(Copy)
+struct WindSource {
+    velocity: V = V {},
+    gradient: V = V {},
+    bias: f32 = 1.0
+}
+
+fn wind_source(vx: f32, vy: f32, vz: f32, gx: f32, gy: f32, gz: f32, bias: f32) -> WindSource {
+    WindSource { velocity: v3(vx, vy, vz), gradient: v3(gx, gy, gz), bias }
+}
+
+fn wind_uniform(v: V) -> WindSource {
+    WindSource { velocity: v, gradient: v_zero(), bias: 1.0 }
+}
+
+@inline(always)
+fn wind_active(s: WindSource) -> bool {
+    v_dot(s.velocity, s.velocity) > 1.0e-10
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn breeze_value(key_in: u32) -> f32 {
+    let k1 = (key_in ^ (key_in >> 16)) * 0x7feb352du32
+    let k2 = (k1 ^ (k1 >> 15)) * 0x846ca68bu32
+    let k3 = k2 ^ (k2 >> 16)
+    ((k3 >> 8).to_f32() * (2.0 / 16777216.0) - 1.0) * 1.73205081
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn breeze_band(x: f32, key: u32) -> f32 {
+    let k = x.to_u32()
+    let s = x - k.to_f32()
+    let t = 1.0 - s
+    let a = t * t * t
+    let b = s * s * s
+    let f = a * breeze_value(key + k) +
+            (4.0 - 6.0 * s * s + 3.0 * b) * breeze_value(key + k + 1) +
+            (4.0 - 6.0 * t * t + 3.0 * a) * breeze_value(key + k + 2) +
+            b * breeze_value(key + k + 3)
+    f * 0.24075
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn breeze_air(travel: f32, key: u32) -> f32 {
+    0.805 * breeze_band(travel * 0.58, key) +
+    0.515 * breeze_band(travel * 1.82, key + 0x06cfa2a1u32) +
+    0.293 * breeze_band(travel * 5.36, key + 0x71738b89u32)
+}
+
+@overflow(wrap)
+fn fit_sample_wind(sources: [WindSource], seconds: f32, intensity: f32, seed: u32, mut dest: Vec<WindSource>) -> i32 {
+    let n = sources.len()
+    if n < 1 || n > 4 || !(intensity >= 0.0 && intensity <= 0.4) || !(seconds >= 0.0 && seconds <= 86400.0) {
+        return -1
+    }
+    dest.clear()
+    for j in 0u64..n {
+        let r = sources[j]
+        if !v_good(r.velocity) || !v_good(r.gradient) || !f_good(r.bias) || v_dot(r.velocity, r.velocity) > 324.01 {
+            return -2
+        }
+        let out_r = r
+        if intensity > 0.0 && wind_active(r) {
+            let v = r.velocity
+            let u = v_len(v)
+            let key = seed + j.to_u32() * 0x08d12e07u32
+            let distance = seconds * u
+            let along = clamp(breeze_air(distance, key), -2.1, 2.1)
+            let lateral = clamp(breeze_air(distance, key + 0x34398aa1u32), -2.2, 2.2)
+            let up = clamp(breeze_air(distance, key + 0x5d935925u32), -2.2, 2.2)
+            let mean = hi(0.1, 1.0 + intensity * along)
+            let crosswind = 0.68 * intensity * lateral
+            let dir = v3(v.x - crosswind * v.y, v.y + crosswind * v.x, v.z + 0.32 * u * intensity * up)
+            out_r.velocity = v_mul(dir, lo(18.0, u * mean) / v_len(dir))
+        }
+        dest.push(out_r)
+    }
+    0
+}

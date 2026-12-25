@@ -1,0 +1,25 @@
+namespace plasma
+
+// Use equal near distances to defer one sibling at every possible level.
+// The leftmost leaf tests stable tie handling and the full stack capacity.
+test "deepest legal BVH holds 48 deferred siblings and visits left ties first" {
+    let m = mesh_new()
+    let box = Box { lo: vec(-1.0,-1.0,0.0), hi:vec(1.0,1.0,0.0) }
+    let mask = 1u32 << SOLID
+    let leaf = Node { box, first:0, count:1, mask }
+    m.nodes.push(leaf)
+    for i in 0u32..48u32 {
+        let parent = if i==0 {0u32} else {2*i-1}
+        m.nodes.items.set(parent.to_u64(),Node { box,first:2*i+1,count:0,mask })
+        m.nodes.push(leaf)
+        m.nodes.push(Node { box,first:1,count:1,mask })
+    }
+    for i in 0u32..2u32 {
+        m.faces.push(Face {a:0,b:1,c:2,kind:SOLID})
+        m.tri.push(Tri { a:vec(-1.0,-1.0,0.0),ab:vec(2.0,0.0,0.0),ac:vec(1.0,2.0,0.0),mask })
+    }
+    let ray = Ray {o:vec(0.0,0.0,1.0), d:vec(0.0,0.0,-1.0)}
+    assert trace(m,ray,VISIBLE,2.0,false).id==0
+    assert trace(m,ray,VISIBLE,2.0,true).id==0
+    assert trace(m,ray,VISIBLE,1.0,false).id == -1
+}

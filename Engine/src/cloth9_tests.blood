@@ -1,0 +1,119 @@
+namespace plasma
+
+// Two flat rectangular swatches in metres, with a small off-grid tuck.
+// This exercises the solver independently of Flight's cooked data.
+fn swatches9() -> Vec<V> {
+    let raw:Vec<V> = Vec.with_capacity(SILK_COUNT9)
+    for panel in 0u64..2u64 {
+        let g=loom9(panel)
+        for y in 0u64..(g.nv*g.dv+1) {
+            for x in 0u64..(g.nu*g.du+1) {
+                let t=x.to_f32()/g.du.to_f32()
+                let s=y.to_f32()/g.dv.to_f32()
+                let z=if x==3 && y==5 {0.003f32} else {0.0f32}
+                raw.push(vec(0.024*t,0.024*s+panel.to_f32(),z))
+            }
+        }
+    }
+    raw
+}
+
+test "silk9 preserves fine pleats at rest, integrates gravity and holds both gathered seams" {
+    let raw=swatches9()
+    let out=Vec.filled(SILK_COUNT9,V {})
+    let state=Cloth9 {gravity:0.0,wind:0.0}
+    cloth9(mut state,raw,mut out,0.0)?
+    let initial=cloth_stats9(state)
+    assert initial.particles==2213 && initial.links==12602 && initial.pins==51
+    assert initial.rms==0.0 && initial.max_strain==0.0
+    assert out[5*267+3].z==0.003
+    state.gravity=9.81
+    cloth9(mut state,raw,mut out,0.25)?
+    let s=cloth_stats9(state)
+    assert s.steps==SILK_PRE9+30 && s.contacts==0 && s.pin_error==0.0
+    assert s.rms>0.02 && s.max_offset<0.2
+    assert s.mean_strain<0.01 && s.max_strain<0.15
+    assert out[266].z< -0.02 && out[38715+360].z< -0.02
+    assert out[0].z==0.0 && out[38715].z==0.0
+    assert out[266].z==state.nodes[38].p.z
+    assert out[83839].z==state.nodes[2212].p.z
+}
+
+test "silk9 responds to wind, advances five substeps per movie frame and replays deterministically" {
+    let raw=swatches9()
+    let out=Vec.filled(SILK_COUNT9,V {})
+    let state=Cloth9 {gravity:0.0}
+    cloth9(mut state,raw,mut out,0.0)?
+    let first=out[266]
+    assert cloth_stats9(state).rms>0.005
+    cloth9(mut state,raw,mut out,1.0/24.0)?
+    let next=out[266]
+    assert state.steps==SILK_PRE9+5 && length(sub(first,next))>0.0001
+    cloth9(mut state,raw,mut out,1.0/24.0)?
+    assert state.steps==SILK_PRE9+5 && length(sub(out[266],next))==0.0
+    cloth9(mut state,raw,mut out,0.0)?
+    assert state.steps==SILK_PRE9 && length(sub(out[266],first))==0.0
+    cloth9(mut state,raw,mut out,1.0/24.0)?
+    assert length(sub(out[266],next))==0.0
+}
+
+test "silk9 finite ball contact deflects the free hem, bad actor ranges clear stale guards" {
+    let raw=swatches9()
+    let out=Vec.filled(SILK_COUNT9,V {})
+    let state=Cloth9 {wind:0.0,gravity:0.0}
+    let p=add(raw[266],V {z: -0.005})
+    state.guards.push(Guard9 {old:p,p,r:0.018})
+    cloth9(mut state,raw,mut out,0.0)?
+    let s=cloth_stats9(state)
+    assert s.contacts>0 && s.pin_error==0.0
+    assert out[266].z>0.01 && out[266].z<0.06
+    let empty:Vec<Vertex> = []
+    colliders9(mut state,empty,empty)
+    assert state.guards.len()==0
+}
+
+test "silk9 bypass follows lift with no integration and rejects wrong sizes, times and settings" {
+    let raw=swatches9()
+    let out=Vec.filled(SILK_COUNT9,V {})
+    let state=Cloth9 {enabled:false}
+    cloth9(mut state,raw,mut out,0.0)?
+    assert out[83839].x==raw[83839].x
+    cloth9(mut state,raw,mut out,8.9)?
+    assert state.nodes.len()==0 && state.steps==0
+    assert out[0].x>2.0 && out[38715].z>0.7
+    let empty:Vec<V> = []
+    let size=try {cloth9(mut state,empty,mut out,0.0)?;false} catch {std.Malformed {..}=>true}
+    let time=try {cloth9(mut state,raw,mut out, -1.0)?;false} catch {std.Malformed {..}=>true}
+    state.density=0.0
+    let mass=try {cloth9(mut state,raw,mut out,0.0)?;false} catch {std.Malformed {..}=>true}
+    assert size && time && mass
+}
+
+test "silk9 launch drives two free hems while the seams follow the shot and the offscreen state holds" {
+    let raw=swatches9()
+    let out=Vec.filled(SILK_COUNT9,V {})
+    let state=Cloth9 {}
+    // Start from rest at 7.25 seconds to isolate the launch without a
+    // full movie pre-roll. The two air pulses peak at 7.39 and 7.77.
+    rig_silk9(mut state,raw)
+    state.steps=SILK_PRE9+870
+    cloth9(mut state,raw,mut out,7.50)?
+    let s=cloth_stats9(state)
+    assert s.steps==SILK_PRE9+900 && s.pin_error==0.0
+    assert s.rms>0.02 && s.max_offset<0.5 && s.mean_strain<0.02
+    for panel in 0u64..2u64 {
+        let g=loom9(panel)
+        let edge=g.offset+g.nu*g.du
+        let track=silk_track9(panel,7.50)
+        assert length(sub(out[g.offset],add(raw[g.offset],track)))==0.0
+        assert length(sub(out[edge],add(raw[edge],track)))>0.01
+    }
+    state.steps=SILK_PRE9+1080
+    cloth9(mut state,raw,mut out,9.0)?
+    let frozen=out[266]
+    cloth9(mut state,raw,mut out,33.49)?
+    assert state.steps==SILK_PRE9+1080 && length(sub(out[266],frozen))==0.0
+    state.enabled=false
+    cloth9(mut state,raw,mut out,0.0)?
+    assert state.nodes.len()==0 && state.links.len()==0 && state.steps==0
+}

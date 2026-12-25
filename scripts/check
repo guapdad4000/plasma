@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+(cd Engine/src && blood check && blood lint && blood test --release && blood test --release --guard)
+mkdir -p build
+tmp=$(mktemp -d build/check-XXXXXXXX)
+exe=./Engine/bin/plasma
+"$exe" --self-check
+"$exe" flight scene/Flight.pflight audit >"$tmp/audit.json"
+"$exe" flight scene/Flight.pflight still 12 "$tmp/still.png" 640 2
+"$exe" flight scene/Flight.pflight movie 640 2 0 13 >"$tmp/take.rgb" 2>"$tmp/frames.log"
+ffmpeg -v error -i "$tmp/still.png" -f rawvideo -pix_fmt rgb24 "$tmp/still.rgb"
+tail -c $((640*360*3)) "$tmp/take.rgb" | cmp - "$tmp/still.rgb"
+"$exe" verify Recipes/Controls.plasma Proof/Prisma >"$tmp/replay.jsonl"
+cmp "$tmp/replay.jsonl" Proof/Comparison.jsonl
+cat "$tmp/audit.json"
+echo "Checks passed. Files in $tmp"

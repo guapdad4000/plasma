@@ -1,0 +1,114 @@
+namespace plasma
+
+// One diffuse exchange from the first visible blocker, retaining the
+// blocker's own dye and surface colour. Farther hits lose influence.
+fn exchange7(scene:Studio4,p:V,n:V,s:Samples) -> V {
+    let phi=TAU*at(s,4)
+    let d=at(s,5)
+    let t=perp(n)
+    let plane=add(scale(t,phi.cos()),scale(cross(n,t),phi.sin()))
+    let hemi=add(scale(n,(1.0-d).sqrt()),scale(plane,d.sqrt()))
+    let cover=trace(scene.m,Ray {o:p,d:hemi},VISIBLE,0.48,false)
+    let bounce=add(vec(0.090,0.091,0.126),scale(vec(0.080,0.113,0.149),sat(hemi.z)))
+    if cover.id<0 {return bounce}
+    let f=scene.m.faces[cover.id.to_u64()]
+    let owner=coat_index6(scene,f)
+    let mat=raster_finish4(scene.coats[owner].paint,f,scene.m.points[f.a.to_u64()],
+                          scene.m.points[f.b.to_u64()],scene.m.points[f.c.to_u64()],cover.u,cover.v)
+    let other=mul(mat.color,scene.coats[owner].paint.tint)
+    let occ=1.0/(1.0+cover.t*29.0)
+    let emission=scale(other,0.108+0.18*sat(dot(normal(scene.m,cover),scene.light.y)))
+    mix(bounce,emission,0.91*occ)
+}
+
+// Prisma studio.hpp's rectangular light sampling and analytic silk lobe,
+// now evaluated on the editable, skinned character. A finite back-face ray
+// estimates thickness in world units for the warm skin transmission.
+fn illuminate7(film:Cinema7,p:V,ng:V,eye:V,m:Stock7,s:Samples) -> V {
+    let n=unit(sub(add(ng,m.bump),scale(ng,dot(ng,m.bump))))
+    let origin=add(p,scale(ng,0.00023))
+    let reflected=reflect(neg(eye),n)
+    let edge=1.0-sat(dot(n,eye))
+    let fresnel=0.036+0.69*p5(edge)
+    let env=exchange7(film.scene,origin,ng,s)
+    let self_mask:f32=1.0
+    if m.rough<0.52 && dot(reflected,ng)>0.004 {
+        let t=perp(ng)
+        let phi=TAU*at(s,12)
+        let cone=add(scale(t,phi.cos()),scale(cross(ng,t),phi.sin()))
+        let dir=unit(add(reflected,scale(cone,(0.05+sq(m.rough)*2.0)*at(s,13).sqrt())))
+        if trace(film.scene.m,Ray {o:origin,d:dir},VISIBLE,film.scene.reach,true).id>=0 {
+            self_mask=0.16+0.52*m.rough
+        }
+    }
+    let direct=V {}
+    let spec=V {}
+    let dim:u32=6
+    for lamp in film.boxes {
+        let delta=sub(panel_sample(lamp,at(s,dim),at(s,dim+1)),origin)
+        dim+=2
+        let distance=hi(0.001,length(delta))
+        let l=over(delta,distance)
+        let flux=lamp.power*sat(-dot(l,lamp.normal))/sq(distance)
+        let gn=dot(ng,l)
+        let nl=dot(n,l)
+        if gn<=0.0 {
+            if m.scatter>0.0 {
+                let ray=Ray {o:sub(p,scale(ng,0.00029)),d:l}
+                let back=trace(film.scene.m,ray,VISIBLE,0.045,false)
+                if back.id>=0 {
+                    let through=scale(vec(1.0,0.262,0.091),m.scatter*(-gn)*flux*(-back.t*107.0).exp())
+                    direct=add(direct,mul(through,lamp.rgb))
+                }
+            }
+            continue
+        }
+        let blocked=trace(film.scene.m,Ray {o:origin,d:l},VISIBLE,distance,true).id>=0
+        let mask:f32=if blocked {0.015+0.26*m.wrap} else {1.0}
+        let cosine=sat((nl+m.wrap)/(1.0+m.wrap))
+        direct=add(direct,scale(lamp.rgb,cosine*flux*mask))
+        let panel=silk(lamp,origin,reflected,m.rough)
+        let gain=if m.metal {m.gloss} else {m.gloss*fresnel}
+        let sheen=m.sheen*sq(edge)*cosine*flux
+        spec=add(spec,scale(lamp.rgb,(self_mask*panel*gain*ease(0.0,0.11,dot(ng,reflected))+sheen)*mask))
+    }
+    if m.metal {
+        let room=studio_radiance5(raster_dot(film.scene.axes,reflected))
+        return mul(add(spec,scale(room,0.48)),mix(m.color,splat(1.0),p5(edge)))
+    }
+    add(mul(add(direct,env),m.color),spec)
+}
+fn expose7(film:Cinema7,ray:Ray,h:Hit,s:Samples) -> V {
+    let face=film.scene.m.faces[h.id.to_u64()]
+    let idx=coat_index6(film.scene,face)
+    let i=face.a.to_u64()
+    let j=face.b.to_u64()
+    let k=face.c.to_u64()
+    let a=film.scene.m.points[i]
+    let b=film.scene.m.points[j]
+    let c=film.scene.m.points[k]
+    let v=sample(film.scene.m,h)
+    let eye=neg(ray.d)
+    let ng=if dot(eye,v.n)<0.0 {neg(v.n)} else {v.n}
+    let style=film.scene.coats[idx].paint
+    let mat=raster_finish4(style,face,a,b,c,h.u,h.v)
+    let code=if style.atelier6 {a.attr.z.to_u32()} else {99u32}
+    if code==MAT_GLINT {return scale(mat.color,3.4)}
+    let p=mesh_interpolate(h,film.rest[i],film.rest[j],film.rest[k])
+    // Project a pixel footprint onto the local surface, tapering pore
+    // contrast along silhouettes and on distant or small figures.
+    let footprint=film.pixel_span*h.t/(film.lens.distance*style.size*hi(0.51,dot(ng,eye)))
+    let detail=ease(0.0032,0.00064,footprint)
+    let stock=stock7(mat,code,p,v.attr,detail,style.look6.head)
+    stock.color=mul(stock.color,style.tint)
+    stock.bump=bump7(sub(film.rest[j],film.rest[i]),sub(film.rest[k],film.rest[i]),
+                     sub(b.p,a.p),sub(c.p,a.p),stock.bump)
+    let color=illuminate7(film,v.p,ng,eye,stock,s)
+    if mat.kind>=4 {
+        let key=unit(sub(film.boxes[0].p,v.p))
+        let glass=glass_trace6(film.scene,face,v,ng,mat,key,s)
+        let amount=window_transmission6(mat.kind,mat.rough,raster_dot(film.scene.axes,ng))
+        return mix(color,glass,amount)
+    }
+    color
+}

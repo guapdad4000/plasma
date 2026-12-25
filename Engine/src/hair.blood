@@ -1,0 +1,235 @@
+namespace plasma
+
+fn hair_edge(a:f32) -> f32 {
+    curve(absf(a),[vec(0.0,1.075,0.0), vec(0.34,1.054,0.0), vec(0.63,1.003,0.0), vec(0.892,0.949,0.0), vec(0.97,0.89,0.0), vec(1.015,0.69,0.0), vec(1.07,0.576,0.0), vec(1.097,0.383,0.0), vec(1.177,0.309,0.0), vec(1.218,-0.144,0.0), vec(1.26,-0.163,0.0), vec(1.337,0.17,0.0), vec(1.526,0.223,0.0), vec(1.742,0.078,0.0), vec(1.852,-0.17,0.0), vec(2.015,-0.373,0.0), vec(2.342,-0.617,0.0), vec(2.863,-0.688,0.0), vec(PI,-0.68,0.0)])
+}
+fn hair_shell(a:f32,z:f32,lift:f32) -> V {
+    let p=face_skull(a,z)
+    add(p,scale(unit(sub(p,vec(0.0,0.22,0.358))),lift))
+}
+
+// Each guide gives the entry angle, crest height and exit angle on the
+// scalp, followed by the coordinates of the free end on the right side.
+@derive(Copy)
+struct HairGuide { arc:V, tip:V }
+fn hair_guide(row:u64) -> HairGuide {
+    let paths=[
+        HairGuide {arc:vec(0.141,1.824,0.067),tip:vec(0.078,0.081,-1.612)},
+        HairGuide {arc:vec(0.439,1.661,0.184),tip:vec(0.218,0.082,-1.673)},
+        HairGuide {arc:vec(0.758,1.386,0.307),tip:vec(0.353,0.071,-1.530)},
+        HairGuide {arc:vec(1.035,1.064,0.457),tip:vec(0.503,0.065,-1.471)},
+        HairGuide {arc:vec(1.157,0.716,0.626),tip:vec(0.681,0.065,-1.570)},
+        HairGuide {arc:vec(1.36,0.44,0.858),tip:vec(0.857,0.046,-1.437)}
+    ]
+    paths[row]
+}
+
+// Flatten using square-root distance from the crest, then bend the
+// interpolated chart coordinates back over the surface of the skull.
+@derive(Copy)
+struct HairStroke { x0:f32, x1:f32, y0:f32, y1:f32, crest:f32 }
+fn hair_stroke(row:u64,seam:bool) -> HairStroke {
+    let g=hair_guide(row).arc
+    let z0=hair_edge(g.x)+(if seam {0.004} else {0.077})
+    let z1=if seam {hair_edge(PI-g.z)+0.277} else {-0.004-0.015*row.to_f32()}
+    let l=(1.842-z0).sqrt()
+    let r=(1.842-z1).sqrt()
+    let x0=g.x.sin()*l
+    let x1=g.z.sin()*r
+    HairStroke { x0,x1,y0:-g.x.cos()*l,y1:g.z.cos()*r,crest:(1.842-g.y).sqrt()-0.5*(x0+x1) }
+}
+fn hair_point(path:HairStroke,t:f32) -> V {
+    let x=mixf(path.x0,path.x1,t)+(path.crest+0.043*(TAU*t).sin())*(PI*t).sin()
+    vec(x,mixf(path.y0,path.y1,t),0.0)
+}
+fn hair_seam(mut m:Model,side:f32,right:u64) {
+    part(mut m,MAT_HAIR,14,185,false,side<0.0)
+    let head=bind(HEAD)
+    let row=right.to_f32()-1.0
+    let b=hair_stroke(right,true)
+    let a=if right==0 { b } else { hair_stroke(right-1,true) }
+    for j in 0u64..186u64 {
+        let v=j.to_f32()/185.0
+        let r=hair_point(b,v)
+        let l=if right==0 { vec(-r.x,r.y,r.z) } else { hair_point(a,v) }
+        let marks=0.36+0.17*(431.0*v+row).sin()+0.135*(247.0*v+row*2.78+2.0*(123.0*v).sin()).cos()
+        for i in 0u64..15u64 {
+            if stage_skip6(mut m) {continue}
+            let u=i.to_f32()/14.0
+            let d=mix(l,r,u)
+            let angle=side*d.x.atan2(-d.y)
+            let h=hi(hair_edge(angle),1.842-dot(d,d))
+            let k=u-0.5
+            let t=v+0.168*k*k+0.009*(31.0*v).sin()*k
+            let phi=TAU*(74.0*t+0.127*(121.0*t).sin()+0.055*(234.0*t).cos())
+            let fuzz=marks*bell((k+0.009*(121.0*v).sin())/(0.103+0.026*(337.0*v+0.8*row).cos()))
+            let split=0.887*bell((k+0.007*(167.0*v).cos())/0.054)
+            let c=mix(srgb(0x121015),srgb(0x413233),(0.34+0.615*bell(k/0.32))*(0.41+0.27*phi.sin()+0.19*(1.63*phi).sin()))
+            c=mix(c,srgb(0xc88962),ease(1.0,0.85,v)*hi(fuzz,split))
+            emit(mut m,face_origin(hair_shell(angle,h,0.022)),c,V {},head)
+        }
+    }
+}
+fn hair_pendant(end:V,tip:V,side:f32,sway:f32,t:f32) -> V {
+    let x=mixf(end.x,tip.x,ease(0.0,0.85,t))+side*0.012*(PI*t).sin()*sway
+    let y=end.y-0.018*(1.0-(-t*8.0).exp())+(tip.y-end.y+0.018)*ease(0.0,0.905,t)
+    vec(x,y,mixf(end.z,tip.z,t))
+}
+fn hair_width(row:f32,total:f32,root:f32,d:f32) -> f32 {
+    let cap=curve(total-d,[vec(0.0,0.008,0.0), vec(0.053,0.34,0.0), vec(0.101,0.622,0.0), vec(0.125,0.529,0.0), vec(0.148,0.84,0.0), vec(0.202,1.0,0.0)])
+    (0.072-0.0027*row)*(0.15+0.85*ease(0.0,0.158,d))*(1.0-0.502*ease(0.707,1.073,d/root))*cap
+}
+
+@derive(Copy)
+struct HairSample { p:V, dist:f32 }
+fn hair_at(spine:[V],arc:[f32],ticks:[f32],count:f32,u:f32) -> HairSample {
+    let t=sat(u/count)*ticks[ticks.len()-1]
+    let left:u64=1
+    let right=ticks.len()-1
+    while left<right {
+        let mid=(left+right)/2
+        if ticks[mid]<t {left=mid+1} else {right=mid}
+    }
+    let v=rangef(ticks[left-1],ticks[left],t)
+    HairSample {p:mix(spine[left-1],spine[left],v),dist:mixf(arc[left-1],arc[left],v)}
+}
+
+fn hair_braid(mut m:Model,side:f32,index:u64) {
+    let k=if side<0.0 {5-index} else {6+index}
+    let row=index.to_f32()
+    let path=hair_stroke(index,false)
+    let spine:Vec<V> = Vec.with_capacity(303)
+    for i in 0u64..211u64 {
+        let v=i.to_f32()/210.0
+        let d=hair_point(path,v)
+        let a=side*d.x.atan2(-d.y)
+        let h=hi(hair_edge(a)+0.019,1.842-dot(d,d))
+        spine.push(hair_shell(a,h,0.008+0.019*ease(0.0,0.047,v)))
+    }
+    let end=spine[210]
+    let g=hair_guide(index).tip
+    let tip=vec(side*g.x,(g.y+0.051)/0.075,g.z+0.012*side*(3.25*row).cos())
+    let sway=(1.25*row).cos()
+    for i in 1u64..93u64 { spine.push(hair_pendant(end,tip,side,sway,i.to_f32()/92.0)) }
+    let hinges:[f32;3]=[-0.421,-0.735,-1.043]
+    for i in 0u64..3u64 {
+        m.anchors[k*3+i]=face_origin(hair_pendant(end,tip,side,sway,(hinges[i]-end.z)/(tip.z-end.z)))
+    }
+
+    // Measure the centerline, then vary stitch pitch with the local taper.
+    let arc:Vec<f32> = Vec.with_capacity(303)
+    arc.push(0.0)
+    for i in 1u64..303u64 {
+        let d=arc[i-1]+length(sub(spine[i],spine[i-1]))
+        arc.push(d)
+    }
+    let total=arc[302]
+    let root=arc[210]
+    let ticks:Vec<f32> = Vec.with_capacity(303)
+    ticks.push(0.0)
+    let step=hi(0.057,1.531*hair_width(row,total,root,arc[0]))
+    for i in 1u64..303u64 {
+        let next=hi(0.057,1.531*hair_width(row,total,root,arc[i]))
+        let t=ticks[i-1]+2.0*(arc[i]-arc[i-1])/(next+step)
+        ticks.push(t)
+        step=next
+    }
+    let count=ticks[302].round()
+    let rings=count.to_u64()*8
+    part(mut m,MAT_HAIR,20,rings,true,false)
+    for j in 0..(rings+1) {
+        let along=j.to_f32()/rings.to_f32()*count
+        let phase=TAU*(along+0.28*row+0.113*side)
+        for i in 0u64..21u64 {
+            if stage_skip6(mut m) {continue}
+            let aa=TAU*(i.to_f32()/20.0)
+            let sn=aa.sin()
+            let cs=aa.cos()
+            let hand:f32=if sn<0.0 {-1.0} else {1.0}
+            let w=2.0*sat(absf(sn)).asin()/PI
+            let weave=0.726*(1.0-(1.0-w).pow(2.25))*ease(0.0,1.4,along)*ease(0.0,1.5,count-along)
+            let a=along+weave
+            let site=hair_at(spine,arc,ticks,count,a)
+            let p=site.p
+            let dist=site.dist
+            let t=unit(sub(hair_at(spine,arc,ticks,count,a+0.13).p,hair_at(spine,arc,ticks,count,a-0.13).p))
+            let n=unit(cross(t,sub(p,vec(0.0,0.2,0.297))))
+            let u=unit(cross(n,t))
+            let groove=sat((PI*w).sin())
+            let ridge=phase+hand*0.862*groove.pow(0.47)
+            let swell=absf((ridge*0.5).sin())
+            let remaining=total-dist
+            let woven=ease(0.127,0.160,remaining)
+            let angle=aa+(if cs>=0.0 {1.0} else {-1.0})*0.12*(phase-0.31).sin()*cs*cs
+            let r=hair_width(row,total,root,dist)*(1.19-0.12*ease(0.71,1.05,dist/root))*(1.025+(-0.275+0.198*swell+0.24*groove.pow(0.49)*swell)*woven)
+            let surface=add(p,scale(add(scale(n,angle.sin()),scale(scale(u,0.916),angle.cos())),r))
+            let crown=(0.61+0.39*absf(cs).pow(0.7))*ease(0.0,0.185,w)*ease(1.0,0.70,w)
+            let fibers=0.935+0.075*(2.61*along+1.32*row).sin()+0.051*(5.5*along+3.0*hand).sin()
+            fibers+=0.047*(ridge*3.0+0.88*w).sin()
+            fibers+=0.065*(ridge*4.0-0.4*w).sin()
+            let gain=(0.114+0.91*crown)*(0.076+0.90*ease(0.17,0.875,swell))*fibers
+            let gleam=bell((w-0.445)/0.192)*bell(((ridge-0.55).cos()+0.83)/0.324)
+            let c=mix(mix(srgb(0x0c090d),srgb(0x4a4447),gain),srgb(0x8d7b70),gleam*0.314)
+            c=mix(mix(srgb(0x0d0a0f),srgb(0x574d4f),(0.18+0.56*bell((w-0.265)/0.182))*ease(0.138,0.088,remaining)),c,woven)
+            let b0=ease(-0.09,0.09,hinges[0]-p.z)
+            let b1=ease(-0.09,0.09,hinges[1]-p.z)
+            let b2=ease(-0.09,0.09,hinges[2]-p.z)
+            let weights=bind4(HEAD,1.0-b0,plait(k,0),b0-b1,plait(k,1),b1-b2,plait(k,2),b2)
+            emit(mut m,face_origin(surface),c,V {},weights)
+        }
+    }
+}
+
+fn hair(mut m:Model) {
+    part(mut m,MAT_SKIN,84,38,true,false)
+    for j in 0u64..39u64 {
+        let z=1.484+0.187*(j.to_f32()/38.0)
+        let front=curve(z,[vec(1.484,-0.062,0.0), vec(1.536,-0.072,0.0), vec(1.565,-0.083,0.0), vec(1.61,-0.102,0.0), vec(1.671,-0.119,0.0)])
+        let back=curve(z,[vec(1.484,0.079,0.0), vec(1.54,0.066,0.0), vec(1.584,0.046,0.0), vec(1.624,0.022,0.0), vec(1.671,0.014,0.0)])
+        let r=curve(z,[vec(1.484,0.084,0.0), vec(1.532,0.064,0.0), vec(1.58,0.056,0.0), vec(1.608,0.055,0.0), vec(1.671,0.062,0.0)])
+        let weights=blend(CHEST,NECK,ease(1.544,1.62,z))
+        for i in 0u64..85u64 {
+            if stage_skip6(mut m) {continue}
+            let a=TAU*(i.to_f32()/84.0-0.5)
+            let band=absf(a)-(0.35+1.23*ease(1.50,1.64,z))
+            let tendon=bell(band/0.175)
+            let x=(r+0.0018*tendon)*a.sin()
+            let y=mixf(front,back,0.5-0.5*a.cos())-0.0018*tendon
+            let c=mix(srgb(0x824830),srgb(0xb47853),0.88-0.4*bell((z-1.588)/0.043)*sat(a.cos())-0.24*bell((band+0.2)/0.14))
+            emit(mut m,vec(x,y,z),c,V {},weights)
+        }
+    }
+    let head=bind(HEAD)
+    part(mut m,MAT_HAIR,272,71,true,false)
+    for j in 0u64..72u64 {
+        let v=j.to_f32()/71.0
+        for i in 0u64..273u64 {
+            if stage_skip6(mut m) {continue}
+            let a=(i.to_f32()/272.0-0.5)*TAU
+            let z=mixf(hair_edge(a),1.842,(v*PI*0.5).sin())
+            z+=(0.013*(18.0*a).cos()+0.016*(124.0*a).sin())*bell(v/0.035)
+            let c=mix(srgb(0x17151a),srgb(0x352d2d),0.49+0.263*(a*93.0+z*19.0).sin()+0.13*(a*167.0-z*13.0).sin())
+            emit(mut m,face_origin(hair_shell(a,z,0.016)),c,V {},head)
+        }
+    }
+    hair_seam(mut m,1.0,0)
+    for side in 0u64..2u64 {
+        let s:f32=if side==0 {-1.0} else {1.0}
+        for row in 0u64..6u64 {
+            hair_braid(mut m,s,row)
+            if row<5 {hair_seam(mut m,s,row+1)}
+        }
+        if m.crowd {continue}
+        for i in 0u64..124u64 {
+            let path:Vec<V> = Vec.with_capacity(6)
+            let a=i.to_f32()*0.01024+0.002*(i.to_f32()*36.0).cos()
+            for j in 0u64..6u64 {
+                let t=0.2*j.to_f32()
+                let angle=s*(a+0.009*(PI*t).sin()+t*0.052*(a*11.54).sin())
+                let z=hair_edge(a)-0.031*fract(i.to_f32()*0.618)+t*0.105
+                path.push(face_origin(hair_shell(angle,z,0.022)))
+            }
+            tube(mut m,MAT_HAIR,head,path,0.00039,srgb(if i%4>0 {0x231a18} else {0x493029}),4,0.64)
+        }
+    }
+}

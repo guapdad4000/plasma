@@ -1,0 +1,152 @@
+namespace plasma
+
+// Standalone comparison of P6 rasters from Plasma and Prisma. Images use
+// the renderer's 8192-pixel edge limit plus at most 64 KiB of metadata.
+const PPM_MAX_HEADER:u64=65536
+const PPM_MAX_EDGE:u64=8192
+const PPM_MAX_FILE:u64=PPM_MAX_HEADER+3*PPM_MAX_EDGE*PPM_MAX_EDGE
+
+@derive(Copy)
+struct PpmLayout { width:u64, height:u64, start:u64 }
+fn ppm_space(b:u8) -> bool {b==32 || (b>=9 && b<=13)}
+fn ppm_skip_header(d:[u8],from:u64) -> u64 fails {std.Malformed} {
+    let i=from
+    while i<d.len() && i<PPM_MAX_HEADER {
+        if ppm_space(d[i]) {i+=1; continue}
+        if d[i]!=35 {return i}
+        while i<d.len() && i<PPM_MAX_HEADER && d[i]!=10 && d[i]!=13 {i+=1}
+    }
+    fail std.Malformed {at:i}
+}
+fn ppm_number(d:[u8],mut offset:u64) -> u64 fails {std.Malformed} {
+    let i=ppm_skip_header(d,offset)?
+    let n:u64=0
+    while i<d.len() && i<PPM_MAX_HEADER && d[i]>=48 && d[i]<=57 {
+        n=n*10+(d[i]-48).to_u64()
+        if n>PPM_MAX_EDGE {fail std.Malformed {at:i}}
+        i+=1
+    }
+    if n==0 || i>=d.len() || !(ppm_space(d[i]) || d[i]==35) {fail std.Malformed {at:i}}
+    offset=i
+    n
+}
+fn ppm_layout(d:[u8]) -> PpmLayout fails {std.Malformed} {
+    let i=ppm_skip_header(d,0)?
+    if i+2>=d.len() || d[i]!=80 || d[i+1]!=54 || !(ppm_space(d[i+2]) || d[i+2]==35) {
+        fail std.Malformed {at:i}
+    }
+    i+=2
+    let width=ppm_number(d,mut i)?
+    let height=ppm_number(d,mut i)?
+    if ppm_number(d,mut i)?!=255 || !ppm_space(d[i]) {fail std.Malformed {at:i}}
+    // The first sample can itself be whitespace or '#'. Accept CRLF
+    // only when both bytes must be consumed for the payload to fit.
+    let length=3*width*height
+    if d[i]==13 && d.len()==i+2+length && d[i+1]==10 {i+=1}
+    i+=1
+    if i>PPM_MAX_HEADER || d.len()!=i+length {fail std.Malformed {at:i}}
+    PpmLayout {width,height,start:i}
+}
+
+struct RasterDiff {
+    width:u64, height:u64, changed_pixels:u64=0, over_1:u64=0, over_8:u64=0,
+    max_error:u64=0, mae:f64=0.0, rmse:f64=0.0,
+    left_hash:str, right_hash:str, counts:[u64;768]=[0;768]
+}
+
+fn compare_ppm(a:[u8],b:[u8]) -> RasterDiff fails {std.Malformed} {
+    let left=ppm_layout(a)?
+    let right=ppm_layout(b)?
+    if left.width!=right.width || left.height!=right.height {fail std.Malformed {at:0}}
+    let pixels=left.width*left.height
+    let first=a[left.start..]
+    let second=b[right.start..]
+    let report=RasterDiff {width:left.width,height:left.height,
+        left_hash:std.enc.hex_32(std.crypto.sha256(first)),
+        right_hash:std.enc.hex_32(std.crypto.sha256(second))}
+    let total:u64=0
+    let squared:u64=0
+    for index in 0u64..pixels {
+        let peak:u64=0
+        for channel in 0u64..3 {
+            let i=index*3+channel
+            let x=first[i]
+            let y=second[i]
+            let delta=(if x>y {x-y} else {y-x}).to_u64()
+            report.counts[channel*256+delta]+=1
+            if delta>peak {peak=delta}
+            total+=delta
+            squared+=delta*delta
+        }
+        if peak>0 {report.changed_pixels+=1}
+        if peak>1 {report.over_1+=1}
+        if peak>8 {report.over_8+=1}
+        if peak>report.max_error {report.max_error=peak}
+    }
+    report.mae=total.to_f64()/(3*pixels).to_f64()
+    report.rmse=(squared.to_f64()/(3*pixels).to_f64()).sqrt()
+    report
+}
+
+fn ppm_histogram(report:RasterDiff,channel:u64) -> str {
+    let text="{"
+    for i in 0u64..256 {
+        let count=if channel<3 {report.counts[256*channel+i]}
+                  else {report.counts[i]+report.counts[256+i]+report.counts[512+i]}
+        if count>0 {
+            if text.len()>1 {std.text.push(mut text,",")}
+            std.text.push(mut text,"\"$i\":$count")
+        }
+    }
+    std.text.push(mut text,"}")
+    text
+}
+
+fn ppm_report(report:RasterDiff) -> str {
+    let w=report.width
+    let h=report.height
+    let pixels=w*h
+    let changed=report.changed_pixels
+    let exact=changed==0
+    let over1=report.over_1
+    let over8=report.over_8
+    let maximum=report.max_error
+    let text="{\"width\":$w,\"height\":$h,\"pixels\":$pixels,\"exact\":$exact,"
+    std.text.push(mut text,"\"changed_pixels\":$changed,\"max_error\":$maximum,\"over_1\":$over1,\"over_8\":$over8,")
+    // Keep the old comparison field names for scripts using compare.py.
+    std.text.push(mut text,"\"changed\":$changed,\"max_delta\":$maximum,\"mae\":")
+    std.text.push_f64_shortest(mut text,report.mae)
+    std.text.push(mut text,",\"rmse\":")
+    std.text.push_f64_shortest(mut text,report.rmse)
+    std.text.push(mut text,",\"psnr\":")
+    if exact {std.text.push(mut text,"null")}
+    else {std.text.push_f64_shortest(mut text,20.0*(255.0/report.rmse).log10())}
+    std.text.push(mut text,",\"mae_rgb\":[")
+    for channel in 0u64..3 {
+        let total:u64=0
+        for i in 0u64..256 {total+=i*report.counts[256*channel+i]}
+        if channel>0 {std.text.push(mut text,",")}
+        std.text.push_f64_shortest(mut text,total.to_f64()/pixels.to_f64())
+    }
+    std.text.push(mut text,"],\"hist\":")
+    std.text.push(mut text,ppm_histogram(report,3))
+    std.text.push(mut text,",\"hist_rgb\":[")
+    for channel in 0u64..3 {
+        if channel>0 {std.text.push(mut text,",")}
+        std.text.push(mut text,ppm_histogram(report,channel))
+    }
+    std.text.push(mut text,"],\"cpp_sha256\":\"")
+    std.text.push(mut text,report.left_hash)
+    std.text.push(mut text,"\",\"blood_sha256\":\"")
+    std.text.push(mut text,report.right_hash)
+    std.text.push(mut text,"\"}\n")
+    text
+}
+
+fn compare_files(a:str,b:str) needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.Malformed,std.sys.IoError} {
+    let first=std.sys.Fs.read_regular_bounded(a,PPM_MAX_FILE)?
+    let second=std.sys.Fs.read_regular_bounded(b,PPM_MAX_FILE)?
+    let report=compare_ppm(first.view_of(),second.view_of())?
+    std.sys.Stdio.write_out(ppm_report(report))?
+}

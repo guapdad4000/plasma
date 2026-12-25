@@ -1,0 +1,66 @@
+namespace plasma
+
+// Distant, intentionally defocused practicals. The small rim on each
+// circle represents an aperture image, independent of the geometry pass.
+fn bulb7(x:f32,y:f32,r:f32) -> f32 {
+    let t=(sq(x)+sq(y))/sq(r)
+    0.76*ease(1.25,0.66,t)+0.26*bell((t-0.83)*5.0)+0.19*bell(t*0.20)
+}
+fn cyc_wall7(x:f32,y:f32) -> V {
+    let edge=bell((x-0.21)*2.9)*bell((y-0.04)*2.66)
+    let color=add(vec(0.008,0.011,0.018),scale(vec(0.046,0.115,0.153),edge))
+    let strip=bell((x+0.33-0.12*y)*8.7)
+    color=add(color,scale(vec(0.138,0.059,0.023),strip*bell((y-0.04)*2.26)))
+    let bars=bell((x+0.48-0.12*y)*43.0)+0.31*bell((x+0.52-0.12*y)*21.0)
+    color=add(color,scale(vec(0.38,0.161,0.048),bars*bell((y-0.18)*4.5)))
+    let beam=(y-0.21+0.44*x)
+    let haze=bell((x-0.36)*3.74)*(bell(beam*14.1)+0.68*bell((beam-0.086)*17.0))
+    color=add(color,scale(vec(0.024,0.056,0.082),haze))
+    let amber=bulb7(x+0.32,y+0.102,0.020)+0.47*bulb7(x+0.333,y+0.177,0.021)
+            +0.85*bulb7(x+0.344,y+0.253,0.023)+0.32*bulb7(x+0.423,y-0.208,0.016)
+    let ice=bulb7(x-0.396,y-0.110,0.027)+0.40*bulb7(x-0.467,y-0.115,0.027)
+           +0.54*bulb7(x-0.346,y-0.154,0.013)
+    add(add(color,scale(vec(0.88,0.35,0.087),amber)),scale(vec(0.125,0.292,0.386),ice))
+}
+
+fn cyclorama7(film:Cinema7,ray:Ray,x:f32,y:f32,s:Samples) -> V {
+    let wall=cyc_wall7(x,y)
+    if ray.d.z>= -0.00001 || ray.o.z<=film.ground {return wall}
+    let p=ray_at(ray,(film.ground-ray.o.z)/ray.d.z)
+    let delta=sub(p,film.lens.center)
+    let dist=delta.x.hypot(delta.y)/film.scene.span
+    let blend=ease(1.10,0.37,dist)
+    if blend<=0.0 {return wall}
+    p.z+=0.00022
+    let up=V {z:1.0}
+    let occ=cover4(film.scene,p,up,s,0.45)
+    let floor=scale(vec(0.012,0.016,0.023),1.0-0.86*occ)
+    let dim:u32=6
+    for lamp in film.boxes {
+        let light=sub(panel_sample(lamp,at(s,dim),at(s,dim+1)),p)
+        dim+=2
+        let d=hi(0.001,length(light))
+        let l=over(light,d)
+        let cosine=sat(l.z)*sat(-dot(l,lamp.normal))
+        if cosine<=0.0 {continue}
+        if trace(film.scene.m,Ray {o:p,d:l},VISIBLE,d,true).id>=0 {continue}
+        let diffuse=0.031*cosine*lamp.power/sq(d)
+        let spec=0.007*silk(lamp,p,reflect(ray.d,up),0.55)
+        floor=add(floor,scale(lamp.rgb,(diffuse+spec)*(1.0-0.62*occ)))
+    }
+    // Glossy occlusion from the shoe and case in a brushed floor.
+    let phi=TAU*at(s,12)
+    let footprint=0.051*at(s,13).sqrt()
+    let mirror=reflect(ray.d,up)
+    let tangent=perp(mirror)
+    let spread=add(scale(tangent,phi.cos()),scale(cross(mirror,tangent),phi.sin()))
+    let glossy=unit(add(mirror,scale(spread,footprint)))
+    if glossy.z>0.0 {
+        let bounce=trace(film.scene.m,Ray {o:p,d:glossy},VISIBLE,film.scene.span,false)
+        if bounce.id>=0 {
+            let blocked=1.0/(1.0+bounce.t*2.3)
+            floor=scale(floor,1.0-0.63*blocked)
+        }
+    }
+    mix(wall,floor,blend)
+}

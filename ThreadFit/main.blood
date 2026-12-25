@@ -1,0 +1,714 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// Plasma ThreadFit — 100% Pure-Blood Real-Time Cloth Simulation CLI
+//
+// Commands:
+//   plasma-threadfit check [--bench]
+//   plasma-threadfit verify-drf3 <profile.bytes> [mesh.bytes] [--steps N] [--png out.png]
+//   plasma-threadfit render <drape9|courier|bed|dress|cut> out.png [W H]
+//                           [--material gauze|silk|cotton|linen|denim|winter|sheet|quilt|comforter]
+//                           [--frame N] [--yaw D] [--pitch D]
+//   plasma-threadfit movie <courier|bed|dress|cut> W H FRAMES FPS [--material linen]  (RGB24 stdout)
+//   plasma-threadfit live [drape|courier|bed|dress|cut] [W H] [--material silk]
+// =============================================================================
+
+priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Plasma ThreadFit (100% Pure Blood | AVX2 8-Wide XPBD | DRF3/MSH1 | Multi-Core Crowd | Dynamic Cut)\n  plasma-threadfit check [--bench]\n  plasma-threadfit export <drape|courier|bed|dress> <out_stem> [--material linen]  (writes DRF3 .bytes + MSH1 .mesh.bytes)\n  plasma-threadfit verify-drf3 <profile.bytes> [mesh.bytes] [--steps 30] [--png out.png] [--obj out.obj]\n  plasma-threadfit render <drape9|courier|bed|dress|cut> out.png [W H] [--material linen] [--frame 150] [--yaw 22] [--pitch 14]\n  plasma-threadfit movie <courier|bed|dress|cut> W H FRAMES FPS [--material linen]  (RGB24 stdout)\n  plasma-threadfit live [drape|courier|bed|dress|cut] [W H] [--material silk]\n")?
+}
+
+// Measure courier trial for regression comparison (exact match to check.py trial())
+priv fn run_courier_trial(
+    fast_simd: bool, linear_gain: f32, spin_gain: f32, air_motion: bool, use_streams: bool, frames: u64
+) -> Vec<Vec<V>> fails { std.Malformed } {
+    let (prof, _) = build_courier_outfit(3) // linen
+    let g = garment_open(move prof, 4, 0, 60, fast_simd)?
+    garment_use_wind(mut g, "worn")
+    let _ = garment_inertia(mut g, linear_gain, spin_gain)
+    let _ = garment_motion_air(mut g, if air_motion { 3 } else { 0 })
+    let _ = garment_lock_cut(mut g, 0, true)
+    let _ = garment_lock_cut(mut g, 1, true)
+    let out: Vec<Vec<V>> = Vec.with_capacity(frames)
+    let empty_s: Vec<WindSource> = []
+    for i in 0u64..frames {
+        let cp = courier_pose(i.to_f32() / 60.0)
+        let _ = garment_step_world(
+            mut g, v_zero(), cp.root_world, true, cp.rot, cp.pivot, cp.capsules,
+            if use_streams { cp.streams_world } else { empty_s }
+        )
+        let snap: Vec<V> = Vec.with_capacity(g.parts[0].current.len() + g.parts[1].current.len())
+        for v in g.parts[0].current { snap.push(v) }
+        for v in g.parts[1].current { snap.push(v) }
+        out.push(move snap)
+    }
+    move out
+}
+
+priv fn max_traj_diff_mm(a: [Vec<V>], b: [Vec<V>], start: u64, stop: u64) -> f32 {
+    let best = 0.0f32
+    for f in start..stop {
+        let fa = a[f]; let fb = b[f]
+        for i in 0u64..fa.len() {
+            best = hi(best, v_len_exact(v_sub(fa[i], fb[i])))
+        }
+    }
+    best * 1000.0
+}
+
+// Complete ThreadFit verification & benchmark suite (ports check.py + scenes.py + test_surfaces.py + test_layers.py + cut)
+priv fn run_check_suite(bench: bool)
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    let t_start = std.sys.Clock.now()
+
+    // 1. Courier motion channels: brake, turn/spin, relative motion air, multi-stream wind, AVX2 vs scalar parity
+    let master = run_courier_trial(true, 0.45, 0.40, true, true, 420)?
+    let no_brake = run_courier_trial(true, 0.0, 0.40, true, true, 420)?
+    let no_spin = run_courier_trial(true, 0.45, 0.0, true, true, 420)?
+    let no_air = run_courier_trial(true, 0.45, 0.40, false, true, 420)?
+    let no_stream = run_courier_trial(true, 0.45, 0.40, true, false, 420)?
+    let scalar = run_courier_trial(false, 0.45, 0.40, true, true, 420)?
+
+    let stop_mm = max_traj_diff_mm(master, no_brake, 127, 170)
+    let spin_mm = max_traj_diff_mm(master, no_spin, 182, 240)
+    let rel_air_mm = max_traj_diff_mm(master, no_air, 70, 120)
+    let stream_mm = max_traj_diff_mm(master, no_stream, 270, 415)
+    let simd_diff_mm = max_traj_diff_mm(master, scalar, 0, 420)
+    if stop_mm <= 0.05 || spin_mm <= 0.05 || rel_air_mm <= 0.05 || stream_mm <= 0.05 || simd_diff_mm >= 0.01 {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(
+            "FAIL motion channels: stop=${stop_mm} spin=${spin_mm} air=${rel_air_mm} stream=${stream_mm} simd=${simd_diff_mm}\n"
+        ))?
+        fail std.Malformed { at: 1 }
+    }
+
+    // 2. Co-moving exact relative-wind cancellation (root == ambient air)
+    let (pa, _) = build_courier_outfit(3)
+    let (pb, _) = build_courier_outfit(3)
+    let ga = garment_open(move pa, 4, 0, 60, true)?
+    let gb = garment_open(move pb, 4, 0, 60, true)?
+    garment_use_wind(mut ga, "worn"); garment_use_wind(mut gb, "worn")
+    let empty_c: Vec<Capsule> = []; let empty_s: Vec<WindSource> = []
+    for _ in 0u64..26u64 {
+        let _ = garment_step_world(mut ga, v3(1.0, -2.0, 0.0), v3(1.0, -2.0, 0.0), false, mat3_id(), v_zero(), empty_c, empty_s)
+        let _ = garment_step_world(mut gb, v_zero(), v_zero(), false, mat3_id(), v_zero(), empty_c, empty_s)
+    }
+    let comoving_err = 0.0f32
+    for li in 0u64..2u64 {
+        for i in 0u64..ga.parts[li].current.len() {
+            comoving_err = hi(comoving_err, v_max_abs(v_sub(ga.parts[li].current[i], gb.parts[li].current[i])))
+        }
+    }
+    if comoving_err >= 0.00001 { fail std.Malformed { at: 2 } }
+    garment_discontinuity(mut ga); garment_reset(mut ga)
+
+    // 3. Reference mode calm zero-drift check
+    let (pr, mr) = build_courier_outfit(3)
+    let gr = garment_open(move pr, 4, 0, 60, true)?
+    let _ = garment_reference_mode(mut gr, true)
+    let _ = garment_reference_topology(mut gr, mr)
+    let ref_body: Vec<V> = []; ref_body.push(v3(0.0, 0.0, 1.0)); ref_body.push(v3(0.1, 0.0, 0.9))
+    let _ = garment_reference_body(mut gr, ref_body)
+    let empty_pl: Vec<Plane> = []
+    for _ in 0u64..8u64 {
+        let p0_bind = gr.parts[0].layer.bind
+        let p1_bind = gr.parts[1].layer.bind
+        let _ = part_pose(mut gr.parts[0], p0_bind, false, empty_pl)
+        let _ = part_pose(mut gr.parts[1], p1_bind, false, empty_pl)
+        let _ = garment_run(mut gr, empty_c, empty_s)
+    }
+    let ref_calm_err = 0.0f32
+    for li in 0u64..2u64 {
+        for i in 0u64..gr.parts[li].current.len() {
+            ref_calm_err = hi(ref_calm_err, v_max_abs(v_sub(gr.parts[li].current[i], gr.parts[li].layer.bind[i])))
+        }
+    }
+    if ref_calm_err >= 0.0001 { fail std.Malformed { at: 3 } }
+
+    // 4. All 9 physical fabrics produce distinct, finite responses under wind
+    let min_corner = 1.0e9f32; let max_corner = 0.0f32
+    for mid in 0u64..FABRIC_COUNT {
+        let (pm, _) = build_portable_panel(mid)
+        let gm = garment_open(move pm, 4, 0, 60, true)?
+        garment_use_wind(mut gm, "worn")
+        for _ in 0u64..55u64 {
+            let _ = garment_step_world(mut gm, v3(0.6, 1.9, 0.0), v_zero(), false, mat3_id(), v_zero(), empty_c, empty_s)
+        }
+        let last_i = gm.parts[0].current.len() - 1
+        let d = v_len_exact(v_sub(gm.parts[0].current[last_i], gm.parts[0].layer.bind[last_i]))
+        if !f_good(d) { fail std.Malformed { at: 4 } }
+        min_corner = lo(min_corner, d); max_corner = hi(max_corner, d)
+    }
+    if max_corner - min_corner <= 0.001 { fail std.Malformed { at: 4 } }
+
+    // 5. Courier 432-frame full check: layer separation >= 5.5 mm & capsule penetration < 2 mm
+    let (pc, _) = build_courier_outfit(3)
+    let gc = garment_open(move pc, 4, 0, 60, true)?
+    garment_use_wind(mut gc, "worn")
+    let _ = garment_inertia(mut gc, 0.45, 0.40)
+    let _ = garment_lock_cut(mut gc, 0, true); let _ = garment_lock_cut(mut gc, 1, true)
+    let linked_min_y = 1.0e9f32
+    let max_body_depth = 0.0f32
+    let t_c0 = std.sys.Clock.now()
+    for f in 0u64..432u64 {
+        let cp = courier_pose(f.to_f32() / 60.0)
+        let _ = garment_step_world(mut gc, v_zero(), cp.root_world, true, cp.rot, cp.pivot, cp.capsules, cp.streams_world)
+        let n1 = gc.parts[1].current.len()
+        for i in 0u64..n1 {
+            linked_min_y = lo(linked_min_y, gc.parts[1].current[i].y - gc.parts[0].current[i].y)
+        }
+        for cap in cp.capsules {
+            for p in gc.parts[0].current {
+                let s = cap_axis_t(cap, p)
+                let dist = v_len_exact(v_sub(p, v_mix(cap.a, cap.b, s)))
+                let pen = lerp1(cap.ra, cap.rb, s) - dist
+                max_body_depth = hi(max_body_depth, pen)
+            }
+        }
+    }
+    let courier_ms = (std.sys.Clock.now() - t_c0).to_f32() / (1000000.0 * 432.0)
+    let linked_min_mm = linked_min_y * 1000.0
+    let body_depth_mm = max_body_depth * 1000.0
+    if linked_min_mm < 5.5 || body_depth_mm >= 2.0 {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(
+            "FAIL courier: linked_min_mm=${linked_min_mm} body_depth_mm=${body_depth_mm}\n"
+        ))?
+        fail std.Malformed { at: 5 }
+    }
+
+    // 6. Bedding 432-frame lift & drop over mattress
+    let (pbed, _) = build_bedding_outfit(7) // quilt
+    let gbed = garment_open(move pbed, 4, 0, 60, true)?
+    garment_use_wind(mut gbed, "worn")
+    gbed.input_q[5] = -9.81
+    let _ = garment_lock_cut(mut gbed, 0, true)
+    let z_before = 0.0f32; let z_lift = 0.0f32; let z_after = 0.0f32
+    let bed_depth = 0.0f32
+    for f in 0u64..432u64 {
+        let hc: Vec<Capsule> = []; hc.push(bed_hand_capsule(f.to_f32() / 60.0))
+        let _ = garment_step_world(mut gbed, v_zero(), v_zero(), false, mat3_id(), v_zero(), hc, empty_s)
+        for p in gbed.parts[0].current {
+            if fabsf(p.x) < 0.77 && fabsf(p.y) < 1.02 {
+                bed_depth = hi(bed_depth, 0.564 - p.z)
+            }
+        }
+        if f == 78 || f == 179 || f == 431 {
+            let sum_z = 0.0f32; let cnt_z = 0u64
+            for i in 0u64..gbed.parts[0].current.len() {
+                let b0 = gbed.parts[0].layer.bind[i]
+                if b0.x > 0.755 && b0.y < -0.35 && b0.y > -0.85 {
+                    sum_z += gbed.parts[0].current[i].z; cnt_z += 1
+                }
+            }
+            let avg_z = sum_z / hi(1.0, cnt_z.to_f32())
+            if f == 78 { z_before = avg_z } else if f == 179 { z_lift = avg_z } else { z_after = avg_z }
+        }
+    }
+    let bed_depth_mm = bed_depth * 1000.0
+    if (z_lift - z_before) <= 0.12 || fabsf(z_after - z_before) >= 0.05 || bed_depth_mm >= 2.0 {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(
+            "FAIL bed: before=${z_before} lift=${z_lift} after=${z_after} depth_mm=${bed_depth_mm}\n"
+        ))?
+        fail std.Malformed { at: 6 }
+    }
+
+    // 7. Exact LocalSleep bit-equality certificate & wake
+    let (psl, _) = build_portable_panel(2)
+    let gsl = garment_open(move psl, 4, 0, 60, true)?
+    let _ = garment_local_sleep(mut gsl, 4)
+    let slept = false
+    for _ in 0u64..24u64 {
+        let _ = garment_run(mut gsl, empty_c, empty_s)
+        if garment_sleeping(gsl, 0) { slept = true }
+    }
+    if !slept { fail std.Malformed { at: 7 } }
+    // Apply wind -> must wake immediately!
+    let _ = garment_step_world(mut gsl, v3(0.0, 2.5, 0.0), v_zero(), false, mat3_id(), v_zero(), empty_c, empty_s)
+    if garment_sleeping(gsl, 0) { fail std.Malformed { at: 7 } }
+
+    // 8. Surface pair edge-edge crossing + OrderedLayers 3-panel chain & live support planes
+    let tri_1: [i32; 3] = [0, 1, 2]
+    let inner_bar: [V; 3] = [v3(-0.07, -0.01, 0.0), v3(0.07, 0.0, 0.0), v3(-0.07, 0.01, 0.0)]
+    let outer_bar: [V; 3] = [v3(-0.01, -0.07, -0.008), v3(0.0, 0.07, -0.008), v3(0.01, -0.07, -0.008)]
+    let dirs_up: [V; 3] = [v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0)]
+    let empty_f: Vec<f32> = []; let empty_i: Vec<i32> = []; let empty_v: Vec<V> = []
+    let no_masks = SurfaceMasks {}
+    let out_bar: Vec<V> = []; let st_bar = FitSurfaceStats {}
+    let rc_s = surface_project_pair(inner_bar, tri_1, outer_bar, tri_1, dirs_up, no_masks, empty_f, empty_i, 0.002, 0.025, 0.7, 4, 0, mut out_bar, mut st_bar)
+    if rc_s != 0 || st_bar.edge <= 0 || st_bar.point != 0 || fabsf(out_bar[0].z - 0.002) > 0.0001 {
+        fail std.Malformed { at: 8 }
+    }
+    let fl = fit_layers_open(3)?
+    for j in 0u64..3u64 {
+        if fit_layers_panel(mut fl, j, 3, tri_1, 0.025, no_masks, empty_f, empty_i) != 0 { fail std.Malformed { at: 8 } }
+    }
+    let _ = fit_layers_contact(mut fl, 1, 2, 0.003, 0.033)
+    let _ = fit_layers_contact(mut fl, 0, 2, 0.001, 0.033)
+    let _ = fit_layers_contact(mut fl, 0, 1, 0.004, 0.033)
+    let _ = fit_layers_begin(mut fl, 90, 3, 4, 0.7)
+    let base_t: [V; 3] = [v3(-0.08, -0.05, 0.0), v3(0.08, -0.05, 0.0), v3(0.0, 0.1, 0.0)]
+    let p0_t: [V; 3] = [v_add(base_t[0], v3(0.0, 0.0, 0.002)), v_add(base_t[1], v3(0.0, 0.0, 0.002)), v_add(base_t[2], v3(0.0, 0.0, 0.002))]
+    let p1_t: [V; 3] = [v_add(base_t[0], v3(0.0, 0.0, -0.005)), v_add(base_t[1], v3(0.0, 0.0, -0.005)), v_add(base_t[2], v3(0.0, 0.0, -0.005))]
+    let p2_t: [V; 3] = [v_add(base_t[0], v3(0.0, 0.0, -0.003)), v_add(base_t[1], v3(0.0, 0.0, -0.003)), v_add(base_t[2], v3(0.0, 0.0, -0.003))]
+    let _ = fit_layers_put(mut fl, 2, 90, p2_t, true, dirs_up)
+    let _ = fit_layers_put(mut fl, 0, 90, p0_t, false, dirs_up)
+    let live_pl: Vec<Plane> = []
+    if fit_layers_planes(mut fl, 1, 90, base_t, dirs_up, false, empty_v, 0.1, 0.0, mut live_pl) != 0 || fabsf(live_pl[0].gap - (-0.006)) > 0.0001 {
+        fail std.Malformed { at: 8 }
+    }
+    let _ = fit_layers_put(mut fl, 1, 90, p1_t, true, dirs_up)
+    let (rc_l, lstat) = fit_layers_solve(mut fl)
+    if rc_l != 0 || lstat.unresolved != 0 || lstat.moved != 6 ||
+       fabsf(fl.panels[1].out[0].z - 0.006) > 0.0001 || fabsf(fl.panels[2].out[0].z - 0.009) > 0.0001 {
+        fail std.Malformed { at: 8 }
+    }
+
+    // 9. Dynamic Cut engine: diagonal cut preserves exact surface area & splits into 2 islands!
+    let cw = cut_world_grid(18, 16, 1.2, 1.1, 2.0, 0.6, 1)
+    let area0 = cw.total_area
+    let sev = cut_line(mut cw, -0.75, 1.55, 0.75, 1.35, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0))
+    let area_err = if cw.total_area > area0 { cw.total_area - area0 } else { area0 - cw.total_area }
+    if sev <= 0 || cw.parts_count != 2 || cw.loose_count != 1 || area_err > 1.0e-8 {
+        fail std.Malformed { at: 9 }
+    }
+    for _ in 0u64..15u64 { cut_step(mut cw, v3(1.2, 1.8, 0.0)) }
+
+    // 10. Optional 50-Garment 120-Tick Multi-Core Parallel Crowd & Continuous LOD Benchmark
+    let crowd_full_ms = 0.0f32
+    let crowd_lod_ms = 0.0f32
+    let lod_near_err = 0.0f32
+    if bench {
+        let count = 50u64; let steps = 120u64
+        let actors_full: Vec<CrowdActor> = Vec.with_capacity(count)
+        let actors_lod: Vec<CrowdActor> = Vec.with_capacity(count)
+        let centres: Vec<V> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let (pf, df) = build_portable_panel(i % FABRIC_COUNT)
+            let gf = garment_open(move pf, 4, 0, 60, true)?
+            garment_use_wind(mut gf, "worn")
+            let _ = garment_lod_prepare(mut gf, df)
+            actors_full.push(CrowdActor { garment: move gf, draw: move df })
+
+            let (pl, dl) = build_portable_panel(i % FABRIC_COUNT)
+            let gl = garment_open(move pl, 4, 0, 60, true)?
+            garment_use_wind(mut gl, "worn")
+            let _ = garment_lod_prepare(mut gl, dl)
+            actors_lod.push(CrowdActor { garment: move gl, draw: move dl })
+
+            let cx = ((i % 5).to_f32() - 2.0) * 1.13
+            let cy = 2.5 + (i / 5).to_f32() * 3.0
+            centres.push(v3(cx, cy, 1.0))
+        }
+        let dq = distance_queue_new(count, 340.0, 140.0, true)
+        let dummy_d = Vec.filled(count, 0.0f32)
+        let dummy_m = Vec.filled(count, 1i32)
+        let dummy_v = Vec.filled(count, true)
+
+        let t0 = std.sys.Clock.now()
+        for _ in 0u64..steps {
+            crowd_step_parallel(mut actors_full, v3(0.65, 2.5, 0.0), false, dummy_d, dummy_m, dummy_v)
+        }
+        crowd_full_ms = (std.sys.Clock.now() - t0).to_f32() / (1000000.0 * steps.to_f32())
+
+        let t1 = std.sys.Clock.now()
+        for s in 0u64..steps {
+            let eye = v3(0.0, -5.0 + 5.0 * sinf(s.to_f32() / (steps - 1).to_f32() * PI), 1.1)
+            let view = camera_view_new(eye, v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), 1080.0, 16.0 / 9.0, 48.0)
+            distance_queue_configure(mut dq, view, centres, 1.28, 1.74, 2)
+            crowd_step_parallel(mut actors_lod, v3(0.65, 2.5, 0.0), true, dq.detail, dq.mask, dq.visible)
+        }
+        crowd_lod_ms = (std.sys.Clock.now() - t1).to_f32() / (1000000.0 * steps.to_f32())
+
+        // Priority actor #2 stays at full LOD0 quality matching non-LOD baseline!
+        for i in 0u64..actors_full[2].garment.parts[0].current.len() {
+            lod_near_err = hi(lod_near_err, v_max_abs(v_sub(actors_full[2].garment.parts[0].current[i], actors_lod[2].garment.parts[0].current[i])))
+        }
+        if lod_near_err >= 0.00001 { fail std.Malformed { at: 10 } }
+    }
+
+    let total_ms = (std.sys.Clock.now() - t_start).to_f32() / 1000000.0
+    std.sys.Stdio.write_out("{\"status\":\"PASS\",\"materials\":9,\"stop_delta_mm\":$stop_mm,\"spin_delta_mm\":$spin_mm,\"relative_air_mm\":$rel_air_mm,\"stream_delta_mm\":$stream_mm,\"avx2_vs_scalar_mm\":$simd_diff_mm,\"comoving_error_m\":$comoving_err,\"reference_calm_m\":$ref_calm_err,\"courier_linked_min_y_mm\":$linked_min_mm,\"courier_body_depth_mm\":$body_depth_mm,\"courier_ms_per_tick\":$courier_ms,\"bed_depth_mm\":$bed_depth_mm,\"bed_lift_m\":$z_lift,\"local_sleep_verified\":true,\"ordered_layers_verified\":true,\"cut_islands\":2,\"cut_area_err\":$area_err,\"crowd50_full_ms\":$crowd_full_ms,\"crowd50_lod_ms\":$crowd_lod_ms,\"crowd50_priority_err_m\":$lod_near_err,\"total_check_ms\":$total_ms}\n")?
+}
+
+// Load, validate, simulate, and optionally render/export ANY upstream binary DRF3 + MSH1 asset!
+priv fn run_verify_drf3(prof_path: str, mesh_path: str, steps: u64, png_path: str, obj_path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.sys.Clock.now()
+    let raw = std.sys.Fs.read_regular_bounded(prof_path, 268435456)?
+    let prof = decode_drf3(raw.view_of())?
+    let n_layers = prof.layers.len()
+    let total_ctrl = 0u64; let total_disp = 0u64; let total_edges = 0u64
+    let layer_counts: Vec<i32> = Vec.with_capacity(n_layers)
+    for l in prof.layers {
+        total_ctrl += l.shape.n.to_u64()
+        total_disp += (l.shape.m + l.shape.extras).to_u64()
+        total_edges += l.shape.ne.to_u64()
+        layer_counts.push(l.shape.m + l.shape.extras)
+    }
+
+    let g = garment_open(move prof, 4, 0, 60, true)?
+    garment_use_wind(mut g, "worn")
+    let has_mesh = mesh_path != ""
+    let mesh = DrawMesh {}
+    if has_mesh {
+        let mraw = std.sys.Fs.read_regular_bounded(mesh_path, 268435456)?
+        mesh = decode_msh1(mraw.view_of(), layer_counts, false)?
+        let _ = draw_update(mut mesh, g)
+    }
+    let load_ms = (std.sys.Clock.now() - t0).to_f32() / 1000000.0
+
+    let t1 = std.sys.Clock.now()
+    let empty_c: Vec<Capsule> = []; let empty_s: Vec<WindSource> = []
+    for s in 0u64..steps {
+        let ramp_w = ramp(s.to_f32() / 20.0)
+        let _ = garment_step_world(mut g, v3(1.6 * ramp_w, 2.4 * ramp_w, 0.2 * ramp_w), v_zero(), false, mat3_id(), v_zero(), empty_c, empty_s)
+        if has_mesh { let _ = draw_update(mut mesh, g) }
+    }
+    let step_ms = if steps > 0 { (std.sys.Clock.now() - t1).to_f32() / (1000000.0 * steps.to_f32()) } else { 0.0 }
+
+    let peak_disp = 0.0f32
+    let min_b = v3(1.0e9, 1.0e9, 1.0e9); let max_b = v3(-1.0e9, -1.0e9, -1.0e9)
+    for p in g.parts {
+        for i in 0u64..p.current.len() {
+            let v = p.current[i]
+            if !v_good(v) { fail std.Malformed { at: i } }
+            peak_disp = hi(peak_disp, v_len_exact(p.disp[i]))
+            min_b = v3(lo(min_b.x, v.x), lo(min_b.y, v.y), lo(min_b.z, v.z))
+            max_b = v3(hi(max_b.x, v.x), hi(max_b.y, v.y), hi(max_b.z, v.z))
+        }
+    }
+
+    if obj_path != "" && has_mesh && mesh.patches.len() > 0 {
+        save_obj_file(obj_path, mesh.patches[0].p, mesh.patches[0].tri)?
+    }
+    if png_path != "" && has_mesh {
+        let centre = v_mul(v_add(min_b, max_b), 0.5)
+        let ext = v_len_exact(v_sub(max_b, min_b))
+        let w = 1280u64; let h = 720u64
+        let cam = render_cam_orbit(centre, hi(1.2, ext * 1.45), 28.0, 12.0, 40.0, w, h)
+        let rbuf = RenderBuffer {}
+        render_buf_prepare(mut rbuf, w, h)
+        render_studio_bg(mut rbuf, cam, lo(0.0, min_b.z - 0.02), centre, ext * 0.45)
+        rasterize_draw_mesh(mut rbuf, cam, mesh, v_zero())
+        render_tonemap_parallel(mut rbuf)
+        let rgb = rgb32_to_rgb24(rbuf.pixels)
+        write_png(png_path, rgb, w, h)?
+    }
+    let n_patches = mesh.patches.len()
+    std.sys.Stdio.write_out("{\"status\":\"OK\",\"profile\":\"$prof_path\",\"layers\":$n_layers,\"control_nodes\":$total_ctrl,\"display_verts\":$total_disp,\"xpbd_edges\":$total_edges,\"mesh_patches\":$n_patches,\"steps\":$steps,\"load_ms\":$load_ms,\"ms_per_tick\":$step_ms,\"peak_disp_m\":$peak_disp}\n")?
+}
+
+// Render showcase HD PNG stills of all 9 fabrics, courier, bed, dress, or dynamic cut!
+priv fn run_render_scene(scene: str, out_path: str, w: u64, h: u64, mat_id: u64, frame_n: u64, yaw: f32, pitch: f32)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.sys.Clock.now()
+    let rbuf = RenderBuffer {}
+    render_buf_prepare(mut rbuf, w, h)
+
+    if scene == "drape9" {
+        // All 9 ThreadFit physical fabrics side by side in a 2-row studio showcase under shared gusting wind!
+        let actors: Vec<CrowdActor> = Vec.with_capacity(FABRIC_COUNT)
+        for m in 0u64..FABRIC_COUNT {
+            let (p, d) = build_swatch_outfit(m, true)
+            let g = garment_open(move p, 5, 0, 60, true)?
+            garment_use_wind(mut g, "free")
+            actors.push(CrowdActor { garment: move g, draw: move d })
+        }
+        let dummy_d = Vec.filled(FABRIC_COUNT, 0.0f32)
+        let dummy_m = Vec.filled(FABRIC_COUNT, 1i32)
+        let dummy_v = Vec.filled(FABRIC_COUNT, true)
+        let base_w: Vec<WindSource> = []; base_w.push(wind_uniform(v3(1.15, 2.75, 0.18)))
+        let gust: Vec<WindSource> = []
+        for f in 0u64..frame_n {
+            let _ = fit_sample_wind(base_w, f.to_f32() / 60.0, 0.18, 2743, mut gust)
+            let ramp_w = ramp(f.to_f32() / 30.0)
+            crowd_step_parallel(mut actors, v_mul(gust[0].velocity, ramp_w), false, dummy_d, dummy_m, dummy_v)
+        }
+        let cam = render_cam_orbit(v3(0.0, 0.25, 0.92), 6.1, yaw, pitch, 38.0, w, h)
+        render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.25, 0.0), 2.8)
+        // Arrange 5 fabrics in front row (gauze, silk, cotton, linen, denim) and 4 heavy/bedding in back elevated row
+        for m in 0u64..FABRIC_COUNT {
+            let off = if m < 5 {
+                v3((m.to_f32() - 2.0) * 1.08, -0.45, 0.0)
+            } else {
+                v3(((m - 5).to_f32() - 1.5) * 1.20, 0.95, 0.42)
+            }
+            let bar = cap_make(off.x - 0.50, off.y, off.z + 1.46, 0.015, off.x + 0.50, off.y, off.z + 1.46, 0.015)
+            rasterize_capsule(mut rbuf, cam, bar, v3(0.42, 0.44, 0.48))
+            rasterize_draw_mesh(mut rbuf, cam, actors[m].draw, off)
+        }
+    } else if scene == "cut" {
+        // Dynamic cloth cutting over bamboo rod: two crisp diagonal cuts releasing a draped strip!
+        let cw = cut_world_grid(32, 28, 1.42, 1.28, 2.09, 0.88, mat_id)
+        cw.rod = CutRod { x: 0.0, y: 0.16, z: 0.98, r: 0.036, half_len: 0.92 }
+        for f in 0u64..frame_n {
+            if f == 32 {
+                let _ = cut_line(mut cw, -0.78, 1.62, 0.18, 1.30, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0))
+            } else if f == 62 {
+                let _ = cut_line(mut cw, 0.10, 1.78, 0.76, 1.24, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0))
+            }
+            let wv = v3(0.85, 1.85 + 0.55 * sinf(f.to_f32() * 0.06), 0.12)
+            cut_step(mut cw, wv)
+        }
+        let cam = render_cam_orbit(v3(0.0, 0.08, 1.28), 2.55, yaw, pitch, 40.0, w, h)
+        render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.1, 0.0), 0.95)
+        rasterize_cut_world(mut rbuf, cam, cw)
+    } else if scene == "bed" {
+        let (prof, draw) = build_bedding_outfit(mat_id)
+        let g = garment_open(move prof, 4, 0, 60, true)?
+        garment_use_wind(mut g, "worn")
+        g.input_q[5] = -9.81
+        let _ = garment_lock_cut(mut g, 0, true)
+        let empty_s: Vec<WindSource> = []
+        let last_cap = bed_hand_capsule(0.0)
+        for f in 0u64..frame_n {
+            last_cap = bed_hand_capsule(f.to_f32() / 60.0)
+            let hc: Vec<Capsule> = []; hc.push(last_cap)
+            let _ = garment_step_world(mut g, v_zero(), v_zero(), false, mat3_id(), v_zero(), hc, empty_s)
+        }
+        let _ = draw_update(mut draw, g)
+        let cam = render_cam_orbit(v3(0.10, -0.15, 0.52), 2.85, yaw, pitch, 40.0, w, h)
+        render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.0, 0.0), 1.35)
+        let bed = SolidBox { active: true, min_p: v3(-0.77, -1.02, 0.0), max_p: v3(0.77, 1.02, 0.564), color: v3(0.34, 0.32, 0.30) }
+        rasterize_box(mut rbuf, cam, bed)
+        rasterize_capsule(mut rbuf, cam, last_cap, v3(0.76, 0.58, 0.48))
+        rasterize_draw_mesh(mut rbuf, cam, draw, v_zero())
+    } else if scene == "dress" {
+        let (prof, draw) = build_layered_dress(mat_id)
+        let g = garment_open(move prof, 4, 0, 60, true)?
+        garment_use_wind(mut g, "worn")
+        let _ = garment_inertia(mut g, 0.45, 0.40)
+        let empty_c: Vec<Capsule> = []; let empty_s: Vec<WindSource> = []
+        let base_w: Vec<WindSource> = []; base_w.push(wind_uniform(v3(2.4, 3.1, 0.35)))
+        let gust: Vec<WindSource> = []
+        for f in 0u64..frame_n {
+            let t = f.to_f32() / 60.0
+            let _ = fit_sample_wind(base_w, t, 0.22, 2743, mut gust)
+            let rot = mat3_rot_z(1.4 * sinf(t * 1.15))
+            let _ = garment_step_world(mut g, gust[0].velocity, v_zero(), true, rot, v3(0.0, 0.0, 1.05), empty_c, empty_s)
+        }
+        let _ = draw_update(mut draw, g)
+        let cam = render_cam_orbit(v3(0.0, 0.0, 0.62), 1.95, yaw, pitch, 40.0, w, h)
+        render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.0, 0.0), 0.72)
+        rasterize_capsule(mut rbuf, cam, cap_make(0.0, 0.0, 0.96, 0.132, 0.0, 0.0, 1.38, 0.140), v3(0.30, 0.31, 0.35))
+        rasterize_draw_mesh(mut rbuf, cam, draw, v_zero())
+    } else {
+        // Courier 2-layer cape + silk half-mantle in mid-run / turn / multi-wind
+        let (prof, draw) = build_courier_outfit(mat_id)
+        let g = garment_open(move prof, 4, 0, 60, true)?
+        garment_use_wind(mut g, "worn")
+        let _ = garment_inertia(mut g, 0.45, 0.40)
+        let _ = garment_lock_cut(mut g, 0, true); let _ = garment_lock_cut(mut g, 1, true)
+        let last_cp = courier_pose(0.0)
+        for f in 0u64..frame_n {
+            last_cp = courier_pose(f.to_f32() / 60.0)
+            let _ = garment_step_world(mut g, v_zero(), last_cp.root_world, true, last_cp.rot, last_cp.pivot, last_cp.capsules, last_cp.streams_world)
+        }
+        let _ = draw_update(mut draw, g)
+        let cam = render_cam_orbit(v3(0.0, 0.12, 0.85), 2.35, yaw, pitch, 40.0, w, h)
+        render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.05, 0.0), 0.78)
+        for cap in last_cp.capsules { rasterize_capsule(mut rbuf, cam, cap, v3(0.32, 0.34, 0.38)) }
+        rasterize_draw_mesh(mut rbuf, cam, draw, v_zero())
+    }
+
+    render_tonemap_parallel(mut rbuf)
+    let rgb = rgb32_to_rgb24(rbuf.pixels)
+    write_png(out_path, rgb, w, h)?
+    let ms = (std.sys.Clock.now() - t0).to_f32() / 1000000.0
+    let mname = fabric_name(mat_id)
+    std.sys.Stdio.write_out("{\"mode\":\"render\",\"scene\":\"$scene\",\"material\":\"$mname\",\"width\":$w,\"height\":$h,\"frame\":$frame_n,\"total_ms\":$ms,\"output\":\"$out_path\"}\n")?
+}
+
+// Stream raw RGB24 frames to stdout for ffmpeg video capture
+priv fn run_movie(scene: str, w: u64, h: u64, frames: u64, mat_id: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    let rbuf = RenderBuffer {}
+    let (prof, draw) = if scene == "bed" { build_bedding_outfit(mat_id) }
+                       else if scene == "dress" { build_layered_dress(mat_id) }
+                       else { build_courier_outfit(mat_id) }
+    let g = garment_open(move prof, 4, 0, 60, true)?
+    garment_use_wind(mut g, "worn")
+    let _ = garment_inertia(mut g, 0.45, 0.40)
+    if scene == "bed" { g.input_q[5] = -9.81 }
+    let cw = cut_world_grid(28, 24, 1.38, 1.24, 2.09, 0.85, mat_id)
+    cw.rod = CutRod { x: 0.0, y: 0.14, z: 1.00, r: 0.036, half_len: 0.85 }
+    let empty_c: Vec<Capsule> = []; let empty_s: Vec<WindSource> = []
+
+    for f in 0u64..frames {
+        let t = f.to_f32() / 60.0
+        let yaw = 24.0 + 18.0 * sinf(t * 0.5)
+        render_buf_prepare(mut rbuf, w, h)
+        if scene == "cut" {
+            if f == 30 { let _ = cut_line(mut cw, -0.74, 1.60, 0.18, 1.28, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)) }
+            if f == 60 { let _ = cut_line(mut cw, 0.10, 1.78, 0.74, 1.24, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)) }
+            cut_step(mut cw, v3(0.8, 1.8, 0.1))
+            let cam = render_cam_orbit(v3(0.0, 0.08, 1.28), 2.55, yaw, 10.0, 40.0, w, h)
+            render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.1, 0.0), 0.95)
+            rasterize_cut_world(mut rbuf, cam, cw)
+        } else if scene == "bed" {
+            let cap = bed_hand_capsule(t)
+            let hc: Vec<Capsule> = []; hc.push(cap)
+            let _ = garment_step_world(mut g, v_zero(), v_zero(), false, mat3_id(), v_zero(), hc, empty_s)
+            let _ = draw_update(mut draw, g)
+            let cam = render_cam_orbit(v3(0.10, -0.15, 0.52), 2.85, yaw, 26.0, 40.0, w, h)
+            render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.0, 0.0), 1.35)
+            rasterize_box(mut rbuf, cam, SolidBox { active: true, min_p: v3(-0.77, -1.02, 0.0), max_p: v3(0.77, 1.02, 0.564), color: v3(0.34, 0.32, 0.30) })
+            rasterize_capsule(mut rbuf, cam, cap, v3(0.76, 0.58, 0.48))
+            rasterize_draw_mesh(mut rbuf, cam, draw, v_zero())
+        } else {
+            let cp = courier_pose(t)
+            let _ = garment_step_world(mut g, v_zero(), cp.root_world, true, cp.rot, cp.pivot, cp.capsules, cp.streams_world)
+            let _ = draw_update(mut draw, g)
+            let cam = render_cam_orbit(v3(0.0, 0.12, 0.85), 2.35, yaw, 14.0, 40.0, w, h)
+            render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.05, 0.0), 0.78)
+            for cap in cp.capsules { rasterize_capsule(mut rbuf, cam, cap, v3(0.32, 0.34, 0.38)) }
+            rasterize_draw_mesh(mut rbuf, cam, draw, v_zero())
+        }
+        render_tonemap_parallel(mut rbuf)
+        let rgb = rgb32_to_rgb24(rbuf.pixels)
+        std.sys.Stdio.write_out_or_broken_pipe(rgb)?
+    }
+    let _ = empty_c
+}
+
+pub fn main()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+        usage()?; return
+    }
+    let cmd = args[0]
+
+    if cmd == "check" {
+        let bench = false
+        for i in 1u64..args.len() {
+            if args[i] == "--bench" { bench = true }
+            else { fail std.Malformed { at: i } }
+        }
+        provide { std.tasks.PoolTasks } {
+            run_check_suite(bench)?
+        }
+        return
+    }
+
+    if cmd == "export" {
+        if args.len() < 3 { usage()?; fail std.Malformed { at: 1 } }
+        let scene = args[1]
+        let stem = args[2]
+        let mat_id = 3u64
+        let i = 3u64
+        while i < args.len() {
+            if args[i] == "--material" && i + 1 < args.len() { mat_id = fabric_id_by_name(args[i + 1]); i += 1 }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        let (prof, mesh) = if scene == "drape" { build_swatch_outfit(mat_id, true) }
+                           else if scene == "bed" { build_bedding_outfit(mat_id) }
+                           else if scene == "dress" { build_layered_dress(mat_id) }
+                           else { build_courier_outfit(mat_id) }
+        let raw_drf = encode_drf3(prof)?
+        let raw_msh = encode_msh1(mesh)?
+        let drf_path = "${stem}.bytes"
+        let msh_path = "${stem}.mesh.bytes"
+        std.sys.Fs.write_atomic(drf_path, raw_drf.view_of())?
+        std.sys.Fs.write_atomic(msh_path, raw_msh.view_of())?
+        let nb = raw_drf.len(); let nm = raw_msh.len()
+        std.sys.Stdio.write_out("{\"mode\":\"export\",\"scene\":\"$scene\",\"drf3\":\"$drf_path\",\"drf3_bytes\":$nb,\"msh1\":\"$msh_path\",\"msh1_bytes\":$nm}\n")?
+        return
+    }
+
+    if cmd == "verify-drf3" {
+        if args.len() < 2 { usage()?; fail std.Malformed { at: 1 } }
+        let prof_path = args[1]
+        let mesh_path = ""
+        let steps = 30u64
+        let png_path = ""
+        let obj_path = ""
+        let i = 2u64
+        if i < args.len() && !std.text.starts_with(args[i], "--") { mesh_path = args[i]; i += 1 }
+        while i < args.len() {
+            let a = args[i]
+            if a == "--steps" && i + 1 < args.len() { steps = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if a == "--png" && i + 1 < args.len() { png_path = args[i + 1]; i += 1 }
+            else if a == "--obj" && i + 1 < args.len() { obj_path = args[i + 1]; i += 1 }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            run_verify_drf3(prof_path, mesh_path, steps, png_path, obj_path)?
+        }
+        return
+    }
+
+    if cmd == "render" {
+        if args.len() < 3 { usage()?; fail std.Malformed { at: 1 } }
+        let scene = args[1]
+        let out_path = args[2]
+        let w = 1280u64; let h = 720u64
+        let mat_id = if scene == "bed" { 7u64 } else if scene == "cut" { 1u64 } else { 3u64 }
+        let frame_n = if scene == "bed" { 180u64 } else if scene == "cut" { 110u64 } else if scene == "drape9" { 110u64 } else { 150u64 }
+        let yaw = if scene == "drape9" { 12.0f32 } else if scene == "bed" { 38.0f32 } else if scene == "cut" { 16.0f32 } else { 148.0f32 }
+        let pitch = if scene == "drape9" { 10.0f32 } else if scene == "bed" { 26.0f32 } else if scene == "cut" { 9.0f32 } else { 14.0f32 }
+        let i = 3u64
+        if i < args.len() && !std.text.starts_with(args[i], "--") { w = std.num.parse_u64(args[i])?; i += 1 }
+        if i < args.len() && !std.text.starts_with(args[i], "--") { h = std.num.parse_u64(args[i])?; i += 1 }
+        while i < args.len() {
+            let a = args[i]
+            if a == "--material" && i + 1 < args.len() { mat_id = fabric_id_by_name(args[i + 1]); i += 1 }
+            else if a == "--frame" && i + 1 < args.len() { frame_n = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if a == "--yaw" && i + 1 < args.len() { yaw = std.num.parse_f32(args[i + 1])?; i += 1 }
+            else if a == "--pitch" && i + 1 < args.len() { pitch = std.num.parse_f32(args[i + 1])?; i += 1 }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            run_render_scene(scene, out_path, w, h, mat_id, frame_n, yaw, pitch)?
+        }
+        return
+    }
+
+    if cmd == "movie" {
+        if args.len() < 5 { usage()?; fail std.Malformed { at: 1 } }
+        let scene = args[1]
+        let w = std.num.parse_u64(args[2])?
+        let h = std.num.parse_u64(args[3])?
+        let frames = std.num.parse_u64(args[4])?
+        let mat_id = 3u64
+        let i = 5u64
+        if i < args.len() && !std.text.starts_with(args[i], "--") { let _ = std.num.parse_u64(args[i])?; i += 1 }
+        while i < args.len() {
+            if args[i] == "--material" && i + 1 < args.len() { mat_id = fabric_id_by_name(args[i + 1]); i += 1 }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            run_movie(scene, w, h, frames, mat_id)?
+        }
+        return
+    }
+
+    if cmd == "live" {
+        let scene = "courier"
+        let w = 1024u64; let h = 640u64
+        let mat_id = 1u64
+        let i = 1u64
+        if i < args.len() && !std.text.starts_with(args[i], "--") { scene = args[i]; i += 1 }
+        if i < args.len() && !std.text.starts_with(args[i], "--") { w = std.num.parse_u64(args[i])?; i += 1 }
+        if i < args.len() && !std.text.starts_with(args[i], "--") { h = std.num.parse_u64(args[i])?; i += 1 }
+        while i < args.len() {
+            if args[i] == "--material" && i + 1 < args.len() { mat_id = fabric_id_by_name(args[i + 1]); i += 1 }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            run_live_x11(scene, mat_id, w, h)?
+        }
+        return
+    }
+
+    usage()?
+    fail std.Malformed { at: 0 }
+}

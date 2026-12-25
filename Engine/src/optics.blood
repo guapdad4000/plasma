@@ -1,0 +1,134 @@
+namespace plasma
+
+// A square perspective camera. The distance to the subject is retained
+// in forward, so aperture jitter converges on the target plane.
+@derive(Copy)
+struct Lens {
+    eye: V, forward: V, right: V, up: V,
+    radius: f32, half_span: f32
+}
+fn lens(origin: V, target: V, fov_degrees: f32, aperture: f32, vertical: V) -> Option<Lens> {
+    let forward = sub(target,origin)
+    let distance = length(forward)
+    let right = unit(cross(forward,vertical))
+    if !(distance > EPS && distance.is_finite() && dot(right,right) > 0.99 &&
+         fov_degrees > 0.0 && fov_degrees < 179.0 && aperture >= 0.0 && aperture.is_finite()) {
+        return .None
+    }
+    let up = unit(cross(right,forward))
+    let half_span = distance*(rad(fov_degrees)*0.5).tan()
+    .Some(Lens { eye: origin, forward, right, up, radius: aperture, half_span })
+}
+fn lens_ray(camera: Lens, u: f32, v: f32, s: Samples) -> Ray {
+    let offset = V {}
+    if camera.radius > 0.0 {
+        let r = camera.radius * at(s,2).sqrt()
+        let phi = TAU * at(s,3)
+        offset = scale(add(scale(camera.right,phi.cos()),scale(camera.up,phi.sin())),r)
+    }
+    let film = scale(add(scale(camera.right,2.0*u-1.0),scale(camera.up,1.0-2.0*v)),camera.half_span)
+    Ray { o: add(camera.eye,offset), d: unit(sub(add(camera.forward,film),offset)) }
+}
+
+@derive(Copy)
+struct Medium { ior: f32 = 1.0, absorption: V = V {} }
+fn transmit(m: Medium, distance: f32) -> V { vexp(scale(neg(m.absorption),distance)) }
+
+@derive(Copy)
+struct Split { transmitted: V, reflection: f32 }
+
+// Unpolarized Fresnel response at a smooth dielectric boundary.
+// The normal points toward the incident medium.
+fn dielectric(d: V, n: V, source: f32, target: f32) -> Split {
+    if source == target { return Split { transmitted: d, reflection: 0.0 } }
+    let ci = sat(-dot(d,n))
+    let eta = source/target
+    let k = 1.0-sq(eta)*(1.0-sq(ci))
+    if k <= 0.0 { return Split { transmitted: V {}, reflection: 1.0 } }
+    let ct = k.sqrt()
+    let rs = (source*ci-target*ct)/(source*ci+target*ct)
+    let rp = (source*ct-target*ci)/(source*ct+target*ci)
+    let transmitted = unit(add(scale(d,eta),scale(n,eta*ci-ct)))
+    Split { transmitted, reflection: sat(0.5*(sq(rs)+sq(rp))) }
+}
+
+@derive(Copy)
+struct Surface {
+    albedo: V = V {},
+    f0: V = V { x: 0.04, y: 0.04, z: 0.04 },
+    roughness: f32 = 0.0,
+    clear: bool = false,
+    inside: Medium = Medium {},
+    outside: Medium = Medium {}
+}
+fn boundary(inner: Medium, outer: Medium) -> Surface {
+    Surface { clear: true, inside: inner, outside: outer }
+}
+
+// Follow a single transmitted path iteratively. Recursion occurs only for
+// the bounded reflected branches. Never substitute the environment when
+// the event budget is exhausted inside a solid.
+fn walk_optical(m: Mesh, ray: Ray, events: u32, reflections: u32, energy: V, initial: Medium,
+                material: (Vertex,u32,bool) -> Surface,
+                environment: (Ray,f32) -> V, direct: (Vertex,V) -> V) -> V {
+    let sum = V {}
+    let r = ray
+    let left = events
+    let weight = energy
+    let medium = initial
+    while left > 0 {
+        left -= 1
+        let h = trace(m,r,VISIBLE,1.0e15,false)
+        if h.id < 0 { return add(sum,mul(weight,environment(r,0.0))) }
+        let v = sample(m,h)
+        let g = geometric_normal(m,h)
+        let entering = dot(r.d,g) < 0.0
+        let mat = material(v,m.faces[h.id.to_u64()].kind,entering)
+        if !entering { g = neg(g) }
+        let n = if dot(g,v.n) > 0.0 { v.n } else { neg(v.n) }
+        if dot(r.d,n) >= 0.0 || dot(reflect(r.d,n),g) <= 0.0 { n = g }
+        let mirror = unit(reflect(r.d,n))
+        let bounce = Ray { o: add(v.p,scale(g,3.0*EPS)), d: mirror }
+        if !mat.clear {
+            weight = mul(weight,transmit(medium,h.t))
+            let f = mix(mat.f0,splat(1.0),p5(1.0-sat(-dot(r.d,n))))
+            let reflected = environment(bounce,mat.roughness)
+            if reflections > 0 && left > 0 && mat.roughness < 0.5 &&
+               trace(m,bounce,VISIBLE,1.0e15,true).id >= 0 {
+                let secondary = walk_optical(m,bounce,left,reflections-1,splat(1.0),medium,
+                                             material,environment,direct)
+                reflected = mix(reflected,secondary,1.0-ease(0.02,0.5,mat.roughness))
+            }
+            let diffuse = mul(mul(sub(splat(1.0),f),mat.albedo),direct(v,n))
+            return add(sum,mul(weight,add(diffuse,mul(f,reflected))))
+        }
+        let a = if entering { mat.outside } else { mat.inside }
+        let b = if entering { mat.inside } else { mat.outside }
+        weight = mul(weight,transmit(a,h.t))
+        let optical = dielectric(r.d,n,a.ior,b.ior)
+        if dot(optical.transmitted,g) > 0.0 {
+            optical = dielectric(r.d,g,a.ior,b.ior)
+        }
+        if optical.reflection == 1.0 {
+            medium = a
+            r = bounce
+            continue
+        }
+        if reflections > 0 && optical.reflection > 0.0005 {
+            let secondary = walk_optical(m,bounce,left,reflections-1,scale(weight,optical.reflection),
+                                         a,material,environment,direct)
+            sum = add(sum,secondary)
+        }
+        medium = b
+        weight = scale(weight,1.0-optical.reflection)
+        r = Ray { o: sub(v.p,scale(g,3.0*EPS)), d: optical.transmitted }
+    }
+    sum
+}
+
+fn transport(m: Mesh, ray: Ray, material: (Vertex,u32,bool) -> Surface,
+             environment: (Ray,f32) -> V, direct: (Vertex,V) -> V,
+             events: u32, reflections: u32) -> V
+    requires events >= 1 && events <= 64 && reflections <= 2 {
+    walk_optical(m,ray,events,reflections,splat(1.0),Medium {},material,environment,direct)
+}

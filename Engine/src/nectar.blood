@@ -1,0 +1,94 @@
+namespace plasma
+
+// The benchmark portrait uses a fitted surface response, paired emitters,
+// a perspective macro lens and a separately accelerated layer of filaments.
+struct Nectar {
+    body:Mesh, down:Mesh, strands:Vec<NectarStrand>, studio:Studio,
+    yaw:f32, light:f32, lens:NectarLens, tint:V
+}
+
+fn nectar_lights(rotation:f32) -> Studio fails {std.Malformed} {
+    let .Some(a)=softbox(vec(-0.62,2.56,3.3),V {},vec(1.0,0.83,0.81),2.59,2.91,19.1,1.28,0.0)
+        else {fail std.Malformed {at:0}}
+    let .Some(b)=softbox(vec(-2.62,2.34,-1.75),V {},vec(1.0,0.86,0.86),2.26,1.59,19.6,1.28,0.1)
+        else {fail std.Malformed {at:1}}
+    let studio=Studio {lights:[move a,move b],ambient:vec(0.007,0.002,0.012)}
+    for box in mut studio.lights {
+        box.p=turn(box.p,rotation)
+        box.normal=turn(box.normal,rotation)
+        box.axis=turn(box.axis,rotation)
+        box.up=turn(box.up,rotation)
+    }
+    studio
+}
+
+fn nectar_scene(ctl:Controls) -> Nectar fails {std.Malformed} {
+    let lens=nectar_lens(ctl)?
+    let yaw=rad(ctl.yaw)
+    let light=rad(ctl.light)
+    let body=nectar_body()
+    let strands=nectar_grow(body,yaw)
+    for v in mut body.points {
+        v.p=turn(v.local,yaw)
+        v.n=turn(v.attr,yaw)
+    }
+    if strands.len()==0 || !build(mut body) {fail std.Malformed {at:0}}
+    let down=nectar_coat(strands)
+    Nectar {body:move body,down:move down,strands:move strands,studio:nectar_lights(light)?,
+            yaw,light,lens,tint:vec(ctl.red,ctl.green,ctl.blue)}
+}
+
+fn nectar_mask(coat:Mesh,path:Ray,dist:f32) -> f32 {
+    if trace(coat,path,VISIBLE,dist,true).id>=0 {0.49} else {1.0}
+}
+
+// Longitudinal highlights and forward scatter share emitter samples with
+// the fruit underneath. Interpolate in the original triangle order.
+fn nectar_relight(scene:Nectar,hit:Hit,ray:Ray,s:Samples,under:V) -> V {
+    let strand=scene.strands[(scene.down.faces[hit.id.to_u64()].a/3).to_u64()]
+    let p=mesh_interpolate(hit,strand.a,strand.b,strand.c)
+    let n=unit(mesh_interpolate(hit,strand.n,strand.n,strand.n))
+    let tangent=unit(mesh_interpolate(hit,strand.tangent,strand.tangent,strand.tangent))
+    let radiance=V {}
+    let dim:u32=6
+    for box in scene.studio.lights {
+        let delta=sub(panel_sample(box,at(s,dim),at(s,dim+1)),p)
+        dim+=2
+        let dist=length(delta)
+        if dist<0.001 {continue}
+        let light=over(delta,dist)
+        let power=box.power*sat(-dot(light,box.normal))/sq(dist)
+        if power<=0.0 {continue}
+        let path=Ray {o:add(p,scale(light,0.00021)),d:light}
+        if trace(scene.body,path,VISIBLE,dist,true).id>=0 {continue}
+        let visibility=nectar_mask(scene.down,path,dist)
+        let width=sat(1.0-sq(dot(light,tangent))).sqrt()
+        let longitudinal=sat(1.0-sq(dot(unit(sub(light,ray.d)),tangent))).pow(11.0)
+        let trans=sq(sat(dot(light,ray.d)))
+        let overlap=sat(0.5+0.5*dot(light,n))
+        let scatter=(0.044+0.41*longitudinal+0.72*trans)*width*(0.15+0.85*overlap)
+        radiance=add(radiance,scale(mul(box.rgb,vec(1.0,0.935,0.84)),power*scatter*visibility))
+    }
+    let side=1.0-sat(absf(dot(n,ray.d)))
+    let exposure=ease(0.071,0.72,p.y-0.046*turn(p,-scene.light).x)
+    let gain=0.026+1.86*sq(exposure)+1.594*sq(side)
+    add(scale(under,0.842),scale(mul(radiance,vec(0.89,0.78,0.74)),gain))
+}
+
+impl Shader for Nectar {
+    fn shade(scene:Nectar,i:u64,j:u64,size:u64,s:Samples) -> V {
+        let ray=nectar_primary(scene.lens,i,j,size,s)
+        let hit=trace(scene.body,ray,VISIBLE,1.0e15,false)
+        let under=nectar_skin(scene,ray,hit,s)
+        let hair=trace(scene.down,ray,VISIBLE,hit.t,false)
+        let color=if hair.id<0 {under} else {nectar_relight(scene,hair,ray,s,under)}
+        mul(color,scene.tint)
+    }
+}
+
+fn nectar_frame(name:str,opt:RenderOptions,ctl:Controls) -> Encoded
+    needs {std.tasks.Tasks} fails {std.Malformed} {
+    if name!="nectar" {fail std.Malformed {at:0}}
+    let scene=nectar_scene(ctl)?
+    integrate_ppm(scene,opt)?
+}

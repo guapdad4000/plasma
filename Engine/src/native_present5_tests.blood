@@ -1,0 +1,67 @@
+namespace plasma
+
+fn nx_apply5(mut p:Present5,x:NxWindow,rgb:[u32]) {
+    for patch in p.patches {
+        let n=6+patch.w*patch.h
+        assert patch.w>0 && patch.h>0 && n<=x.limit
+        assert patch.left+patch.w<=p.w && patch.top+patch.h<=p.h
+        nx_patch5(mut p.wire.slice_mut(0,n*4),x,patch,p.w,rgb,mut p.previous)
+        let d=p.wire.view_of()
+        assert d[0]==72 && d[1]==2 && std.bytes.load_u16_le(d,2).to_u64()==n
+        assert std.bytes.load_u32_le(d,4)==x.pix && std.bytes.load_u32_le(d,8)==x.gc
+        assert std.bytes.load_u16_le(d,12).to_u64()==patch.w
+        assert std.bytes.load_u16_le(d,14).to_u64()==patch.h
+        assert std.bytes.load_u16_le(d,16).to_u64()==patch.left
+        assert std.bytes.load_u16_le(d,18).to_u64()==patch.top
+        assert d[20]==0 && d[21]==x.depth && d[22]==0 && d[23]==0
+        for y in 0u64..patch.h {
+            for col in 0u64..patch.w {
+                let idx=(patch.top+y)*p.w+patch.left+col
+                let c=std.bytes.load_u32_le(d,24+4*(y*patch.w+col))
+                assert c==(rgb[idx]|0xff000000)
+            }
+        }
+    }
+    assert std.slice.eq(p.previous,rgb)
+}
+
+test "presentation compares every SIMD lane, odd tails and nonadjacent damage" {
+    let x=nx_test_window()
+    let p=present5(x)
+    let pixels=Vec.filled(131*35,0x010203u32)
+    nx_plan5(mut p,pixels,131,35,x.limit)?
+    assert p.regions==1
+    nx_apply5(mut p,x,pixels)
+    nx_plan5(mut p,pixels,131,35,x.limit)?
+    assert p.regions==0
+    for i in 0u64..32u64 {
+        pixels.items.set(131*15+i,0x223344u32+i.to_u32())
+        nx_plan5(mut p,pixels,131,35,x.limit)?
+        assert p.regions==1 && p.patches[0].left==0 && p.patches[0].w==32 && p.patches[0].h==16
+        nx_apply5(mut p,x,pixels)
+    }
+    pixels.items.set(131*34+32,0)
+    pixels.items.set(131*34+68,0)
+    pixels.items.set(131*34+130,0)
+    nx_plan5(mut p,pixels,131,35,x.limit)?
+    assert p.regions==2 && p.patches[0].left==32 && p.patches[0].w==64 && p.patches[1].w==3
+    nx_apply5(mut p,x,pixels)
+}
+test "server pixmap upload handles same-area resize, tiny limits and full expose copies" {
+    let x=nx_test_window()
+    x.limit=106
+    let p=present5(x)
+    let pixels=Vec.filled(55*33,0u32)
+    nx_plan5(mut p,pixels,55,33,x.limit)?
+    assert p.regions==33
+    nx_apply5(mut p,x,pixels)
+    nx_plan5(mut p,pixels,33,55,x.limit)?
+    assert p.regions==19
+    nx_apply5(mut p,x,pixels)
+    nx_copy5(mut p.wire.slice_mut(0,28),x,33,55)
+    let d=p.wire.view_of()
+    assert d[0]==62 && d[2]==7
+    assert std.bytes.load_u32_le(d,4)==x.pix && std.bytes.load_u32_le(d,8)==x.win
+    assert std.bytes.load_u32_le(d,12)==x.gc && std.bytes.load_u64_le(d,16)==0
+    assert std.bytes.load_u16_le(d,24)==33 && std.bytes.load_u16_le(d,26)==55
+}

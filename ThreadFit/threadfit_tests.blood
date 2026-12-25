@@ -1,0 +1,167 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// Comprehensive Pure-Blood Unit Tests for Plasma ThreadFit
+// Passes cleanly under both `blood test --release` and `blood test --release --guard`
+// =============================================================================
+
+test "drf3_and_msh1_binary_roundtrip_bit_exact" {
+    let (prof, mesh) = build_courier_outfit(3)
+    let raw_drf = encode_drf3(prof) ?? std.bytes.Bytes.with_capacity(0)
+    assert(raw_drf.len() > 1000)
+    let decoded = decode_drf3(raw_drf.view_of()) ?? DrfProfile {}
+    assert(decoded.layers.len() == 2)
+    assert(decoded.layers[0].shape.n == 33 * 25)
+    assert(decoded.layers[1].shape.inner == 0)
+    let raw_drf2 = encode_drf3(decoded) ?? std.bytes.Bytes.with_capacity(0)
+    assert(raw_drf.len() == raw_drf2.len())
+    assert(std.bytes.eq(raw_drf.view_of(), raw_drf2.view_of()))
+
+    let raw_msh = encode_msh1(mesh) ?? std.bytes.Bytes.with_capacity(0)
+    let counts: [i32; 2] = [33 * 25, 11 * 25]
+    let m2 = decode_msh1(raw_msh.view_of(), counts, false) ?? DrawMesh {}
+    assert(m2.patches.len() == 2)
+    let raw_msh2 = encode_msh1(m2) ?? std.bytes.Bytes.with_capacity(0)
+    assert(std.bytes.eq(raw_msh.view_of(), raw_msh2.view_of()))
+}
+
+test "avx2_vs_scalar_xpbd_and_wind_parity" {
+    let (p1, _) = build_courier_outfit(2)
+    let (p2, _) = build_courier_outfit(2)
+    let g_simd = garment_open(move p1, 4, 0, 60, true) ?? Garment {}
+    let g_scal = garment_open(move p2, 4, 0, 60, false) ?? Garment {}
+    garment_use_wind(mut g_simd, "worn")
+    garment_use_wind(mut g_scal, "worn")
+    let _ = garment_inertia(mut g_simd, 0.45, 0.40)
+    let _ = garment_inertia(mut g_scal, 0.45, 0.40)
+    for f in 0u64..40u64 {
+        let cp = courier_pose(f.to_f32() / 60.0)
+        let _ = garment_step_world(mut g_simd, v_zero(), cp.root_world, true, cp.rot, cp.pivot, cp.capsules, cp.streams_world)
+        let _ = garment_step_world(mut g_scal, v_zero(), cp.root_world, true, cp.rot, cp.pivot, cp.capsules, cp.streams_world)
+    }
+    let max_err = 0.0f32
+    for li in 0u64..2u64 {
+        for i in 0u64..g_simd.parts[li].current.len() {
+            max_err = hi(max_err, v_len_exact(v_sub(g_simd.parts[li].current[i], g_scal.parts[li].current[i])))
+        }
+    }
+    assert(max_err < 1.0e-5)
+}
+
+test "comoving_wind_cancellation_and_breeze_gusts" {
+    let (pa, _) = build_portable_panel(1)
+    let (pb, _) = build_portable_panel(1)
+    let ga = garment_open(move pa, 4, 0, 60, true) ?? Garment {}
+    let gb = garment_open(move pb, 4, 0, 60, true) ?? Garment {}
+    garment_use_wind(mut ga, "worn"); garment_use_wind(mut gb, "worn")
+    let ec: Vec<Capsule> = []; let es: Vec<WindSource> = []
+    for _ in 0u64..20u64 {
+        let _ = garment_step_world(mut ga, v3(1.5, -2.2, 0.3), v3(1.5, -2.2, 0.3), false, mat3_id(), v_zero(), ec, es)
+        let _ = garment_step_world(mut gb, v_zero(), v_zero(), false, mat3_id(), v_zero(), ec, es)
+    }
+    let err = 0.0f32
+    for i in 0u64..ga.parts[0].current.len() {
+        err = hi(err, v_max_abs(v_sub(ga.parts[0].current[i], gb.parts[0].current[i])))
+    }
+    assert(err < 1.0e-5)
+
+    // Breeze deterministic gust sampler stays bounded <= 18 m/s and deterministic
+    let src: [WindSource; 1] = [wind_uniform(v3(2.4, 3.2, 0.0))]
+    let d1: Vec<WindSource> = []; let d2: Vec<WindSource> = []
+    assert(fit_sample_wind(src, 12.5, 0.16, 2743, mut d1) == 0)
+    assert(fit_sample_wind(src, 12.5, 0.16, 2743, mut d2) == 0)
+    assert(v_eq_bits(d1[0].velocity, d2[0].velocity))
+    assert(v_len_exact(d1[0].velocity) <= 18.01)
+}
+
+test "local_sleep_exactness_and_wake" {
+    let (p, _) = build_portable_panel(4)
+    let g = garment_open(move p, 4, 0, 60, true) ?? Garment {}
+    assert(garment_local_sleep(mut g, 4) == 0)
+    let ec: Vec<Capsule> = []; let es: Vec<WindSource> = []
+    let ever_slept = false
+    for _ in 0u64..20u64 {
+        let _ = garment_run(mut g, ec, es)
+        if garment_sleeping(g, 0) { ever_slept = true }
+    }
+    assert(ever_slept)
+    let _ = garment_step_world(mut g, v3(0.0, 2.0, 0.0), v_zero(), false, mat3_id(), v_zero(), ec, es)
+    assert(!garment_sleeping(g, 0))
+}
+
+test "ordered_layers_and_surface_edge_witness" {
+    let tri: [i32; 3] = [0, 1, 2]
+    let inner: [V; 3] = [v3(-0.07, -0.01, 0.0), v3(0.07, 0.0, 0.0), v3(-0.07, 0.01, 0.0)]
+    let outer: [V; 3] = [v3(-0.01, -0.07, -0.008), v3(0.0, 0.07, -0.008), v3(0.01, -0.07, -0.008)]
+    let dirs: [V; 3] = [v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0)]
+    let ef: Vec<f32> = []; let ei: Vec<i32> = []
+    let no_masks = SurfaceMasks {}
+    let mob_mask = SurfaceMasks { has_mob: true, has_weld: false }
+    let out: Vec<V> = []; let st = FitSurfaceStats {}
+    assert(surface_project_pair(inner, tri, outer, tri, dirs, no_masks, ef, ei, 0.002, 0.025, 0.7, 4, 0, mut out, mut st) == 0)
+    assert(st.edge > 0 && st.point == 0)
+    assert(fabsf(out[0].z - 0.002) < 1.0e-4)
+
+    // Locked vertices remain stationary and report blocked
+    let zeros: [f32; 3] = [0.0, 0.0, 0.0]
+    let out_lock: Vec<V> = []; let st_lock = FitSurfaceStats {}
+    assert(surface_project_pair(inner, tri, outer, tri, dirs, mob_mask, zeros, ei, 0.002, 0.025, 0.7, 4, 0, mut out_lock, mut st_lock) == 0)
+    assert(st_lock.blocked > 0 && fabsf(out_lock[0].z - outer[0].z) < 1.0e-6)
+
+    // 3-layer FitLayers live support planes & propagation
+    let fl = fit_layers_open(3) ?? FitLayers {}
+    for j in 0u64..3u64 {
+        assert(fit_layers_panel(mut fl, j, 3, tri, 0.025, no_masks, ef, ei) == 0)
+    }
+    assert(fit_layers_contact(mut fl, 0, 1, 0.004, 0.033) == 0)
+    assert(fit_layers_contact(mut fl, 1, 2, 0.003, 0.033) == 0)
+    assert(fit_layers_begin(mut fl, 12, 3, 4, 0.7) == 0)
+    let p: [V; 3] = [v3(-0.08, -0.05, 0.0), v3(0.08, -0.05, 0.0), v3(0.0, 0.1, 0.0)]
+    let p0: [V; 3] = [v_add(p[0], v3(0.0, 0.0, 0.002)), v_add(p[1], v3(0.0, 0.0, 0.002)), v_add(p[2], v3(0.0, 0.0, 0.002))]
+    assert(fit_layers_put(mut fl, 0, 12, p0, false, dirs) == 0)
+    let planes: Vec<Plane> = []
+    let ev: Vec<V> = []
+    assert(fit_layers_planes(mut fl, 1, 12, p, dirs, false, ev, 0.1, 0.0, mut planes) == 0)
+    assert(planes.len() == 3 && fabsf(planes[0].gap - (-0.006)) < 1.0e-4)
+}
+
+test "dynamic_cut_conserves_area_and_splits_islands" {
+    let cw = cut_world_grid(14, 12, 1.0, 0.9, 1.8, 0.5, 2)
+    let area0 = cw.total_area
+    assert(cw.parts_count == 1 && cw.loose_count == 0)
+    let sev = cut_line(mut cw, -0.65, 1.35, 0.65, 1.25, v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0))
+    assert(sev > 0)
+    assert(cw.parts_count == 2 && cw.loose_count == 1)
+    let diff = if cw.total_area > area0 { cw.total_area - area0 } else { area0 - cw.total_area }
+    assert(diff < 1.0e-8)
+    for _ in 0u64..10u64 { cut_step(mut cw, v3(0.8, 1.5, 0.0)) }
+    assert(f_good(cw.peak_strain) && cw.peak_strain < 0.08)
+}
+
+test "parallel_crowd_and_pbr_fabric_render" {
+    provide { std.tasks.PoolTasks } {
+        let actors: Vec<CrowdActor> = Vec.with_capacity(4)
+        for m in 0u64..4u64 {
+            let (p, d) = build_portable_panel(m)
+            let g = garment_open(move p, 4, 0, 60, true) ?? Garment {}
+            garment_use_wind(mut g, "worn")
+            let _ = garment_lod_prepare(mut g, d)
+            actors.push(CrowdActor { garment: move g, draw: move d })
+        }
+        let det = Vec.filled(4, 0.0f32)
+        let msk = Vec.filled(4, 1i32)
+        let vis = Vec.filled(4, true)
+        for _ in 0u64..8u64 {
+            crowd_step_parallel(mut actors, v3(0.8, 2.2, 0.1), true, det, msk, vis)
+        }
+        let rbuf = RenderBuffer {}
+        render_buf_prepare(mut rbuf, 160, 120)
+        let cam = render_cam_orbit(v3(0.0, 0.2, 1.0), 2.0, 18.0, 10.0, 42.0, 160, 120)
+        render_studio_bg(mut rbuf, cam, 0.0, v3(0.0, 0.2, 0.0), 0.7)
+        rasterize_draw_mesh(mut rbuf, cam, actors[1].draw, v_zero())
+        render_tonemap_parallel(mut rbuf)
+        let rgb = rgb32_to_rgb24(rbuf.pixels)
+        let png = encode_png_rgb24(rgb, 160, 120) ?? std.bytes.Bytes.with_capacity(0)
+        assert(png.len() > 500)
+    }
+}

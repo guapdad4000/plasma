@@ -1,0 +1,14 @@
+namespace plasma
+
+// Pure-Blood unit test for Plasma 1.0 Crimson Eclipse scene & optical bloom pipeline.
+test "eclipse builds T-pose hero, debris, and renders finite pixels with bloom" {
+    provide { std.tasks.PoolTasks } {
+        let shot = eclipse_shot("hero", 64, 36, 0.0)?
+        assert shot.mesh.faces.len() > 20000
+        assert shot.mesh.nodes.len() > 100
+        let opt = RenderOptions { size: 36, width: 64, spp: 2, workers: 4, tolerance: 0.0, seed: 11 }
+        let enc = integrate_ppm(shot, opt)?
+        assert enc.finite
+        assert enc.samples == 64 * 36 * 2
+    }
+}

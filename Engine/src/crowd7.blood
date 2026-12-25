@@ -1,0 +1,62 @@
+namespace plasma
+
+// Wide shots retain the same analytic surface, colors, UVs and bind data
+// at each kept station. Spend rings on elbows, knees, the jaw and moving
+// braid tips. Keep the sleeve and trouser end caps on the same 12 columns.
+fn crowd_grid7(mat:u32,u:u64,v:u64) -> StageGrid6 {
+    let cols=3u64
+    let rows=(v+5)/6
+    if mat==MAT_SKIN {
+        if u==184 {cols=40;rows=32} // skull
+        else if u==84 {cols=16;rows=5} // neck
+        else if u==45 {cols=10;rows=6} // ears
+        else if u==48 {cols=10;rows=5} // palm
+        else if u==24 {cols=5;rows=6} // fingers
+    } else if mat==MAT_HAIR {
+        if u==20 && v>=300 {cols=5;rows=(v+15)/16}
+        else if u==14 && v==185 {cols=6;rows=11}
+        else if u==272 {cols=44;rows=12}
+        else {cols=12;rows=3}
+    } else if mat==MAT_LIP {cols=12;rows=3}
+    else if mat==MAT_EYE {cols=18;rows=6}
+    else if mat==MAT_GLINT {cols=4;rows=2}
+    else if mat==MAT_STRIPE {
+        if u==84 {cols=14;rows=23} // coat
+        else if u==64 {cols=12;rows=if v==10 {v} else {(v+2)/3}} // limbs and collar
+        else if u==80 {cols=16;rows=5} // hips
+        else {cols=7;rows=v}
+    } else if mat==MAT_CLOTH {
+        if u==64 {cols=12;rows=1}
+        else if u==48 {cols=10;rows=2}
+        else if u==6 {rows=(v+5)/6}
+        else {cols=5;rows=1}
+    } else if mat==MAT_SHIRT {
+        cols=12
+        rows=v
+    } else if mat==MAT_TIE {cols=8;rows=7}
+    else if mat==MAT_LEATHER {cols=10;rows=13}
+    else if mat==MAT_RUBBER {cols=8;rows=6}
+    else if mat==MAT_CASE {
+        if u==28 {cols=12;rows=11}
+        else {cols=4;rows=1}
+    } else if mat==MAT_METAL {
+        if u==12 {cols=3;rows=2} // studs
+        else if u==14 {cols=4;rows=6} // corners
+        else if u==32 {cols=6;rows=9} // handle
+        else {cols=6;rows=3}
+    } else if mat==MAT_BUTTON {cols=5;rows=3}
+    if cols>u {cols=u}
+    if rows>v {rows=v}
+    StageGrid6 {source_u:u,source_v:v,cols,rows}
+}
+
+// Omit individual scalp and beard fibers, stubble, knuckle creases
+// and subpixel thread stitches. Keep their supporting surfaces.
+fn crowd_fiber7(mat:u32,sides:u64,steps:u64) -> bool {
+    (mat==MAT_HAIR && sides==4 && steps==5) ||
+    (mat==MAT_INK && steps==4) ||
+    (mat==MAT_SKIN && steps==8) ||
+    (mat==MAT_CLOTH && sides==6 && steps<=4)
+}
+
+fn crowd_pin7() -> Actor4 { pin_lod7(true) }

@@ -1,0 +1,196 @@
+namespace plasma
+
+// Geometry-only Wavefront subset. No directive in an OBJ can open
+// another path. Positive and relative indices refer to records already
+// seen. The file is scanned one bounded line at a time without splitting
+// the whole input into strings or retaining a list of polygons.
+const WF_BYTES: u64 = 134217728
+const WF_LINE: u64 = 16384
+const WF_COUNT: u64 = 2000000
+const WF_CORNERS: u64 = 64
+
+struct Wavefront {
+    positions: Vec<V>, normals: Vec<V>, textures: u64 = 0,
+    // Keyed by position and normal. UVs have no effect on a solid shader.
+    pairs: Map<u64,u32>, mesh: Mesh
+}
+
+@derive(Copy)
+struct WaveCorner { position: u64 = 0, normal: u64 = 0 }
+
+fn wf_space(b: u8) -> bool { b == 32 || b == 9 }
+
+fn wf_skip(d: [u8], a: u64) -> u64 {
+    let i = a
+    while i < d.len() && wf_space(d[i]) { i += 1 }
+    i
+}
+
+fn wf_end(d: [u8], a: u64) -> u64 {
+    let i = a
+    while i < d.len() && !wf_space(d[i]) { i += 1 }
+    i
+}
+
+fn wf_vector(mut state: Wavefront, tag: u8, d: [u8], offset: u64) fails { std.Malformed } {
+    let data: [f32;7] = [0.0;7]
+    let n: u64 = 0
+    let i = wf_skip(d,0)
+    while i < d.len() {
+        let end = wf_end(d,i)
+        if n == 7 || end-i > 64 { fail std.Malformed { at:offset+i } }
+        let f = std.num.parse_f32_bytes(d[i..end])?
+        if !f.is_finite() || absf(f) > 1000000.0 { fail std.Malformed { at:offset+i } }
+        data[n] = f
+        n += 1
+        i = wf_skip(d,end)
+    }
+    let p = vec(data[0],data[1],data[2])
+    if tag == 'v' {
+        // Optional curve weight or per-vertex RGB(A) fields do not alter xyz.
+        if state.positions.len() >= WF_COUNT || !(n == 3 || n == 4 || n == 6 || n == 7) {
+            fail std.Malformed { at:offset }
+        }
+        state.positions.push(p)
+    } else if tag == 'n' {
+        if state.normals.len() >= WF_COUNT || n != 3 || dot(p,p) < 1.0e-20 {
+            fail std.Malformed { at:offset }
+        }
+        state.normals.push(unit(p))
+    } else {
+        if state.textures >= WF_COUNT || n == 0 || n > 3 { fail std.Malformed { at:offset } }
+        state.textures += 1
+    }
+}
+
+// Return one-based indices. Zero is reserved for a missing normal.
+// Range-check before converting, including i64.MIN which cannot be negated.
+fn wf_index(d: [u8], count: u64, offset: u64) -> u64 fails { std.Malformed, std.Overflow } {
+    if d.len() == 0 || d.len() > 20 { fail std.Malformed { at:offset } }
+    let index = std.num.parse_i64_bytes(d)?
+    let limit = count.to_i64()
+    if index == 0 || index > limit || index < -limit { fail std.Malformed { at:offset } }
+    if index < 0 { (limit+1+index).to_u64() } else { index.to_u64() }
+}
+
+fn wf_corner(state: Wavefront, d: [u8], offset: u64) -> WaveCorner fails { std.Malformed, std.Overflow } {
+    let end = d.len()
+    let a = std.bytes.find_byte(d,0,end,'/')
+    let p = wf_index(d[0..a],state.positions.len(),offset)?
+    if a == end { return WaveCorner { position:p } }
+    let b = std.bytes.find_byte(d,a+1,end,'/')
+    if b != a+1 || b == end {
+        wf_index(d[a+1..b],state.textures,offset+a+1)?
+    }
+    if b == end { return WaveCorner { position:p } }
+    let normal_id = wf_index(d[b+1..end],state.normals.len(),offset+b+1)?
+    WaveCorner { position:p, normal:normal_id }
+}
+
+fn wf_vertex(mut state: Wavefront, corner: WaveCorner, flat: bool, offset: u64) -> u32
+    fails { std.Malformed } {
+    let normal_id = if flat { 0u64 } else { corner.normal }
+    let key = (corner.position << 32) | normal_id
+    let found = try { state.pairs.get(key)? } catch { std.NotFound {} => 0xffffffffu32 }
+    if found != 0xffffffffu32 { return found }
+    if state.mesh.points.len() >= WF_COUNT { fail std.Malformed { at:offset } }
+    let p = state.positions[corner.position-1]
+    let n = if normal_id == 0 { V {} } else { state.normals[normal_id-1] }
+    let id = put(mut state.mesh,Vertex { p, n, local:p })
+    state.pairs.insert(key,id)
+    id
+}
+
+// Strictly convex in projection onto the first triangle. Testing each
+// edge against the other vertices rejects crossings and repeated corners
+// even when a self-intersecting polygon turns the same way at every corner.
+// The work per face is bounded by WF_CORNERS.
+fn wf_convex(points: [V], offset: u64) fails { std.Malformed } {
+    let n = points.len()
+    let norm = unit(cross(sub(points[1],points[0]),sub(points[2],points[0])))
+    for i in 0u64..n {
+        let next = (i+1)%n
+        let edge = sub(points[next],points[i])
+        for j in 0u64..n {
+            if j == i || j == next { continue }
+            let side = dot(cross(edge,sub(points[j],points[i])),norm)
+            if side <= 0.0 { fail std.Malformed { at:offset } }
+        }
+    }
+}
+
+fn wf_face(mut state: Wavefront, d: [u8], offset: u64) fails { std.Malformed, std.Overflow } {
+    let corners: [WaveCorner;64] = [WaveCorner {};64]
+    let flat = false
+    let n: u64 = 0
+    let i = wf_skip(d,0)
+    while i < d.len() {
+        if n == WF_CORNERS { fail std.Malformed { at:offset+i } }
+        let end = wf_end(d,i)
+        let c = wf_corner(state,d[i..end],offset+i)?
+        corners[n] = c
+        // A partially specified face must not blend a smooth normal
+        // with zero normals at the other corners.
+        if c.normal == 0 { flat = true }
+        n += 1
+        i = wf_skip(d,end)
+    }
+    if n < 3 || state.mesh.faces.len()+n-2 > WF_COUNT { fail std.Malformed { at:offset } }
+    if n > 3 {
+        let p: [V;64] = [V {};64]
+        for j in 0u64..n { p[j] = state.positions[corners[j].position-1] }
+        wf_convex(p[0..n],offset)?
+    }
+    let a = wf_vertex(mut state,corners[0],flat,offset)?
+    let b = wf_vertex(mut state,corners[1],flat,offset)?
+    for j in 2u64..n {
+        let c = wf_vertex(mut state,corners[j],flat,offset)?
+        let before = state.mesh.faces.len()
+        mesh_face(mut state.mesh,a,b,c,SOLID)
+        if state.mesh.faces.len() == before { fail std.Malformed { at:offset } }
+        b = c
+    }
+}
+
+fn wavefront_mesh(data: [u8]) -> Mesh fails { std.Malformed, std.Overflow } {
+    if data.len() == 0 || data.len() > WF_BYTES { fail std.Malformed { at:0 } }
+    let state = Wavefront { positions:[], normals:[], pairs:Map.new(), mesh:mesh_new() }
+    let start: u64 = 0
+    if data.len() >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191 { start = 3 }
+    while start < data.len() {
+        let end = start
+        let comment = data.len()
+        while end < data.len() && data[end] != 10 && data[end] != 13 {
+            if end-start >= WF_LINE || data[end] == 0 { fail std.Malformed { at:end } }
+            if data[end] == '#' && comment > end { comment = end }
+            end += 1
+        }
+        let stop = if end < comment { end } else { comment }
+        let row = data[start..stop]
+        let first = wf_skip(row,0)
+        if first < row.len() {
+            let tail = wf_end(row,first)
+            let len = tail-first
+            let tag = row[first]
+            if tag == 'f' && len == 1 {
+                wf_face(mut state,row[tail..],start+tail)?
+            } else if tag == 'v' && len == 1 {
+                wf_vector(mut state,'v',row[tail..],start+tail)?
+            } else if tag == 'v' && len == 2 && (row[first+1] == 'n' || row[first+1] == 't') {
+                wf_vector(mut state,row[first+1],row[tail..],start+tail)?
+            }
+            // Skip other records, including groups, object names,
+            // smoothing hints and material names or library references.
+        }
+        start = end+1
+        if start < data.len() && data[end] == 13 && data[start] == 10 { start += 1 }
+    }
+    if state.mesh.faces.len() == 0 { fail std.Malformed { at:data.len() } }
+    std.mem.replace(mut state.mesh,mesh_new())
+}
+
+fn load_wavefront(path: str) -> Mesh needs { std.sys.Fs }
+    fails { std.Malformed, std.sys.IoError, std.Overflow } {
+    let input = std.sys.Fs.read_regular_bounded(path,WF_BYTES)?
+    wavefront_mesh(input.view_of())?
+}

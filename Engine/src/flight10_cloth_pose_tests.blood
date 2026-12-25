@@ -1,0 +1,30 @@
+namespace plasma
+
+test "cloth10 matches cloth9 particles, constraints, pins, and gravity/wind motion" {
+    provide {std.tasks.PoolTasks} {
+        let raw=swatches9()
+        let out9=Vec.filled(SILK_COUNT9,V {})
+        let c9=Cloth9 {gravity:9.81,wind:1.0}
+        cloth9(mut c9,raw,mut out9,0.25)?
+        let s9=cloth_stats9(c9)
+
+        let c10=Cloth10 {gravity:9.81,wind:1.0}
+        rig_cloth10(mut c10,raw)
+        let target=SILK_PRE9+30
+        while c10.steps<target {
+            cloth_step10(mut c10,1.0)
+        }
+        prepare_silk_rows10(mut c10.panels[0])
+        prepare_silk_rows10(mut c10.panels[1])
+        let s10=cloth_stats10(c10)
+        assert s10.particles==s9.particles && s10.links==s9.links && s10.pins==s9.pins
+        assert s10.steps==s9.steps && s10.pin_error==0.0
+        assert absf(s10.rms-s9.rms)<0.002 && absf(s10.max_offset-s9.max_offset)<0.005
+        let shift0=silk_track9(0,0.25)
+        let shift1=silk_track9(1,0.25)
+        let v0=eval_silk_vertex10(c10,raw,shift0,shift1,266)
+        let v1=eval_silk_vertex10(c10,raw,shift0,shift1,83839)
+        assert length(sub(v0,out9[266]))<0.002
+        assert length(sub(v1,out9[83839]))<0.002
+    }
+}

@@ -1,0 +1,120 @@
+namespace plasma
+
+// Flight's studio lighting, including two baked irradiance states and
+// material-specific fill. Resample this after deformation, not on rest normals.
+@derive(Copy)
+struct Surface9 {n:V=V {},light:V=V {}}
+fn surface9(s:Flight9,t:u64,points:[Vertex]) -> Vec<Surface9> needs {std.tasks.Tasks} {
+    let q=cue9(s,t)
+    let lift=ease(2.55,4.44,q[0])
+    let out=Vec.filled(points.len(),Surface9 {})
+    std.tasks.par_for_chunks_mut<Surface9>(mut out,4096,|band:u64,mut dst:[Surface9]| {
+        for j in 0u64..dst.len() {
+            let k=band*4096+j
+            let p=s.patches[s.patch[k].to_u64()]
+            let n=normal9(points,k,p,t,q)
+            let r=s.rest[k]
+            let l=mix(r.seated,r.aloft,lift)
+            if p.group==2 {l=mix(l,vec(0.9,0.94,0.65),0.27)}
+            else if p.group>=3 {l=mix(l,vec(0.9,0.97,0.88),0.55*lift)}
+            else if p.group==1 {l=mix(l,vec(0.83,0.93,0.75),q[10])}
+            else {l=mix(l,vec(0.82,0.95,0.85),0.28*lift+0.34*q[77])}
+            dst[j]=Surface9 {n,light:l}
+        }
+    })
+    if t>=367 {
+        for id in [763u64,766u64] {
+            let p=s.patches[id]
+            if p.count<3*p.cols {continue}
+            let k=p.base+p.count-2*p.cols
+            let n=unit(out[k].n)
+            for j in k..(p.base+p.count) {out[j].n=n}
+        }
+    }
+    move out
+}
+fn studio9(v:Vertex,n:V,k:u32,l:V) -> V {
+    let skin=k<=1
+    let silk=k==9
+    let ink=k==2 || k==18
+    let key=unit(vec(0.63,-0.52,0.82))
+    let r=reflect(vec(0.0,1.0,0.0),n)
+    let c=v.local
+    if k==8 {
+        c=add(mul(c,vec(0.8,0.79,0.75)),scale(vec(0.055,0.047,0.041),bell((fract(v.attr.x+0.5)-0.5)/0.083)))
+        c=scale(c,1.0+0.072*noise(mul(v.attr,vec(6.0,367.0,1.0))))
+    }
+    if k==3 {c=scale(c,0.75)}
+    if k==6 {return scale(c,2.2)}
+    let fres=sat(1.0+n.y)
+    fres=fres*fres*fres
+    let wrap=if skin {0.24f32} else {0.075f32}
+    let face=sat((dot(n,key)+wrap)/(1.0+wrap))
+    let fill=sat(dot(n,unit(vec(-0.6,-0.8,0.028))))
+    let back=sat(dot(n,unit(vec(-0.6,0.67,0.68))))
+    let glossy=sat(dot(n,unit(add(key,vec(0.0,-1.0,0.0))))).pow(if k==12 {80.0} else if silk {12.0} else {34.0})
+    let sp=if skin {0.048f32} else if silk {0.121} else if k==11 {0.036} else if k==12 {0.26} else if k==3 {0.024} else {0.012}
+    if k==4 {return add(scale(c,(0.72+face*0.54)*l.y),scale(vec(1.0,0.91,0.72),0.11*glossy))}
+    if ink {sp=0.002;c=scale(c,0.72)}
+    if k==14 || k==15 {
+        let panel=add(vec(0.048,0.03,0.048),scale(vec(0.28,0.35,0.55),ease(-0.37,0.69,r.z)))
+        panel=add(panel,scale(vec(1.0,0.74,0.51),bell((r.z+0.43)/0.22)+1.96*bell((r.x-0.65)/0.088)+2.6*bell((r.z-0.45)/0.09)))
+        panel=add(panel,scale(vec(1.0,0.89,0.71),1.98*bell((r.x+0.63)/0.19)))
+        return scale(mul(add(scale(c,0.92),splat(0.08)),panel),l.y*(0.48+0.52*l.x))
+    }
+    let sun=vec(1.67,1.27,0.891)
+    let lamp=add(vec(0.116,0.108,0.163),add(scale(vec(0.132,0.135,0.185),fill),scale(vec(0.228,0.139,0.101),sat(-n.z))))
+    lamp=add(lamp,scale(sun,face*(0.135+0.865*l.x)))
+    let flame=sq(back)*l.z*(0.51+0.49*back)
+    let accent=scale(vec(1.15,0.68,0.32),flame*(if skin {0.27} else if silk {0.55} else {0.167})+fres*(0.024+0.27*back+0.44*face*l.x))
+    if ink {accent=scale(accent,0.083)}
+    if k==12 || k==16 {accent=add(accent,scale(vec(0.16,0.158,0.19),(0.19+0.85*l.x)*bell((r.z-0.46)/0.121)))}
+    if k==0 {c=mul(c,vec(0.845,0.827,0.82))}
+    if silk {c=mul(c,vec(0.89,0.58,0.59))}
+    if k==3 {accent=scale(accent,0.45)}
+    if k==16 {c=scale(c,1.0+0.14*noise(scale(v.p,690.0)))}
+    let spec=scale(sun,sp*glossy*(0.22+0.78*l.x))
+    if silk {spec=add(mul(spec,vec(0.71,0.44,0.39)),scale(vec(0.204,0.093,0.071),fres))}
+    scale(add(mul(c,lamp),add(accent,spec)),l.y)
+}
+@derive(Copy)
+struct Lamp9 {box:V,hand:V,gold:f32,lift:f32,key:V,day:f32}
+fn lamp9(points:[Vertex],q:[f32]) -> Lamp9 {
+    let hand=V {}
+    for j in 309663u64..312855 {hand=add(hand,points[j].p)}
+    let t=q[0]
+    let gold=q[10]*(0.96+0.038*(t*23.0).sin()+0.18*bell((t-6.52)/0.15))
+    let b=axes9(q,16)
+    let sun=unit(vec(0.18,0.954,0.239))
+    Lamp9 {box:at9(q,7),hand:sub(scale(hand,930.0/3192.0),vec(0.0,0.0,54.0)),gold,lift:ease(2.55,4.44,t),
+           key:vec(dot(b.x,sun),dot(b.y,sun),dot(b.z,sun)),day:0.88}
+}
+fn shade9(v:Vertex,g:u32,l:V,q:[f32],lamp:Lamp9) -> V {
+    let n=if v.n.y>0.0 {neg(v.n)} else {v.n}
+    let k=(v.attr.z+0.5).to_u32()
+    let c=if g==4 {disc9(v,q[0],q[78])} else {studio9(v,n,k,l)}
+    let edge=sq(1.0+n.y)
+    if g==0 || g==3 {
+        c=add(c,scale(vec(1.09,0.60,0.207),0.38*lamp.lift*edge*sat(dot(n,unit(vec(0.68,0.36,0.53))))))
+        if g==3 {c=add(c,scale(add(scale(v.local,0.021),scale(vec(0.023,0.031,0.061),sq(hi(0.0,-n.z)))),lamp.lift))}
+        if g==0 && lamp.gold>0.0 {
+            let d=sub(lamp.box,scale(v.p,930.0))
+            let beam=lamp.gold/(1.0+dot(d,d)/253000.0)
+            let a=sub(lamp.hand,scale(v.p,930.0))
+            let palm=lamp.gold*ease(7.03,6.64,q[0])*bell(length(a)/109.0)
+            c=add(c,scale(vec(1.0,0.54,0.015),0.34*beam*(0.08+sat(dot(unit(d),n)))+0.49*palm*(0.09+sat(dot(n,unit(a))))))
+        }
+    }
+    if g==1 {c=add(c,scale(vec(1.0,0.58,0.019),lamp.gold*(0.025+1.5*edge+(if k==14 {0.355} else {0.0}))))}
+    if q[11]>0.0 {
+        let key=if g>=3 {lamp.day} else {0.72}
+        let b=mul(c,mix(vec(0.47,0.57,0.82),vec(1.10,0.99,0.93),key))
+        if g!=4 {b=add(b,scale(vec(1.35,0.815,0.345),edge*sat(dot(n,lamp.key)+0.18)*(0.27+1.04*key)))}
+        if g==1 {
+            if k==16 {b=scale(b,0.33)}
+            b=add(b,scale(vec(0.91,0.455,0.016),0.009+0.245*edge))
+        }
+        c=mix(c,b,q[11])
+    }
+    c
+}

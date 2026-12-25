@@ -1,0 +1,133 @@
+namespace plasma
+
+test "material selection by pixel, independent patches, RGB edit, undo and disk round trip" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=editor4(first_scene4(stage_pin6())?,"/custom.p4")?
+        handle4(mut app,edit_key4(97,0))?
+        assert app.ui.mode==2
+        edit_redraw4(mut app)
+        edit_click4(mut app,1015)?
+        assert app.ui.part==5
+        let hit=0u64
+        let cam=main_cam4(app)
+        for x in 480u64..632u64 {
+            let k=244*app.width+x
+            if app.ids[k]==1 && surface_pick6(app.world.objects[0],cam,x.to_i32(),244)==0 {hit=x;break}
+        }
+        assert hit>0
+        handle4(mut app,Input {kind:2,button:1,x:hit.to_i32(),y:244})?
+        handle4(mut app,Input {kind:3,button:1})?
+        assert app.ui.part==0
+        edit_click4(mut app,1021)?
+        edit_click4(mut app,1038)?
+        let dyed=document4(app.world)
+        assert app.world.objects[0].look.parts[0].rgb==pigments6(8)
+        assert app.world.objects[0].look.parts[5].amount==0.0
+        edit_click4(mut app,1070)?
+        edit_redraw4(mut app)
+        let down=edit_control4(app,1131)?
+        handle4(mut app,down)?
+        for u in [0i32,24i32,90i32] {handle4(mut app,Input {kind:1,x:down.x+u,y:down.y})?}
+        handle4(mut app,Input {kind:3,button:1})?
+        assert (app.world.objects[0].look.parts[0].rgb&0xff00)==0xff00
+        handle4(mut app,edit_key4(122,4))?
+        assert document4(app.world)==dyed
+        handle4(mut app,edit_key4(115,4))?
+        assert document4(open4("/custom.p4")?)==dyed
+    }
+}
+test "character changes protect transforms, custom keys, caches and phase across mesh detail" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=editor4(first_scene4(stage_pin6())?,"/character.p4")?
+        app.world.objects[0].position.x=0.22
+        actor_key4(mut app.world.objects[0],5,4,V {x:16.0})
+        handle4(mut app,edit_key4(99,0))?
+        app.width=800
+        app.height=600
+        edit_redraw4(mut app)
+        for id in [1110u32,1111u32,1112u32,1113u32,1120u32,1047u32,1045u32,1046u32,1062u32] {
+            edit_click4(mut app,id)?
+        }
+        let before=document4(app.world)
+        assert app.world.objects[0].look.cut==2
+        assert app.world.objects[0].sway && app.world.objects[0].phase==16
+        assert !app.world.objects[0].look.case_on && !app.world.objects[0].look.tie_on
+        assert document4(parse4(before,".")?)==before
+        edit_redraw4(mut app)
+        assert app.world.objects[0].hem.len()>0
+        edit_click4(mut app,1080)?
+        assert !app.world.objects[0].stage && app.world.objects[0].hem.len()==0
+        assert app.world.objects[0].mesh.points.len()>100000
+        assert app.world.objects[0].keys[0].degrees.x==16.0
+        assert app.world.objects[0].position.x==0.22
+        edit_click4(mut app,1081)?
+        assert document4(app.world)==before
+        edit_click4(mut app,1048)?
+        assert !has_shape6(app.world.objects[0].look)
+    }
+}
+test "director input stores the camera and light and visits cyclic neighbors" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        handle4(mut app,edit_key4(100,0))?
+        edit_redraw4(mut app)
+        edit_click4(mut app,1052)?
+        edit_click4(mut app,1053)?
+        handle4(mut app,edit_key4(107,0))?
+        assert app.world.director.water && app.world.director.particles
+        app.world.frame=16
+        app.world.light=50.0
+        app.world.yaw=70.0
+        edit_click4(mut app,1050)?
+        let text=document4(app.world)
+        assert document4(parse4(text,".")?)==text
+        assert app.world.director.keys.len()==2
+        edit_click4(mut app,1055)?
+        assert app.world.frame==0 && app.world.light== -15.0
+        edit_click4(mut app,1056)?
+        assert app.world.frame==16 && app.world.light==50.0
+        app.now=100
+        play4(mut app)
+        editor_draw5(mut app,320000100)?
+        // 320 ms has completed 19 display intervals. The next whole
+        // author frame still lies one tick beyond the current pose.
+        assert app.world.frame==23 && app.subtick==11
+        assert app.world.light>14.0 && app.world.light<21.0
+        edit_click4(mut app,1055)?
+        edit_click4(mut app,1051)?
+        assert app.world.director.keys.len()==1 && app.world.objects[0].keys.len()==0
+    }
+}
+test "new records are bounded and cannot be silently read as a prior project version" {
+    provide {std.sys.MemFs} {
+        let view="view 0 0 0 -22 7 1 -15 1 0 0 0\n"
+        let body="item pinstripe\nstage 1\n"
+        let tail="transform 0 0 0 0 0 0 1 1 1 1 1 1"
+        assert doc_rejected4("PLASMA4 2\n$view$body$tail")
+        for line in ["stage 0","motion 32 1","coat 8 1 3 1 0","coat 1 2 0 1 0\ncoat 1 1 0 1 0","tailor 1 1 1 1 1 1 3"] {
+            assert doc_rejected4("PLASMA4 3\n$view$body$line\n$tail")
+        }
+    }
+}
+test "parallel edge filter equals the bounded two-row filter including subpixel stitches" {
+    provide {std.tasks.PoolTasks} {
+        let cam=View4 {width:360,height:238,center:V {},stitch6:2}
+        let n=cam.width*cam.height
+        let depth=Vec.filled(n,0.3f32)
+        let ids=Vec.filled(n,1u32)
+        let a=Vec.filled(n,0x624562u32)
+        for y in 0u64..238u64 {
+            for x in 0u64..360u64 {
+                let j=360*y+x
+                if x%7==0 && y%6==0 {a.items.set(j,0xffffff)}
+                if (x+y)%17==5 {ids.items.set(j,0);depth.items.set(j,-1.0e20)}
+            }
+        }
+        let b=a.clone()
+        let box=Box {lo:V {},hi:vec(359.0,237.0,0.0)}
+        let scratch:Vec<u32> = []
+        smooth5(mut a,depth,ids,cam,box,mut scratch)
+        smooth6(mut b,depth,ids,cam,box,mut scratch)
+        for i in 0u64..n {assert a[i]==b[i]}
+    }
+}

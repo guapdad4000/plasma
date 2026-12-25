@@ -1,0 +1,168 @@
+namespace plasma
+
+fn rig4_bounds(m:Mesh) -> Box fails {std.Malformed} {
+    if m.points.len()==0 {fail std.Malformed {at:0}}
+    let box=box_empty()
+    for v in m.points {
+        if !valid_v(v.p) || length(v.p)>1.0e8 {fail std.Malformed {at:0}}
+        box=box_point(box,v.p)
+    }
+    box
+}
+fn rig4_human(rig:Rig4) -> bool {
+    if rig.rest.len()<22 || rig.names.len()!=rig.rest.len() {return false}
+    let standard=walk_pose([V {};36],-1.0)
+    for i in 0u64..22u64 {
+        if rig.names[i]!=glb_name(i) || rig.rest[i].parent!=standard.joints[i].parent {return false}
+    }
+    true
+}
+
+@derive(Copy)
+struct Rig4Segment {joint:u32,start:V,axis_v:V,inv:f32}
+fn rig4_segment(id:u32,a:V,b:V) -> Rig4Segment {
+    let d=sub(b,a)
+    Rig4Segment {joint:id,start:a,axis_v:d,inv:1.0/hi(1.0e-18,dot(d,d))}
+}
+// A joint rotates its outgoing segment. The final joint in a chain needs
+// a short continuation so extremities can be edited independently.
+fn rig4_segments(rig:Rig4,height:f32) -> Vec<Rig4Segment> {
+    let segments:Vec<Rig4Segment> = []
+    for i in 0u64..rig.rest.len() {
+        let j=rig.rest[i]
+        if i==0 && rig.kind!=0 {continue}
+        let before=segments.len()
+        for k in (i+1)..rig.rest.len() {
+            if rig.rest[k].parent==i.to_u32() {
+                segments.push(rig4_segment(i.to_u32(),j.origin,rig.rest[k].origin))
+            }
+        }
+        if before==segments.len() {
+            let finish=if j.parent==255 {j.origin}
+                       else {add(j.origin,scale(sub(j.origin,rig.rest[j.parent.to_u64()].origin),0.42))}
+            if rig.kind!=0 && i==5 {finish=add(j.origin,V {z:0.102*height})}
+            segments.push(rig4_segment(i.to_u32(),j.origin,finish))
+        }
+    }
+    segments
+}
+
+// Keep four distinct influences even around multi-child joints. Compact
+// support prevents a distant joint from tugging on disconnected geometry.
+fn rig4_weight(segments:[Rig4Segment],p:V,span:f32) -> Bind {
+    let nearest:[f32;4]=[1.0e30;4]
+    let ids:[u32;4]=[0;4]
+    let i:u64=0
+    while i<segments.len() {
+        let id=segments[i].joint
+        let closest:f32=1.0e30
+        while i<segments.len() && segments[i].joint==id {
+            let s=segments[i]
+            let delta=sub(p,s.start)
+            let off=sub(delta,scale(s.axis_v,sat(dot(delta,s.axis_v)*s.inv)))
+            closest=lo(closest,dot(off,off))
+            i+=1
+        }
+        if closest>=nearest[3] {continue}
+        let slot:u64=3
+        while slot>0 && closest<nearest[slot-1] {
+            nearest[slot]=nearest[slot-1]
+            ids[slot]=ids[slot-1]
+            slot-=1
+        }
+        nearest[slot]=closest
+        ids[slot]=id
+    }
+    let base=nearest[0]
+    let support=sq(span)+base*0.45
+    if nearest[1]-base>=support {return bind(ids[0])}
+    let w:[f32;4]=[0.0;4]
+    for k in 0u64..4u64 {
+        let d=nearest[k]-base
+        if d>=support {break}
+        w[k]=sq(1.0-d/support)
+    }
+    bind4(ids[0],w[0],ids[1],w[1],ids[2],w[2],ids[3],w[3])
+}
+
+fn rig4_rebind(mut rig:Rig4,m:Mesh) fails {std.Malformed} {
+    let n=rig.rest.len()
+    if n==0 || n>RIG4_LIMIT || n!=rig.names.len() {fail std.Malformed {at:n}}
+    let box=rig4_bounds(m)?
+    let dim=sub(box.hi,box.lo)
+    for i in 0u64..n {
+        let j=rig.rest[i]
+        if !valid_v(j.origin) || length(j.origin)>1.0e8 ||
+           (i==0 && j.parent!=255) || (i>0 && j.parent.to_u64()>=i) {fail std.Malformed {at:i}}
+        if i>0 && length(sub(j.origin,rig.rest[j.parent.to_u64()].origin))<0.000001 {
+            fail std.Malformed {at:i}
+        }
+    }
+    for j in mut rig.rest {j.pos=j.origin;j.rotation=Basis {}}
+    rig.kind=if rig4_human(rig) {1} else {0}
+    let height=if rig.kind==1 {dim.z} else {hi(dim.x,hi(dim.y,dim.z))}
+    let span=hi(0.000001,height*0.047)
+    let segments=rig4_segments(rig,height)
+    rig.weights.clear()
+    rig.weights.reserve(m.points.len())
+    rig.soles.clear()
+    rig.ground=box.lo.z
+    for v in m.points {
+        if rig.kind==1 && v.p.z<=box.lo.z+0.15*height {
+            rig.soles.push(Sole4 {index:rig.weights.len(),p:v.p})
+        }
+        rig.weights.push(rig4_weight(segments,v.p,span))
+    }
+}
+
+fn rig4_name(s:str) -> bool {
+    if s.len()==0 || s.len()>48 || s=="-" {return false}
+    for v in std.bytes.of_str(s) {
+        if !(v>=65 && v<=90 || v>=97 && v<=122 || v>=48 && v<=57 || v==45 || v==46 || v==95) {return false}
+    }
+    true
+}
+fn rig4_add(mut rig:Rig4,name:str,parent:u32,origin:V) {
+    rig.rest.push(Joint {parent,origin,pos:origin})
+    rig.names.push(name.clone())
+}
+// UTF-8 text, one joint per row: name parent x y z. Coordinates are in
+// unposed model space, Z up. A dash identifies the single root.
+fn rig4_custom(m:Mesh,text:str) -> Rig4 fails {std.Malformed} {
+    if text.len()>65536 {fail std.Malformed {at:0}}
+    let rig=rig4_empty()
+    let row:u64=0
+    for line in std.text.split(text,"\n") {
+        row+=1
+        let s=std.text.trim(line)
+        if s.len()==0 || std.text.starts_with(s,"#") {continue}
+        if s.len()>512 || rig.rest.len()>=RIG4_LIMIT {fail std.Malformed {at:row}}
+        let words=std.text.split_whitespace(s)
+        if words.len()!=5 || !rig4_name(words[0]) || rig.names.contains(words[0]) {fail std.Malformed {at:row}}
+        let parent:u32=255
+        if words[1]=="-" {
+            if rig.names.len()!=0 {fail std.Malformed {at:row}}
+        } else {
+            for i in 0u64..rig.names.len() {
+                if rig.names[i]==words[1] {parent=i.to_u32();break}
+            }
+            if parent==255 {fail std.Malformed {at:row}}
+        }
+        let p=vec(std.num.parse_f32(words[2])?,std.num.parse_f32(words[3])?,std.num.parse_f32(words[4])?)
+        rig4_add(mut rig,words[0],parent,p)
+    }
+    rig4_rebind(mut rig,m)?
+    rig
+}
+fn rig4_text(rig:Rig4) -> str {
+    let out="# Plasma skeleton | joint parent x y z | Z up\n"
+    for i in 0u64..rig.rest.len() {
+        let j=rig.rest[i]
+        let name=rig.names[i]
+        std.text.push(mut out,"$name ")
+        if j.parent==255 {std.text.push(mut out,"-")} else {std.text.push(mut out,rig.names[j.parent.to_u64()])}
+        std.text.push(mut out," ")
+        append_position(mut out,j.origin)
+    }
+    out
+}

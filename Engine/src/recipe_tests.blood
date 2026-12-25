@@ -1,0 +1,110 @@
+namespace plasma
+
+fn bad_recipe(s:str) -> bool {
+    try {let jobs=read_recipe(s)?; jobs.len()==0}
+    catch {std.Malformed {..} => true}
+}
+
+test "jobs are checked before writing files and cannot escape the chosen directory" {
+    assert bad_recipe("# comments alone\n")
+    assert bad_recipe("still perfume ../foo.png")
+    assert bad_recipe("animate perfume /etc/foo.png")
+    assert bad_recipe("still flow One.png\nstill mist One.png")
+    assert bad_recipe("still mist a.png --density NaN")
+    assert bad_recipe("still perfume a.png --aperture -1")
+    assert bad_recipe("still flow a.png --spp 12")
+    assert bad_recipe("still knot a.png --size 24 --size 60")
+    assert bad_recipe("still pinstripe a.png --lens unseen")
+    assert bad_recipe("still strawberry a.png --size 999999999999999999999")
+    assert bad_recipe("animate mist a.png --frames 12 --advance 300")
+    assert bad_recipe("animate water a.png --frames 16 --advance 2")
+    assert bad_recipe("animate velvet a.ppm")
+    assert bad_recipe("mesh flow cloud.obj")
+    assert bad_recipe("rig perfume x.glb")
+    assert bad_recipe("still knot x.png --turn 360")
+    assert bad_recipe("still knot x.png --rgb 1 2")
+    assert bad_recipe("still pinstripe x.png --rough 0.2")
+    assert bad_recipe("still perfume a.png --yaw 2\nstill invalid b.png")
+}
+
+test "shot recipes share the command grammar and turntables omit the duplicate end pose" {
+    let jobs=read_recipe("# first\nstill marine sea.png --light 14\r\nanimate knot Loop.png --frames 8 --sweep -180\nanimate water hit.png --frames 49\npoints flow flow.ply --time 13\nrig pinstripe P.glb\nmesh lens ball.obj")?
+    assert jobs.len()==6
+    assert jobs[0].ctl.yaw==14.0 && jobs[0].ctl.light==14.0
+    let v=animate_controls(jobs[1],7)
+    assert v.yaw==315.0 && v.light== -157.5
+    assert absf(animate_controls(jobs[2],48).time-19.2)<0.0001
+    assert jobs[3].ctl.time==13.0
+    for n in presets() {
+        let j=read_job(["still","$n","preview.png"])?
+        assert j.name==n && j.count==1
+    }
+}
+
+test "PNG signature, checksums, scanline filter and animated frame numbers" {
+    let h=png_header(2,1,2)
+    let a=h.view_of()
+    assert std.bytes.load_u32_be(a,0)==0x89504e47
+    assert std.bytes.load_u32_be(a,29)==std.hash.crc32(a[12..29])
+    assert std.bytes.load_u32_be(a,54)==2
+    let rgb:[u8;6]=[255,5,0,0,5,10]
+    let body=png_frame(rgb,2,1,0,2,25)?
+    let b=body.view_of()
+    assert std.bytes.load_u32_be(b,8)==0
+    assert std.bytes.load_u32_be(b,42)==0x49444154
+    let raw=std.compress.deflate.inflate_zlib(b[46..b.len()-4],std.compress.deflate.Options {max_out:7})?
+    assert raw.len()==7 && raw[0]==1 && raw[1]==255 && raw[4]==1 && raw[5]==0 && raw[6]==10
+    let last=png_frame(rgb,2,1,1,2,25)?
+    let c=last.view_of()
+    assert std.bytes.load_u32_be(c,8)==1 && std.bytes.load_u32_be(c,46)==2
+    assert std.bytes.load_u32_be(c,c.len()-4)==0xae426082
+}
+
+test "compact Pinstripe sequence retains bind geometry and matches independent stills" {
+    provide {std.tasks.PoolTasks} {
+        let actor=pin_player()
+        let job=read_job(["still","pinstripe","x.png","--size","24","--spp","1","--workers","2"])?
+        let times:[f32;3]=[2.0,15.0,2.0]
+        for t in times {
+            let a=pin_step(mut actor,t,-21.0,"full",job.opts)?
+            let b=scene_frame(job,Controls {yaw: -21.0,time:t})?
+            assert compare_ppm(a.data.view_of(),b.data.view_of())?.changed_pixels==0
+        }
+    }
+}
+
+test "object-space product lettering reaches the printed face and respects the original finish" {
+    assert bad_recipe("still perfume a.png --label INVALID@")
+    assert bad_recipe("still perfume a.png --label VERYLONGNAME")
+    let brand=stamp_word("guap.dad")?
+    assert brand.count==8 && brand.glyph[0]=='G' && brand.glyph[4]=='.'
+    assert stamp_ink(brand,0.06875,-0.06765)
+    assert !stamp_ink(brand,0.06875,0.04)
+    for i in 0u64..40u64 {
+        let x=i.to_f32()/40.0-0.5
+        assert stamp_ink(Stamp {},x,0.058)==at_word(x/0.218,0.058/0.218)
+    }
+    provide {std.tasks.PoolTasks} {
+        let a=read_job(["still","marine","test.png","--size","80","--spp","1"])?
+        let b=read_job(["still","marine","other.png","--size","80","--spp","1","--label","PLASMA"])?
+        let x=scene_frame(a,a.ctl)?
+        let y=scene_frame(b,b.ctl)?
+        let diff=compare_ppm(x.data.view_of(),y.data.view_of())?
+        assert diff.changed_pixels>15 && diff.changed_pixels<512
+    }
+}
+test "an imported turntable can return to its first pose without moving geometry" {
+    let objfile=b"v 13 12 2\nv 20 12 2\nv 17 16 2\nf 1 2 3\n"
+    let opt=RenderOptions {size:30,spp:2,workers:2}
+    let scene=stage_setup(wavefront_mesh(objfile)?,"glaze",Controls {})?
+    provide {std.tasks.PoolTasks} {
+        stage_lights(mut scene,Controls {})?
+        let a=integrate_ppm(scene,opt)?
+        stage_lights(mut scene,Controls {yaw:58.0})?
+        let b=integrate_ppm(scene,opt)?
+        stage_lights(mut scene,Controls {})?
+        let c=integrate_ppm(scene,opt)?
+        assert compare_ppm(a.data.view_of(),b.data.view_of())?.changed_pixels>50
+        assert compare_ppm(a.data.view_of(),c.data.view_of())?.changed_pixels==0
+    }
+}

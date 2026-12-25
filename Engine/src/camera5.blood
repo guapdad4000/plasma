@@ -1,0 +1,145 @@
+namespace plasma
+
+// Prisma viewer/camera.mjs uses a short exponential filter while dragging
+// and a longer one on release. Store only presentation state. The saved
+// document always has the requested camera, even during a transition.
+struct Camera5 {
+    view:View4=View4 {width:0,height:0,center:V {}},
+    hud:bool=false,smooth:bool=true,settling:bool=false,stamp:u64=0,elapsed:u64=0,
+    sweep:bool=false,light:f32=0.0,light_start:u64=0,
+    spin:bool=false,start:u64=0,base:f32=0.0
+}
+
+fn moving5(app:Editor) -> bool {app.camera.spin || app.camera.sweep || app.camera.settling}
+fn live_cam5(app:Editor,hud:bool) -> View4 {
+    let c=app.camera.view
+    if app.camera.smooth && c.width==app.width && c.height==app.height && app.camera.hud==hud {
+        return c
+    }
+    camera4(app.world,app.width,app.height,hud)
+}
+
+// Interpolate the center multiplied by zoom. At constant orientation,
+// every intermediate projection of a cursor-anchored point stays fixed.
+// The weighted blend below avoids subtracting huge absolute coordinates.
+fn camera_follow5(from:View4,to:View4,t:f32) -> View4 {
+    if t>=1.0 {return to}
+    let v=to
+    v.zoom=mixf(from.zoom,to.zoom,t)
+    v.center=mix(from.center,to.center,t*to.zoom/v.zoom)
+    v.yaw=turn4(from.yaw+arc4(from.yaw,to.yaw)*t)
+    v.pitch=mixf(from.pitch,to.pitch,t)
+    v
+}
+fn camera_error5(cam:View4,dest:View4) -> f32 {
+    let radius=0.5*dest.height.to_f32()
+    let shift=length(sub(cam.center,dest.center))*raster_scale(dest)
+    let size=absf(cam.zoom/dest.zoom-1.0)*radius
+    let angle=rad(hi(absf(arc4(cam.yaw,dest.yaw)),absf(cam.pitch-dest.pitch)))*radius*hi(1.0,dest.zoom)
+    hi(shift,hi(size,angle))
+}
+fn camera_tick5(mut app:Editor,stamp:u64) {
+    let last=app.camera.stamp
+    let old=app.camera.view
+    if app.camera.spin {
+        // The turntable period is an exact twelve seconds. Compute from
+        // elapsed time, not from frame count or the current playback speed.
+        let dt=if stamp>app.camera.start {stamp-app.camera.start} else {0}
+        app.world.yaw=turn4(app.camera.base+(dt%12000000000).to_f32()*0.00000003)
+    }
+    if app.camera.sweep {
+        let age=if stamp>app.camera.light_start {stamp-app.camera.light_start} else {0}
+        app.world.light=turn4(app.camera.light+(age%12000000000).to_f32()*0.00000003)
+    }
+    let dest=camera4(app.world,app.width,app.height,!app.ui.fullscreen)
+    let prev=old
+    if app.camera.spin {prev.yaw=dest.yaw}
+    let follow=app.camera.smooth && prev.width==dest.width && prev.height==dest.height &&
+        prev.ox==dest.ox && prev.oy==dest.oy && camera_error5(prev,dest)>0.28
+    let dt=if stamp>last {stamp-last} else {0}
+    let ns=if !app.camera.settling && dt>64000000 {16666667} else {nx_bound(dt,1000000,64000000)}
+    let tau=if app.drag==101 || app.drag==102 {36000000.0f32} else {78000000.0f32}
+    let v=if follow {camera_follow5(prev,dest,1.0-(-ns.to_f32()/tau).exp())} else {dest}
+    app.camera.hud=!app.ui.fullscreen
+    app.camera.stamp=stamp
+    // Bound the tail even if the camera coordinates are so large that a
+    // single f32 step spans multiple pixels. Active drags keep following.
+    if app.drag!=0 {app.camera.elapsed=0}
+    app.camera.settling=follow && camera_error5(v,dest)>0.28 && app.camera.elapsed<1250000000
+    app.camera.elapsed=if app.camera.settling {app.camera.elapsed+ns} else {0}
+    app.camera.view=if app.camera.settling {v} else {dest}
+}
+fn sweep5(mut app:Editor) {
+    app.camera.sweep=!app.camera.sweep
+    app.camera.light_start=app.now
+    app.camera.light=app.world.light
+    app.dirty=true
+}
+fn turntable5(mut app:Editor) {
+    app.camera.spin=!app.camera.spin
+    app.camera.start=app.now
+    app.camera.base=app.world.yaw
+    app.dirty=true
+}
+fn camera_orbit5(mut app:Editor,dx:f32,dy:f32) {
+    let c=camera4(app.world,app.width,app.height,!app.ui.fullscreen)
+    let speed=within4((760.0/3.0)/(c.zoom*c.height.to_f32()),0.012,1.0)
+    app.world.yaw=turn4(app.world.yaw+dx*speed)
+    app.world.pitch=within4(app.world.pitch+dy*speed,-89.0,89.0)
+    app.camera.spin=false
+    app.camera.elapsed=0
+    app.dirty=true
+}
+fn camera_wheel5(mut app:Editor,x:i32,y:i32,factor:f32) {
+    if factor<=0.0 || !factor.is_finite() {return}
+    let before=camera4(app.world,app.width,app.height,!app.ui.fullscreen)
+    let cursor=vec(x.to_f32(),y.to_f32(),0.0)
+    app.world.zoom=within4(app.world.zoom*factor,0.05,80.0)
+    let after=camera4(app.world,app.width,app.height,!app.ui.fullscreen)
+    let delta=sub(world4(before,cursor),world4(after,cursor))
+    app.world.center=limit4(add(app.world.center,delta))
+    app.camera.elapsed=0
+    app.dirty=true
+}
+
+// 1 full, 2 bust, 3 head, 4 active joint, 5 grip, 6 case. Pinstripe's
+// offline lenses gain headroom for the floating toolbar and timeline.
+// Other rigs use relative height and available pivots.
+fn camera_preset5(mut app:Editor,id:u32) {
+    if id==0 || id>6 || app.world.selected>=app.world.objects.len() {return}
+    let a=app.world.objects[app.world.selected]
+    let pin=a.source=="pinstripe" && a.joints.len()>=23
+    let human=a.rig.kind!=0 && a.joints.len()>=22
+    let joint=app.world.joint
+    let extent=hi(0.00001,a.height)
+    let aim=V {}
+    let span=extent
+    let pitch=app.world.pitch
+    app.camera.spin=false
+    app.camera.elapsed=0
+    app.dirty=true
+    if id==4 && joint<a.joints.len() {
+        aim=a.joints[joint].pos
+        span=extent*0.285
+    } else if pin && id!=4 {
+        if id==1 {aim=vec(-0.039,-0.015,0.899);span=2.35;pitch=5.0}
+        else if id==2 {aim=place(a.joints[5],vec(0.0,-0.043,1.60));span=0.61;pitch=4.0}
+        else if id==3 {aim=place(a.joints[5],vec(0.0,-0.047,1.68));span=0.41;pitch=1.0}
+        else if id==5 {aim=place(a.joints[13],vec(-0.357,-0.031,0.842));span=0.271;pitch=13.0}
+        else {aim=place(a.joints[22],vec(-0.36,-0.046,0.58));span=1.045;pitch=7.0}
+    } else if human && (id==2 || id==3) {
+        aim=a.joints[5].pos
+        if id==2 {aim=mix(aim,a.joints[3].pos,0.34)}
+        span=extent*(if id==2 {0.42} else {0.28})
+    } else if human && id==5 {
+        aim=a.joints[13].pos
+        span=extent*0.26
+    } else {
+        focus4(mut app.world)
+        if id==3 {app.world.zoom=lo(80.0,app.world.zoom*2.2)}
+        return
+    }
+    app.world.center=limit4(scene_world4(a,aim))
+    app.world.zoom=within4(2.35/(a.size*span),0.05,80.0)
+    app.world.pitch=pitch
+}

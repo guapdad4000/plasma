@@ -1,0 +1,752 @@
+namespace plasma
+
+// Real-time 60 fps Flight 1.0 orchestrator, native X11 viewport loop,
+// fast SIMD X11 full-motion presenter, headless snapshot, uncapped benchmark,
+// and paced X11 server-fenced desktop trial — 100% pure Blood.
+
+struct StageTimes10 {
+    cloth_ns:u64=0,
+    pose_ns:u64=0,
+    rast_ns:u64=0,
+    sky_ns:u64=0,
+    shut_ns:u64=0,
+    fx_ns:u64=0,
+    post_ns:u64=0,
+    ui_ns:u64=0,
+    present_ns:u64=0,
+    total_ns:u64=0
+}
+
+@derive(Copy)
+struct FlightLaunch10 {
+    playing:bool=true,
+    clean:bool=false,
+    full_mesh:bool=false
+}
+
+struct FlightApp10 {
+    scene:LiveScene10,
+    prefs:Settings9,
+    pan:V=V {z:1.0},
+    cloth:Cloth10=Cloth10 {},
+    pose:PoseBuf10=PoseBuf10 {},
+    film:Film10=Film10 {},
+    pad:Pad4,
+    ui:FlightUi10=FlightUi10 {},
+    w:u64=1280,
+    h:u64=720,
+    time_sec:f32=0.0,
+    last_time:f32=-1.0,
+    start_ns:u64=0,
+    base_sec:f32=0.0,
+    slot:u64=0,
+    measure_ns:u64=0,
+    frames_in_sec:u64=0,
+    frame_idx:u64=0,
+    dirty:bool=true,
+    quit:bool=false,
+    paused_bg:Vec<u32>=Vec.new(),
+    last_stages:StageTimes10=StageTimes10 {}
+}
+
+fn flight_app10(path:str,w:u64,h:u64,opts:FlightLaunch10) -> FlightApp10
+    needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    let sc=open_live10(path)?
+    let prefs=sc.base.prefs
+    let cloth=Cloth10 {wind:prefs.wind,stiffness:prefs.stiffness,enabled:prefs.cloth}
+    let pad=pad4_init()?
+    let app=FlightApp10 {
+        scene:move sc,prefs,cloth:move cloth,pad:move pad,
+        ui:FlightUi10 {path:path.clone(),fullscreen:opts.clean,playing:opts.playing,full_mesh:opts.full_mesh},
+        w,h
+    }
+    ensure_film10(mut app.film,w,h)
+    app
+}
+
+// Fast full-frame SIMD X11 PutImage presenter (skips pixel-diffing when entire viewport moves).
+struct FastPresent10 {
+    wire:std.bytes.Bytes,
+    bytes:u64=0
+}
+
+fn fast_present10(x:NxWindow) -> FastPresent10 {
+    FastPresent10 {wire:std.bytes.Bytes.zeroed(4*nx_bound(x.limit,4096,65535))}
+}
+
+fn nx_present_fast10(fd:std.os.Fd,x:NxWindow,w:u64,h:u64,rgb:[u32],mut p:FastPresent10)
+    needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    if w==0 || w>NX_MAX_W || h==0 || h>NX_MAX_H || rgb.len()!=w*h || x.limit<6+w {
+        fail std.Malformed {at:72}
+    }
+    p.bytes=0
+    let max_words=nx_bound(x.limit,6+w,65535)
+    let strip_rows=(max_words-6)/w
+    let alpha=std.simd.u32x8.splat(0xff000000)
+    let y=0u64
+    while y<h {
+        let rows=if y+strip_rows>h {h-y} else {strip_rows}
+        let words=6+w*rows
+        let size=words*4
+        let msg=p.wire.slice_mut(0,size)
+        std.bytes.store_u32_le_slice(mut msg,0,0x0248|(words.to_u32()<<16))
+        std.bytes.store_u32_le_slice(mut msg,4,x.pix)
+        std.bytes.store_u32_le_slice(mut msg,8,x.gc)
+        std.bytes.store_u32_le_slice(mut msg,12,w.to_u32()|(rows.to_u32()<<16))
+        std.bytes.store_u32_le_slice(mut msg,16,y.to_u32()<<16)
+        std.bytes.store_u32_le_slice(mut msg,20,x.depth.to_u32()<<8)
+        let off=24u64
+        let base=y*w
+        let end=base+rows*w
+        let i=base
+        while i+8<=end {
+            let px=std.simd.u32x8.load_slice(rgb,i)
+            std.simd.u32x8.store(px|alpha,mut msg,off)
+            i+=8
+            off+=32
+        }
+        while i<end {
+            std.bytes.store_u32_le_slice(mut msg,off,rgb[i]|0xff000000)
+            i+=1
+            off+=4
+        }
+        std.sys.Net.send(fd,p.wire.view_range(0,size))?
+        p.bytes+=size
+        y+=rows
+    }
+    let copy_msg=p.wire.slice_mut(0,28)
+    nx_copy5(mut copy_msg,x,w,h)
+    std.sys.Net.send(fd,p.wire.view_range(0,28))?
+    p.bytes+=28
+}
+
+// Render one complete real-time Flight 1.0 frame into app.film.pixels (with optional HUD).
+fn render_flight10(mut app:FlightApp10,time_sec:f32,hud:bool) -> StageTimes10
+    needs {std.tasks.Tasks,std.sys.Clock} {
+    let st=StageTimes10 {}
+    let t0=std.sys.Clock.now()
+    let t=lo(hi(0.0,time_sec),FLIGHT10_DURATION)
+    ensure_film10(mut app.film,app.w,app.h)
+    // Sync cloth settings (if wind/stiffness changed, invalidate checkpoints & recompute tie)
+    if app.cloth.wind!=app.prefs.wind || app.cloth.stiffness!=app.prefs.stiffness || app.cloth.enabled!=app.prefs.cloth {
+        app.cloth.wind=app.prefs.wind
+        app.cloth.stiffness=app.prefs.stiffness
+        app.cloth.enabled=app.prefs.cloth
+        app.cloth.snaps.clear()
+        app.cloth.steps=0
+        app.cloth.panels.clear()
+        app.scene.base.prefs=app.prefs
+        app.scene.blade=neck9(app.scene.base)
+    }
+    let q=cue_at10(app.scene.base.track,t,app.pan)
+    // Scale 60 Hz frame velocity to match Flight's 24 fps 180-degree cinematic shutter!
+    let dt_prev=if app.last_time>=0.0 {t-app.last_time} else {0.0f32}
+    let use_shutter=app.prefs.shutter>0.001 && t>0.001
+    let old_t=hi(0.0,t-1.0/24.0)
+    let q_old=cue_at10(app.scene.base.track,old_t,app.pan)
+    let vel_scale=if dt_prev>0.002 && dt_prev<0.06 {1.0/(24.0*dt_prev)} else {0.0f32}
+    if vel_scale==0.0 {app.pose.has_old=false}
+    // 1. Live 120 Hz XPBD cloth physics (2 substeps at 60 Hz!)
+    if t<9.0 {
+        advance_cloth10(mut app.cloth,app.scene.base,t,app.pan)
+        if app.cloth.enabled {
+            let cs=cloth_stats10(app.cloth)
+            app.ui.cloth_rms=cs.rms
+            app.ui.cloth_contacts=cs.contacts
+            app.ui.cloth_steps=cs.steps
+        }
+    }
+    let t1=std.sys.Clock.now()
+    // 2. AVX2 SIMD pose expansion, tie, silk surface transfer, normals & projection
+    if app.ui.full_mesh {
+        app.ui.tris=app.scene.full_lod.faces.len()
+        evaluate_pose10(app.scene,app.scene.full_lod,app.cloth,app.prefs,t,q,app.w,app.h,mut app.pose)
+    } else {
+        app.ui.tris=app.scene.auto_lod.faces.len()
+        evaluate_pose10(app.scene,app.scene.auto_lod,app.cloth,app.prefs,t,q,app.w,app.h,mut app.pose)
+    }
+    let t2=std.sys.Clock.now()
+    // 3. 24-thread foreground rasterization + Flight studio/CD shading + inline shutter velocity clamp
+    let shut_str=if use_shutter {app.prefs.shutter} else {0.0f32}
+    let day=sky_key9((t*24.0).floor().to_u64(),q,app.scene.vol)
+    if app.ui.full_mesh {
+        foreground10(mut app.film,app.scene.full_lod,app.pose,t,q,day,vel_scale,shut_str)
+    } else {
+        foreground10(mut app.film,app.scene.auto_lod,app.pose,t,q,day,vel_scale,shut_str)
+    }
+    let t3=std.sys.Clock.now()
+    // 4. 8-wide AVX2 SIMD volumetric sky, clouds, foreground mist & shoe contact shelf
+    sky_composite10(mut app.film,app.scene.vol,t,q,app.ui.clouds)
+    let t4=std.sys.Clock.now()
+    // 5. Motion blur (shutter) — writes Film10.work (copies px -> work when shutter is off)
+    shutter10(mut app.film,t,q,q_old,shut_str)
+    let t5=std.sys.Clock.now()
+    // 6. All optical FX (rush, charge, aura, takeoff, trails, ambient, pursuit, finale, alert)
+    if app.prefs.fx {
+        app.ui.fx_ops=effects10(mut app.film,t,q,app.scene.base.track,app.pose)
+    } else {
+        app.ui.fx_ops=0
+    }
+    let t6=std.sys.Clock.now()
+    // 7. Bloom + fused LUT filmic tonemap + vignette + grade + grain + fade -> pixels (0xRRGGBB)
+    bloom_and_print10(mut app.film,app.scene.print_lut,t,q[0],app.prefs,app.frame_idx)
+    let t7=std.sys.Clock.now()
+    // Swap projected screen coords for next frame's shutter velocity (O(1) zero-copy!)
+    std.mem.swap(mut app.pose.xy,mut app.pose.old_xy)
+    app.pose.has_old=true
+    app.last_time=t
+    app.frame_idx+=1
+    // 8. Optional interactive HUD overlay
+    if hud && !app.ui.fullscreen {
+        app.pad.w=app.w.to_i32()
+        app.pad.h=app.h.to_i32()
+        std.mem.swap(mut app.pad.pixels,mut app.film.pixels)
+        draw_flight_hud10(mut app.pad,app.ui,app.prefs,t)
+        std.mem.swap(mut app.pad.pixels,mut app.film.pixels)
+    }
+    let t8=std.sys.Clock.now()
+    st.cloth_ns=t1-t0
+    st.pose_ns=t2-t1
+    st.rast_ns=t3-t2
+    st.sky_ns=t4-t3
+    st.shut_ns=t5-t4
+    st.fx_ns=t6-t5
+    st.post_ns=t7-t6
+    st.ui_ns=t8-t7
+    st.total_ns=t8-t0
+    app.last_stages=StageTimes10 {
+        cloth_ns:st.cloth_ns,pose_ns:st.pose_ns,rast_ns:st.rast_ns,sky_ns:st.sky_ns,
+        shut_ns:st.shut_ns,fx_ns:st.fx_ns,post_ns:st.post_ns,ui_ns:st.ui_ns,total_ns:st.total_ns
+    }
+    move st
+}
+
+priv fn flight_notice10(mut app:FlightApp10,msg:str,now:u64) {
+    app.ui.notice=msg.clone()
+    app.ui.expires=now+2500000000
+}
+
+priv fn flight_seek10(mut app:FlightApp10,sec:f32,now:u64) {
+    app.time_sec=lo(hi(0.0,sec),FLIGHT10_DURATION)
+    app.base_sec=app.time_sec
+    app.start_ns=now
+    app.slot=0
+    app.pose.has_old=false
+    app.last_time=-1.0
+    app.dirty=true
+}
+
+priv fn apply_slider10(mut app:FlightApp10,id:u32,mx:i32) {
+    let pw=252
+    let ix=app.w.to_i32()-pw-14+12
+    let iw=pw-48
+    let u=sat((mx-ix).to_f32()/iw.to_f32())
+    if id==30 {app.prefs.wind=u*2.0;app.ui.modified=true}
+    else if id==31 {app.prefs.stiffness=0.25+u*2.75;app.ui.modified=true}
+    else if id==32 {app.prefs.exposure=0.25+u*1.75;app.ui.modified=true}
+    else if id==33 {app.prefs.shutter=u;app.ui.modified=true}
+    else if id==34 {app.prefs.bloom=u*2.0;app.ui.modified=true}
+    app.dirty=true
+}
+
+priv fn apply_scrub10(mut app:FlightApp10,mx:i32,now:u64) {
+    let tx=122
+    let tw=app.w.to_i32()-150
+    if tw<=0 {return}
+    let u=sat((mx-tx).to_f32()/tw.to_f32())
+    flight_seek10(mut app,u*FLIGHT10_DURATION,now)
+}
+
+priv fn flight_save_snap10(app:FlightApp10,path:str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let rgb=rgb8(app.film.pixels)
+    let hdr=png_header(app.w,app.h,1)
+    let frame=png_frame(rgb.view_of(),app.w,app.h,0,1,60)?
+    hdr.push_bytes(frame.view_of())
+    std.sys.Fs.write_atomic(path,hdr.view_of())?
+}
+
+priv fn flight_event10(mut app:FlightApp10,e:Input,now:u64)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if e.kind==9 {app.quit=true;return}
+    if e.kind==8 {app.dirty=true;return}
+    if e.kind==6 {
+        let nw=(e.x.to_u64()/16)*16
+        let nh=(e.y.to_u64()/16)*16
+        if nw<320 {nw=320}
+        if nh<180 {nh=180}
+        if nw!=app.w || nh!=app.h {
+            app.w=nw;app.h=nh
+            app.pose.has_old=false
+            app.dirty=true
+        }
+        return
+    }
+    if e.kind==1 {
+        let h_id=hit_pad4(app.pad,e.x,e.y)
+        if h_id!=app.ui.hover {app.ui.hover=h_id;app.dirty=true}
+        if app.ui.drag==50 {apply_scrub10(mut app,e.x,now)}
+        else if app.ui.drag>=30 && app.ui.drag<=34 {apply_slider10(mut app,app.ui.drag,e.x)}
+        else if app.ui.drag==100 {
+            let dx=(e.x-app.ui.mx).to_f32()/app.w.to_f32()
+            let dy=(e.y-app.ui.my).to_f32()/app.h.to_f32()
+            app.pan.x=within4(app.pan.x-dx/app.pan.z,-1.0,1.0)
+            app.pan.y=within4(app.pan.y+dy/app.pan.z,-1.0,1.0)
+            app.dirty=true
+        }
+        app.ui.mx=e.x;app.ui.my=e.y
+        return
+    }
+    if e.kind==3 {app.ui.drag=0;return}
+    if e.kind==2 {
+        app.ui.mx=e.x;app.ui.my=e.y
+        if e.button==4 || e.button==5 {
+            let factor=if e.button==4 {1.12f32} else {1.0/1.12f32}
+            app.pan.z=within4(app.pan.z*factor,0.5,4.0)
+            app.dirty=true
+            return
+        }
+        if e.button!=1 {return}
+        let id=hit_pad4(app.pad,e.x,e.y)
+        if id==0 {app.ui.drag=100;return}
+        if id==999 {return}
+        // Trigger animated arterial blood surge across the circulatory system on every click!
+        if id>=10 && id<=14 && id!=app.ui.click_id {
+            app.ui.prev_click_id=app.ui.click_id
+            app.ui.click_id=id
+        }
+        app.ui.click_sec=app.ui.anim_sec
+        if id==1 {
+            app.ui.playing=!app.ui.playing
+            app.base_sec=app.time_sec;app.start_ns=now;app.slot=0
+            app.dirty=true
+        } else if id==2 {
+            app.ui.playing=false;flight_seek10(mut app,app.time_sec-1.0/24.0,now)
+        } else if id==3 {
+            app.ui.playing=false;flight_seek10(mut app,app.time_sec+1.0/24.0,now)
+        } else if id==10 {
+            app.ui.full_mesh=!app.ui.full_mesh;app.pose.has_old=false;app.dirty=true
+        } else if id==11 {
+            app.ui.panel=!app.ui.panel;app.dirty=true
+        } else if id==12 {
+            app.ui.fullscreen=!app.ui.fullscreen;app.dirty=true
+        } else if id==13 {
+            let save_p=app.prefs
+            save_p.pan=add(app.scene.base.prefs.pan,vec(app.pan.x,app.pan.y,0.0))
+            save_p.pan.z=app.scene.base.prefs.pan.z*app.pan.z
+            let txt=format_pflight10(save_p)
+            std.sys.Fs.write_atomic(app.ui.path,std.bytes.of_str(txt))?
+            app.ui.modified=false
+            flight_notice10(mut app,"Saved ${leaf4(app.ui.path)}",now)
+            app.dirty=true
+        } else if id==14 {
+            let out="flight-live.png"
+            flight_save_snap10(app,out)?
+            flight_notice10(mut app,"Saved $out",now)
+            app.dirty=true
+        } else if id==15 {
+            app.pan=V {z:1.0};app.dirty=true
+        } else if id==20 {
+            app.prefs.cloth=!app.prefs.cloth;app.ui.modified=true;app.dirty=true
+        } else if id==21 {
+            app.prefs.tie=!app.prefs.tie;app.scene.base.prefs=app.prefs;app.scene.blade=neck9(app.scene.base);app.ui.modified=true;app.dirty=true
+        } else if id==22 {
+            app.prefs.fx=!app.prefs.fx;app.ui.modified=true;app.dirty=true
+        } else if id==23 {
+            app.ui.clouds=!app.ui.clouds;app.dirty=true
+        } else if id==24 {
+            app.prefs.shutter=if app.prefs.shutter>0.0 {0.0f32} else {0.54f32};app.ui.modified=true;app.dirty=true
+        } else if id==25 {
+            app.prefs.bloom=if app.prefs.bloom>0.0 {0.0f32} else {0.92f32};app.ui.modified=true;app.dirty=true
+        } else if id>=30 && id<=34 {
+            app.ui.drag=id;apply_slider10(mut app,id,e.x)
+        } else if id>=40 && id<=46 {
+            flight_seek10(mut app,flight_chapter_time10((id-40).to_u64()),now)
+        } else if id==50 {
+            app.ui.drag=50;apply_scrub10(mut app,e.x,now)
+        } else if id>=60 && id<=65 {
+            app.ui.dye_idx=id-60
+            app.prefs.dye=flight_dye_preset10(app.ui.dye_idx)
+            app.ui.modified=true
+            app.dirty=true
+        }
+        return
+    }
+    if e.kind==4 {
+        let k=e.key
+        if k==0xff1b || k==113 {app.quit=true}
+        else if k==32 {
+            app.ui.playing=!app.ui.playing
+            app.base_sec=app.time_sec;app.start_ns=now;app.slot=0
+            app.ui.click_sec=app.ui.anim_sec
+            app.dirty=true
+        } else if k==104 {
+            app.ui.prev_click_id=app.ui.click_id;app.ui.click_id=12;app.ui.click_sec=app.ui.anim_sec
+            app.ui.fullscreen=!app.ui.fullscreen;app.dirty=true
+        } else if k==0xff09 {
+            app.ui.prev_click_id=app.ui.click_id;app.ui.click_id=11;app.ui.click_sec=app.ui.anim_sec
+            app.ui.panel=!app.ui.panel;app.dirty=true
+        }
+        else if k==99 {app.prefs.cloth=!app.prefs.cloth;app.ui.click_sec=app.ui.anim_sec;app.ui.modified=true;app.dirty=true}
+        else if k==116 {app.prefs.tie=!app.prefs.tie;app.scene.base.prefs=app.prefs;app.scene.blade=neck9(app.scene.base);app.ui.click_sec=app.ui.anim_sec;app.ui.modified=true;app.dirty=true}
+        else if k==102 {app.prefs.fx=!app.prefs.fx;app.ui.click_sec=app.ui.anim_sec;app.ui.modified=true;app.dirty=true}
+        else if k==118 {app.ui.clouds=!app.ui.clouds;app.ui.click_sec=app.ui.anim_sec;app.dirty=true}
+        else if k==109 {app.prefs.shutter=if app.prefs.shutter>0.0 {0.0f32} else {0.54f32};app.ui.click_sec=app.ui.anim_sec;app.ui.modified=true;app.dirty=true}
+        else if k==98 {app.prefs.bloom=if app.prefs.bloom>0.0 {0.0f32} else {0.92f32};app.ui.click_sec=app.ui.anim_sec;app.ui.modified=true;app.dirty=true}
+        else if k==108 {
+            app.ui.prev_click_id=app.ui.click_id;app.ui.click_id=10;app.ui.click_sec=app.ui.anim_sec
+            app.ui.full_mesh=!app.ui.full_mesh;app.pose.has_old=false;app.dirty=true
+        }
+        else if k==114 {app.pan=V {z:1.0};app.dirty=true}
+        else if k==0xff51 {app.ui.playing=false;flight_seek10(mut app,app.time_sec-1.0/24.0,now)}
+        else if k==0xff53 {app.ui.playing=false;flight_seek10(mut app,app.time_sec+1.0/24.0,now)}
+        else if k>=49 && k<=55 {flight_seek10(mut app,flight_chapter_time10((k-49).to_u64()),now)}
+    }
+}
+
+priv fn nx_window_flight10(fd:std.os.Fd,mut x:NxWindow,w:u64,h:u64)
+    needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    nx_window(fd,mut x,w,h)?
+    let utf=nx_intern(fd,"UTF8_STRING")?
+    let net_name=nx_intern(fd,"_NET_WM_NAME")?
+    let title=b"Plasma 1.0  /  Flight Live 60 FPS"
+    let out=std.bytes.Bytes.with_capacity(256)
+    nx_property(mut out,x.win,39,31,8,title)
+    nx_property(mut out,x.win,net_name,utf,8,title)
+    std.sys.Net.send(fd,out.view_of())?
+}
+
+// Interactive native X11 60 fps Flight 1.0 viewport!
+fn flight_live_loop10(mut app:FlightApp10)
+    needs {std.sys.Env,std.sys.Net,std.sys.Unix,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks}
+    fails {std.sys.IoError,std.Malformed} {
+    let .Some(display)=std.sys.Env.var_non_empty("DISPLAY") else {
+        std.sys.Stdio.write_err_bytes(b"Plasma needs a local X11 or XWayland display for the interactive Flight viewport.\n")?
+        fail std.Malformed {at:0}
+    }
+    let num=nx_display_number(display)?
+    let fd=std.sys.Unix.connect("/tmp/.X11-unix/X$num")?
+    defer std.sys.Net.close_quiet(move fd)
+    let x=nx_negotiate(fd,num)?
+    let keys=nx_keyboard(fd,x)?
+    nx_window_flight10(fd,mut x,app.w,app.h)?
+    let poll=std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?
+    let events:Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let incoming=std.bytes.Bytes.with_capacity(65536+32)
+    let stage=fast_present10(x)
+    let pw=0u64;let ph=0u64
+    let now0=std.sys.Clock.now()
+    let boot_ns=now0
+    app.start_ns=now0;app.measure_ns=now0;app.base_sec=app.time_sec
+    let next=now0
+    while !app.quit {
+        let now=std.sys.Clock.now()
+        app.ui.anim_sec=(now-boot_ns).to_f32()/1000000000.0
+        if app.ui.notice!="" && now>=app.ui.expires {app.ui.notice="";app.dirty=true}
+        if (app.dirty || app.ui.playing || (!app.ui.fullscreen && app.paused_bg.len()==app.w*app.h)) && now>=next {
+            let st_ns=0u64
+            if app.ui.playing {
+                app.slot=slot5(now-app.start_ns,60)
+                let t=app.base_sec+app.slot.to_f32()/60.0
+                if t>=FLIGHT10_DURATION {
+                    let loops=(t/FLIGHT10_DURATION).floor()
+                    t-=loops*FLIGHT10_DURATION
+                    app.base_sec=t;app.start_ns=now;app.slot=0
+                    app.pose.has_old=false;app.last_time=-1.0
+                }
+                app.time_sec=t
+                let dt=now-app.measure_ns
+                if dt>=1000000000 {
+                    app.ui.fps=(app.frames_in_sec*1000000000+dt/2)/dt
+                    app.measure_ns=now
+                    app.frames_in_sec=0
+                }
+                app.frames_in_sec+=1
+                let st=render_flight10(mut app,app.time_sec,!app.ui.fullscreen)
+                st_ns=st.total_ns
+                app.paused_bg.clear()
+            } else {
+                app.ui.fps=0
+                if app.dirty || app.paused_bg.len()!=app.w*app.h {
+                    let st=render_flight10(mut app,app.time_sec,false)
+                    st_ns=st.total_ns
+                    let n_px=app.film.pixels.len()
+                    if app.paused_bg.len()!=n_px {app.paused_bg=Vec.filled(n_px,0u32)}
+                    for pi in 0u64..n_px {app.paused_bg.items.set(pi,app.film.pixels[pi])}
+                } else {
+                    let n_px=app.paused_bg.len()
+                    for pi in 0u64..n_px {app.film.pixels.items.set(pi,app.paused_bg[pi])}
+                }
+                if !app.ui.fullscreen {
+                    let u0=std.sys.Clock.now()
+                    app.pad.w=app.w.to_i32();app.pad.h=app.h.to_i32()
+                    std.mem.swap(mut app.pad.pixels,mut app.film.pixels)
+                    draw_flight_hud10(mut app.pad,app.ui,app.prefs,app.time_sec)
+                    std.mem.swap(mut app.pad.pixels,mut app.film.pixels)
+                    st_ns+=std.sys.Clock.now()-u0
+                }
+            }
+            if pw!=app.w || ph!=app.h {
+                nx_pixmap(fd,x,app.w,app.h,pw!=0)?
+                pw=app.w;ph=app.h
+            }
+            let pt0=std.sys.Clock.now()
+            nx_present_fast10(fd,x,pw,ph,app.film.pixels,mut stage)?
+            let pt1=std.sys.Clock.now()
+            if app.ui.playing || app.dirty {
+                app.ui.frame_ms=(st_ns+pt1-pt0).to_f32()/1000000.0
+            }
+            app.dirty=false
+            let surging_paused=!app.ui.playing && app.ui.anim_sec-app.ui.click_sec>=0.0 && app.ui.anim_sec-app.ui.click_sec<0.65
+            next=if app.ui.playing {app.start_ns+due5(app.slot+1,60)}
+                else if surging_paused {now+16666667}
+                else {now+33333333}
+        }
+        let start=std.sys.Clock.now()
+        let wait:Option<u64> = if app.dirty || app.ui.playing || (!app.ui.fullscreen && app.paused_bg.len()==app.w*app.h) {
+            .Some(if start<next {next-start} else {0})
+        } else if app.ui.notice!="" {
+            .Some(if start<app.ui.expires {app.ui.expires-start} else {0})
+        } else {.None}
+        events.clear()
+        if std.sys.Poll.wait(mut poll,mut events,wait)?==0 {continue}
+        if events[0].hangup || events[0].error {break}
+        if !events[0].readable {continue}
+        if std.sys.Net.recv_upto(fd,mut incoming,65536)?==0 {break}
+        let at=0u64
+        let d=incoming.view_of()
+        while at+32<=d.len() {
+            let code=d[at]&127
+            let ev=nx_input(d[at..at+32],x,keys)?
+            at+=32
+            if (code==22 || code==6) && at+32<=d.len() && (d[at]&127)==code {continue}
+            if code==17 {app.quit=true;break}
+            flight_event10(mut app,ev,std.sys.Clock.now())?
+            if app.quit {break}
+        }
+        incoming.consume(at)
+    }
+}
+
+// Uncapped deterministic 60 Hz benchmark across Flight (prints JSON + stage means).
+fn flight_bench10(mut app:FlightApp10,frames:u64,hud:bool,start_sec:f32)
+    needs {std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError} {
+    let warm=12u64
+    let m=Meter5 {}
+    let s_cloth=0u64;let s_pose=0u64;let s_rast=0u64;let s_sky=0u64
+    let s_shut=0u64;let s_fx=0u64;let s_post=0u64;let s_ui=0u64
+    for i in 0u64..(frames+warm) {
+        let t=start_sec+i.to_f32()/60.0
+        while t>=FLIGHT10_DURATION {t-=FLIGHT10_DURATION}
+        app.ui.anim_sec=t
+        let t0=std.sys.Clock.now()
+        let st=render_flight10(mut app,t,hud)
+        let t1=std.sys.Clock.now()
+        if i>=warm {
+            record5(mut m,t0,t1,i-warm,0)
+            s_cloth+=st.cloth_ns;s_pose+=st.pose_ns;s_rast+=st.rast_ns;s_sky+=st.sky_ns
+            s_shut+=st.shut_ns;s_fx+=st.fx_ns;s_post+=st.post_ns;s_ui+=st.ui_ns
+        }
+    }
+    let n=m.samples.len()
+    let total=m.finish-m.begin
+    let sum=0u64
+    for v in m.samples {sum+=v}
+    m.samples.sort()
+    let fps=fmt4(n.to_f32()*1000000000.0/total.to_f32())
+    let mean=sum/n
+    let p50=m.samples[(n-1)/2]
+    let p95=m.samples[(95*n-1)/100]
+    let p99=m.samples[(99*n-1)/100]
+    let peak=m.samples[n-1]
+    let late=m.late
+    let w=app.w;let h=app.h;let tris=app.ui.tris
+    let c_ms=fmt4((s_cloth/n).to_f32()/1000000.0)
+    let p_ms=fmt4((s_pose/n).to_f32()/1000000.0)
+    let r_ms=fmt4((s_rast/n).to_f32()/1000000.0)
+    let k_ms=fmt4((s_sky/n).to_f32()/1000000.0)
+    let h_ms=fmt4((s_shut/n).to_f32()/1000000.0)
+    let f_ms=fmt4((s_fx/n).to_f32()/1000000.0)
+    let o_ms=fmt4((s_post/n).to_f32()/1000000.0)
+    let u_ms=fmt4((s_ui/n).to_f32()/1000000.0)
+    let cloth_on=flag4(app.prefs.cloth);let fx_on=flag4(app.prefs.fx)
+    std.sys.Stdio.write_out("{\"mode\":\"flight_bench10\",\"width\":$w,\"height\":$h,\"triangles\":$tris,\"cloth\":$cloth_on,\"fx\":$fx_on,\"frames\":$n,\"elapsed_ns\":$total,\"fps\":$fps,\"mean_ns\":$mean,\"p50_ns\":$p50,\"p95_ns\":$p95,\"p99_ns\":$p99,\"max_ns\":$peak,\"work_over_16ms67\":$late,\"stages_ms\":{\"cloth\":$c_ms,\"pose\":$p_ms,\"rast\":$r_ms,\"sky\":$k_ms,\"shutter\":$h_ms,\"fx\":$f_ms,\"post\":$o_ms,\"ui\":$u_ms}}\n")?
+}
+
+// Real paced native X11 60 Hz desktop trial with X11 server fence5 acknowledgement!
+fn flight_trial10(mut app:FlightApp10,frames:u64,hud:bool,start_sec:f32)
+    needs {std.sys.Env,std.sys.Net,std.sys.Unix,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks}
+    fails {std.sys.IoError,std.Malformed} {
+    let .Some(display)=std.sys.Env.var_non_empty("DISPLAY") else {
+        std.sys.Stdio.write_err_bytes(b"Plasma needs a local X11 or XWayland display for flight trial.\n")?
+        fail std.Malformed {at:0}
+    }
+    let num=nx_display_number(display)?
+    let fd=std.sys.Unix.connect("/tmp/.X11-unix/X$num")?
+    defer std.sys.Net.close_quiet(move fd)
+    let x=nx_negotiate(fd,num)?
+    let keys=nx_keyboard(fd,x)?
+    nx_window_flight10(fd,mut x,app.w,app.h)?
+    nx_pixmap(fd,x,app.w,app.h,false)?
+    let stage=fast_present10(x)
+    let m=Meter5 {}
+    let start_ns=std.sys.Clock.now()
+    let next=start_ns
+    let s_present=0u64
+    let warm=12u64
+    for i in 0u64..(frames+warm+1) {
+        let now=std.sys.Clock.now()
+        if now<next {std.sys.Clock.sleep(std.time.Duration {ns:(next-now).to_i64()})}
+        let t0=std.sys.Clock.now()
+        let slot=slot5(t0-start_ns,60)
+        let t=start_sec+slot.to_f32()/60.0
+        while t>=FLIGHT10_DURATION {t-=FLIGHT10_DURATION}
+        app.ui.anim_sec=t
+        let st=render_flight10(mut app,t,hud)
+        let p0=std.sys.Clock.now()
+        nx_present_fast10(fd,x,app.w,app.h,app.film.pixels,mut stage)?
+        if !fence5(fd,x,keys)? {return}
+        let t1=std.sys.Clock.now()
+        app.ui.frame_ms=(t1-t0).to_f32()/1000000.0
+        app.ui.fps=60
+        if i==warm {m.begin=t1;m.last=slot;m.primed=true}
+        if i>warm {
+            record5(mut m,t0,t1,slot,stage.bytes)
+            s_present+=t1-p0
+            let _=st
+        }
+        next=start_ns+due5(slot+1,60)
+    }
+    let n=m.samples.len()
+    let total=m.finish-m.begin
+    let sum=0u64
+    for v in m.samples {sum+=v}
+    m.samples.sort()
+    let fps=fmt4(n.to_f32()*1000000000.0/total.to_f32())
+    let mean=sum/n
+    let p50=m.samples[(n-1)/2]
+    let p95=m.samples[(95*n-1)/100]
+    let p99=m.samples[(99*n-1)/100]
+    let peak=m.samples[n-1]
+    let late=m.late;let skip=m.miss;let repeat=m.repeat
+    let wire=m.bytes/n
+    let pres_ms=fmt4((s_present/n).to_f32()/1000000.0)
+    let w=app.w;let h=app.h;let tris=app.ui.tris
+    let cloth_on=flag4(app.prefs.cloth);let fx_on=flag4(app.prefs.fx)
+    std.sys.Stdio.write_out("{\"mode\":\"flight_trial10\",\"width\":$w,\"height\":$h,\"triangles\":$tris,\"cloth\":$cloth_on,\"fx\":$fx_on,\"frames\":$n,\"elapsed_ns\":$total,\"fps\":$fps,\"mean_ns\":$mean,\"p50_ns\":$p50,\"p95_ns\":$p95,\"p99_ns\":$p99,\"max_ns\":$peak,\"present_mean_ms\":$pres_ms,\"work_over_16ms67\":$late,\"slots_skipped\":$skip,\"repeated_slots\":$repeat,\"bytes_per_frame\":$wire}\n")?
+}
+
+// Stream raw RGB24 60 fps Flight 1.0 master frames to stdout (for ffmpeg H.264/ProRes mastering).
+fn flight_movie60_10(mut app:FlightApp10,frames:u64,hud:bool,start_sec:f32)
+    needs {std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError} {
+    for i in 0u64..frames {
+        let t=start_sec+i.to_f32()/60.0
+        if t>FLIGHT10_DURATION {t=FLIGHT10_DURATION}
+        app.ui.anim_sec=t
+        app.ui.fps=60
+        let t0=std.sys.Clock.now()
+        let st=render_flight10(mut app,t,hud)
+        let rgb=rgb8(app.film.pixels)
+        let ns=std.sys.Clock.now()-t0
+        app.ui.frame_ms=st.total_ns.to_f32()/1000000.0
+        std.sys.Stdio.write_out_or_broken_pipe(rgb.view_of())?
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("$i $ns\n"))?
+    }
+}
+
+fn flight_live_command10(args:[str]) -> bool
+    needs {std.sys.Env,std.sys.Net,std.sys.Unix,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if args.len()<3 || !std.text.ends_with(args[1],".pflight") {return false}
+    let op=args[2]
+    if op!="live" && op!="bench" && op!="trial" && op!="snap" && op!="movie60" {return false}
+    let w=if op=="movie60" {1920u64} else {1280u64}
+    let full_mesh=op=="movie60"
+    let clean=op=="movie60"
+    let playing=true
+    let frames=if op=="movie60" {2010u64} else {300u64}
+    let start_sec=0.0f32
+    let snap_frame=12u64
+    let snap_out=""
+    let i=3u64
+    if op=="snap" {
+        if args.len()<5 {fail std.Malformed {at:3}}
+        snap_frame=std.num.parse_u64(args[3])?
+        snap_out=args[4].clone()
+        if !std.text.ends_with(snap_out,".png") {fail std.Malformed {at:4}}
+        i=5
+        if i<args.len() && !std.text.starts_with(args[i],"--") {
+            w=std.num.parse_u64(args[i])?;i+=1
+        }
+        clean=true
+    } else if op=="movie60" {
+        if i<args.len() && !std.text.starts_with(args[i],"--") {
+            w=whole(args[i],320,3840)?;i+=1
+        }
+        if i<args.len() && !std.text.starts_with(args[i],"--") {
+            frames=whole(args[i],1,3600)?;i+=1
+        }
+    } else if op=="bench" || op=="trial" {
+        if i<args.len() && !std.text.starts_with(args[i],"--") {
+            frames=whole(args[i],2,3600)?;i+=1
+        }
+        if i<args.len() && !std.text.starts_with(args[i],"--") {
+            w=whole(args[i],320,3840)?;i+=1
+        }
+        if i<args.len() && !std.text.starts_with(args[i],"--") {
+            start_sec=within(args[i],0.0,33.4)?;i+=1
+        }
+    }
+    while i<args.len() {
+        let a=args[i]
+        if a=="--full" {full_mesh=true}
+        else if a=="--auto" {full_mesh=false}
+        else if a=="--clean" || a=="--fullscreen" {clean=true}
+        else if a=="--ui" {clean=false}
+        else if a=="--play" {playing=true}
+        else if a=="--pause" {playing=false}
+        else if a=="--width" && i+1<args.len() {w=whole(args[i+1],320,3840)?;i+=1}
+        else if a=="--frames" && i+1<args.len() {frames=whole(args[i+1],1,3600)?;i+=1}
+        else if a=="--start" && i+1<args.len() {start_sec=within(args[i+1],0.0,33.4)?;i+=1}
+        else {fail std.Malformed {at:i}}
+        i+=1
+    }
+    w=(w/16)*16
+    if w<320 {w=320}
+    let h=((w*9/16)/2)*2
+    if h<180 {h=180}
+    let app=flight_app10(args[1],w,h,FlightLaunch10 {playing,clean,full_mesh})?
+    app.time_sec=start_sec
+    if op=="snap" {
+        let t=snap_frame.to_f32()/24.0
+        if snap_frame>0 && app.prefs.shutter>0.0 {
+            let _=render_flight10(mut app,(snap_frame-1).to_f32()/24.0,false)
+        }
+        let st=render_flight10(mut app,t,false)
+        let total_ns=st.total_ns
+        app.ui.anim_sec=t+0.12
+        app.ui.fps=if playing {60} else {0}
+        app.ui.frame_ms=st.total_ns.to_f32()/1000000.0+(if !clean {0.42} else {0.0})
+        if !clean {
+            let u0=std.sys.Clock.now()
+            app.pad.w=app.w.to_i32();app.pad.h=app.h.to_i32()
+            std.mem.swap(mut app.pad.pixels,mut app.film.pixels)
+            draw_flight_hud10(mut app.pad,app.ui,app.prefs,t)
+            std.mem.swap(mut app.pad.pixels,mut app.film.pixels)
+            total_ns+=std.sys.Clock.now()-u0
+        }
+        flight_save_snap10(app,snap_out)?
+        let ms=fmt4(total_ns.to_f32()/1000000.0)
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("snap f$snap_frame ${w}x${h} ${ms}ms\n"))?
+    } else if op=="movie60" {
+        flight_movie60_10(mut app,frames,!clean,start_sec)?
+    } else if op=="bench" {
+        flight_bench10(mut app,frames,!clean,start_sec)?
+    } else if op=="trial" {
+        flight_trial10(mut app,frames,!clean,start_sec)?
+    } else {
+        flight_live_loop10(mut app)?
+    }
+    true
+}

@@ -1,0 +1,35 @@
+namespace plasma
+
+// Analytic version of the Berry POP viewer's studio.js. Integrate the two
+// soft cards at the reflected direction instead of generating a half-float
+// lat-long texture and interpolating its texels. Camera space faces +Z.
+@inline(always)
+fn studio_card5(ray:V,dir:V,w:f32,h:f32) -> f32 {
+    let axis=unit(dir)
+    let z=dot(ray,axis)
+    if z<=0.000001 {return 0.0}
+    let right=unit(vec(axis.z,0.0,-axis.x))
+    let up=cross(axis,right)
+    let u=dot(ray,right)/(w*z)
+    let v=dot(ray,up)/(h*z)
+    let d=(sq(sq(u))+sq(sq(v))).sqrt()
+    1.0-ease(0.31,1.83,d)
+}
+fn studio_radiance5(ray:V) -> V {
+    let floor=sat(0.5-0.5*ray.y)
+    let ambient=vec(0.12+0.16*floor,0.1+0.015*floor,0.12+0.08*floor)
+    let warm=studio_card5(ray,vec(-0.65,0.72,0.48),0.83,0.61)
+    let rim=studio_card5(ray,vec(0.96,0.2,-0.28),0.22,0.85)
+    add(ambient,add(scale(vec(3.4,2.85,2.67),warm),scale(vec(1.65,0.63,1.26),rim)))
+}
+fn studio_light5(shaded:V,normal:V,body:V) -> V {
+    let ray=reflect(V {z: -1.0},normal)
+    let radiance=studio_radiance5(ray)
+    let f=0.035+0.15*sq(sq(1.0-sat(normal.z)))
+    // Both inputs are linear. The original lacquer uses 22–25% body return.
+    // Reduce that weight and the card highlights on low-albedo cloth, ink
+    // and hair so seams and flyaways retain their contrast.
+    let amount=0.14+0.86*ease(0.01,0.53,hi(body.x,hi(body.y,body.z)))
+    let base=mix(shaded,body,0.235*amount)
+    mix(base,radiance,f*amount)
+}

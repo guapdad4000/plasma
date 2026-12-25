@@ -1,0 +1,26 @@
+namespace plasma
+
+// The Cinema pass is evaluated at actual 300 Hz timeline positions.
+// Bound memory to the current frame, rebuild its posed acceleration
+// structure and stream the PNG chunks directly into the atomic output.
+fn cinema_loop7(mut w:World4,path:str,opt:RenderOptions,width:u64,aperture:f32,focus:f32)
+    needs {std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed} {
+    let out=std.sys.AtomicFile.create(path,420)?
+    {
+        errdefer std.sys.AtomicFile.abort(move out)
+        let header=png_header(width,opt.size,77)
+        out.write_all(header.view_of())?
+        for i in 0u64..77u64 {
+            let tick=i*5
+            apply_shot6(mut w,tick)
+            w.frame=tick/12
+            sample_cast7(mut w,tick,false)
+            let image=cinema7(w,opt,width,aperture,focus)?
+            let data=image.data.view_of()
+            let meta=ppm_layout(data)?
+            let frame=png_frame(data[meta.start..data.len()],width,opt.size,i,77,if i==76 {75} else {60})?
+            out.write_all(frame.view_of())?
+        }
+    }
+    std.sys.AtomicFile.commit(move out)?
+}

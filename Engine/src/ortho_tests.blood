@@ -1,0 +1,40 @@
+namespace plasma
+
+fn verify_knot_channel(c: V, r: u8, g: u8, b: u8) -> bool {
+    absf(print_channel(c.x).to_f32()-r.to_f32()) <= 1.0 &&
+    absf(print_channel(c.y).to_f32()-g.to_f32()) <= 1.0 &&
+    absf(print_channel(c.z).to_f32()-b.to_f32()) <= 1.0
+}
+
+test "orthographic knot matches C++ reference samples" {
+    provide { std.tasks.PoolTasks } {
+        let opt = RenderOptions { size: 32, spp: 2, workers: 2 }
+        let frame = demo_frame(opt,false)?
+        assert frame.samples == 2048
+        assert frame.rows.len() == 32
+        // examples/knot/main.cpp, generated with ./knot 1 32 2 REF.
+        assert verify_knot_channel(frame.rows[0].colors[5],13,20,36)
+        assert verify_knot_channel(frame.rows[9].colors[17],22,138,178)
+        assert verify_knot_channel(frame.rows[11].colors[28],26,127,161)
+        assert verify_knot_channel(frame.rows[16].colors[18],21,83,111)
+        assert verify_knot_channel(frame.rows[23].colors[19],19,36,84)
+    }
+}
+
+test "perspective knot renders with dielectric transport" {
+    provide { std.tasks.PoolTasks } {
+        let opt = RenderOptions { size: 24, spp: 2, workers: 2 }
+        let frame = demo_frame(opt,true)?
+        assert frame.samples == 1152
+        let minimum: f32 = 10.0
+        let maximum: f32 = 0.0
+        for row in frame.rows {
+            for c in row.colors {
+                assert c.x.is_finite() && c.y.is_finite() && c.z.is_finite()
+                minimum = lo(minimum,c.x)
+                maximum = hi(maximum,c.x)
+            }
+        }
+        assert minimum < 0.05 && maximum > 1.0
+    }
+}

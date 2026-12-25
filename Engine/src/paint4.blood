@@ -1,0 +1,186 @@
+namespace plasma
+
+// Small software compositor. Positions are in device pixels.
+const PAPER4:u32=0xf9edef
+const DIM4:u32=0xc2a7ae
+const FAINT4:u32=0x9e848a
+const PANEL4:u32=0x200f15
+const TILE4:u32=0x321a22
+const HAIR4:u32=0x4b2730
+const ROSE6:u32=0xff4869
+const BLUSH6:u32=0xfca4b4
+const INK4:u32=0x280b12
+const PEACH4:u32=0xffaa83
+@derive(Copy)
+struct Hot4 {x:i32,y:i32,w:i32,h:i32,id:u32}
+struct Pad4 {
+    w:i32=0,h:i32=0,pixels:Vec<u32> = [],font:Vec<u8> = [],offsets:Vec<u64> = [],
+    tools:Vec<Hot4> = [],hover:u32=0
+}
+fn pad4_init() -> Pad4 fails {std.Malformed} {
+    let p=Pad4 {font:atlas4()?}
+    let i:u64=0
+    while i+5<=p.font.len() {
+        p.offsets.push(i)
+        i+=5+p.font[i+3].to_u64()*p.font[i+4].to_u64()
+    }
+    if i!=p.font.len() || p.offsets.len()!=760 {fail std.Malformed {at:i}}
+    p
+}
+fn hit_pad4(p:Pad4,x:i32,y:i32) -> u32 {
+    let answer:u32=0
+    for b in p.tools {
+        if x>=b.x && y>=b.y && x<b.x+b.w && y<b.y+b.h {answer=b.id}
+    }
+    answer
+}
+fn hot4(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32) {
+    p.tools.push(Hot4 {x,y,w,h,id})
+}
+fn mix4(a:u32,b:u32,t:u32) -> u32 {
+    let u=256-t
+    let rb=(((a&0xff00ff)*u+(b&0xff00ff)*t)>>8)&0xff00ff
+    let g=(((a&0xff00)*u+(b&0xff00)*t)>>8)&0xff00
+    rb|g
+}
+fn dot4(mut p:Pad4,x:i32,y:i32,c:u32,alpha:u32) {
+    if x<0 || y<0 || x>=p.w || y>=p.h || alpha==0 {return}
+    let k=(y*p.w+x).to_u64()
+    p.pixels.items.set(k,if alpha>=255 {c} else {mix4(p.pixels[k],c,alpha)})
+}
+fn rect4(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,r:i32,c:u32,a:u32) {
+    let right=x+w
+    let bottom=y+h
+    let start=if x<0 {0} else {x}
+    let end=if right>p.w {p.w} else {right}
+    let top=if y<0 {0} else {y}
+    let stop=if bottom>p.h {p.h} else {bottom}
+    if start>=end || top>=stop {return}
+    for v in top..stop {
+        let dy=if v<y+r {y+r-v} else {v-bottom+1+r}
+        let base=v*p.w
+        // Most scanlines are solid spans. Only corners need coverage.
+        if dy<=0 || r==0 {
+            let lo_index=(base+start).to_u64()
+            let end_index=(base+end).to_u64()
+            if a>=255 {
+                for i in lo_index..end_index {p.pixels.items.set(i,c)}
+            } else {
+                for i in lo_index..end_index {p.pixels.items.set(i,mix4(p.pixels[i],c,a))}
+            }
+            continue
+        }
+        for u in start..end {
+            let dx=if u<x+r {x+r-u} else {u-right+1+r}
+            let alpha=if dx>0 && dy>0 {
+                let d=(sq(dx.to_f32()-0.5)+sq(dy.to_f32()-0.5)).sqrt()
+                (sat(r.to_f32()+0.5-d)*a.to_f32()).to_u32()
+            } else {a}
+            let k=(base+u).to_u64()
+            p.pixels.items.set(k,if alpha>=255 {c} else {mix4(p.pixels[k],c,alpha)})
+        }
+    }
+}
+fn tile4(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,r:i32,c:u32) {
+    rect4(mut p,x,y,w,h,r,c,256)
+}
+fn card4(mut p:Pad4,x:i32,y:i32,w:i32,h:i32) {
+    rect4(mut p,x-3,y+2,w+6,h+7,17,0x100308,30)
+    rect4(mut p,x-1,y+1,w+2,h+3,15,0x0f0409,54)
+    rect4(mut p,x,y,w,h,14,0x843348,92)
+    rect4(mut p,x+1,y+1,w-2,h-2,13,PANEL4,240)
+}
+fn disc4(mut p:Pad4,x:f32,y:f32,r:f32,c:u32,alpha:u32) {
+    if x< -r-2.0 || y< -r-2.0 || x>p.w.to_f32()+r+2.0 || y>p.h.to_f32()+r+2.0 {return}
+    let left=(x-r-1.0).floor().to_i32()
+    let top=(y-r-1.0).floor().to_i32()
+    let right=(x+r+2.0).floor().to_i32()
+    let bottom=(y+r+2.0).floor().to_i32()
+    for j in top..bottom {
+        for i in left..right {
+            let d=(sq(i.to_f32()-x)+sq(j.to_f32()-y)).sqrt()
+            dot4(mut p,i,j,c,(sat(r+0.5-d)*alpha.to_f32()).to_u32())
+        }
+    }
+}
+fn line4(mut p:Pad4,x:f32,y:f32,u:f32,v:f32,w:f32,c:u32,alpha:u32) {
+    let dx=u-x
+    let dy=v-y
+    let xstep=absf(dx)>=absf(dy)
+    let a=if xstep {x} else {y}
+    let b=if xstep {u} else {v}
+    let span=if xstep {p.w} else {p.h}
+    if hi(a,b)< -w || lo(a,b)>span.to_f32()+w {return}
+    if absf(b-a)<0.1 {disc4(mut p,x,y,w*0.5,c,alpha);return}
+    let slope=if xstep {dy/dx} else {dx/dy}
+    let r=0.5*w*(1.0+slope*slope).sqrt()
+    let head=hi(0.0,lo(a,b)).round().to_i32()
+    let tail=lo(span.to_f32(),hi(a,b)+1.0).round().to_i32()
+    if tail<head {return}
+    let shift=if xstep {y} else {x}
+    for j in head..tail {
+        let f=shift+(j.to_f32()-a)*slope
+        if f< -r-2.0 || f>(if xstep {p.h} else {p.w}).to_f32()+r+2.0 {continue}
+        let base=f.floor().to_i32()
+        let range=(r+1.0).to_i32()
+        for k in (base-range)..(base+range+1) {
+            let t=(sat(0.5+r-absf(k.to_f32()-f))*alpha.to_f32()).to_u32()
+            if xstep {dot4(mut p,j,k,c,t)} else {dot4(mut p,k,j,c,t)}
+        }
+    }
+}
+fn stroke4(mut p:Pad4,x:i32,y:i32,u:i32,v:i32,c:u32) {
+    line4(mut p,x.to_f32(),y.to_f32(),u.to_f32(),v.to_f32(),1.4,c,255)
+}
+fn glyph4(p:Pad4,f:u64,c:u8) -> u64 {
+    let ch=if c>=32 && c<127 {c.to_u64()} else {63u64}
+    p.offsets[f*95+ch-32]
+}
+fn text_width4(p:Pad4,f:u64,s:str) -> i32 {
+    let w:i32=0
+    for i in 0u64..s.len() {
+        w+=p.font[glyph4(p,f,std.text.byte(s,i))].to_i32()
+    }
+    w
+}
+fn label4(mut p:Pad4,x:i32,y:i32,f:u64,c:u32,s:str) {
+    let cursor=x
+    for i in 0u64..s.len() {
+        let off=glyph4(p,f,std.text.byte(s,i))
+        let w=p.font[off+3].to_i32()
+        let h=p.font[off+4].to_i32()
+        let left=cursor+p.font[off+1].to_i32()-32
+        let top=y+p.font[off+2].to_i32()-32
+        cursor+=p.font[off].to_i32()
+        for j in 0i32..h {
+            for k in 0i32..w {
+                let a=p.font[off+5+(j*w+k).to_u64()].to_u32()
+                dot4(mut p,left+k,top+j,c,a)
+            }
+        }
+    }
+}
+fn center4(mut p:Pad4,x:i32,y:i32,f:u64,c:u32,s:str) {
+    let w=text_width4(p,f,s)
+    label4(mut p,x-w/2,y,f,c,s)
+}
+fn right4(mut p:Pad4,x:i32,y:i32,f:u64,c:u32,s:str) {
+    let w=text_width4(p,f,s)
+    label4(mut p,x-w,y,f,c,s)
+}
+fn pill4(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,s:str,active:bool) {
+    hot4(mut p,x,y,w,h,id)
+    let hover=p.hover==id
+    tile4(mut p,x,y,w,h,6,if active {if hover {0xcd1841} else {0xa80a32}} else if hover {0x542134} else {TILE4})
+    center4(mut p,x+w/2,y+h/2+4,2,if active {0xfff7f5} else {PAPER4},s)
+}
+fn short4(s:str,limit:u64) -> str {
+    if s.len()<=limit {return s.clone()}
+    let t=""
+    for i in 0u64..(limit-2) {
+        let ch=std.text.byte(s,i)
+        if ch<128 {std.text.push_byte(mut t,ch)} else {std.text.push(mut t,"?")}
+    }
+    std.text.push(mut t,"..")
+    t
+}

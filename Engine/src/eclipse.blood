@@ -1,0 +1,790 @@
+namespace plasma
+
+// The Crimson Eclipse — Pure-Blood HD Scene for Plasma 1.0.
+// Features Anime Guap in a commanding horizontal T-pose stance wrapped in 3D volumetric
+// golden-orange plasma flames, backed by a colossal blazing blood-red magma orb with a
+// roaring solar corona, 150+ levitating jagged basalt debris rocks, glowing embers,
+// scorched rocky terrain with dramatic forward shadow, distant apocalyptic city glow,
+// and a real linear-HDR separable Gaussian optical bloom + ACES filmic pipeline!
+
+const EC_GROUND: u32 = 0
+const EC_ROCK: u32 = 1
+const EC_KIND_WORLD: u32 = 3
+const EC_KIND_CHAR: u32 = 4
+
+// -----------------------------------------------------------------------------
+// Fast Procedural Noise & FBM Helpers (100% Pure Blood)
+// -----------------------------------------------------------------------------
+
+priv fn ec_fbm(p: V, octs: u32) -> f32 {
+    let sum = 0.0f32; let amp = 0.5f32; let q = p
+    for _ in 0u32..octs {
+        sum += amp * noise(q)
+        q = add(scale(q, 2.04), vec(11.3, 7.9, 5.1))
+        amp *= 0.5
+    }
+    sum
+}
+
+priv fn ec_onb(n: V) -> (V, V) {
+    let t = perp(n)
+    (t, unit(cross(n, t)))
+}
+
+priv fn ec_cosine(n: V, u1: f32, u2: f32) -> V {
+    let r = u1.sqrt(); let phi = TAU * u2
+    let (t, b) = ec_onb(n)
+    unit(add(add(scale(t, r * phi.cos()), scale(b, r * phi.sin())), scale(n, hi(0.0, 1.0 - u1).sqrt())))
+}
+
+// -----------------------------------------------------------------------------
+// Hero Anime Guap — Commanding Horizontal T-Pose God Stance
+// -----------------------------------------------------------------------------
+
+priv fn ec_tpose(anchors: [V], time: f32) -> Pose {
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let pulse = (time * 2.2).sin()
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(0.5, 0.0, 0.0))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(1.0 + 0.5 * pulse, 0.0, 0.0))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, rot(1.5 + 0.8 * pulse, 0.0, 0.0))
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(0.5, 0.0, 0.0))
+    // Calm, commanding gaze straight into the camera (slight regal chin lift)
+    let head_rot = rot(2.5 + 0.6 * pulse, 0.0, 0.0)
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0 // -1 = Right (x<0), +1 = Left (x>0)
+        let e = side.to_u32() * 8
+        // Planted straight, solid authoritative stance (matching Image 2!)
+        let rest_th = vec(s * 0.031, -0.016, -0.413)
+        let rest_sh = vec(s * 0.028, 0.016, -0.409)
+        let targ_th = vec(s * 0.014, 0.0, -0.414)
+        let targ_sh = vec(s * 0.008, 0.0, -0.410)
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, swing(rest_th, targ_th))
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, swing(rest_sh, targ_sh))
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(0.0, 0.0, s * 2.5))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(0.0, 0.0, s * 2.5))
+
+        // Arms extended heroically wide (slight natural 10-deg downward shoulder drape matching Image 1 & 2!)
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, rot(0.0, -s * 2.0, 0.0))
+        let rest_u = vec(s * 0.079, 0.023, -0.281)
+        let rest_f = vec(s * 0.081, -0.053, -0.259)
+        let targ_u = vec(s * 0.285, -0.006, -0.048 + 0.008 * pulse)
+        let targ_f = vec(s * 0.272, -0.004, -0.028 + 0.006 * pulse)
+        let upper_r = swing(rest_u, targ_u)
+        let fore_r = swing(rest_f, targ_f)
+        let hand_r = compose(fore_r, rot(0.0, 0.0, 0.0))
+        connect(mut pose, UPPER_R + e, vec(s * 0.193, 0.0, 1.465), CLAVICLE_R + e, upper_r)
+        connect(mut pose, FORE_R + e, vec(s * 0.272, 0.023, 1.184), UPPER_R + e, fore_r)
+        connect(mut pose, HAND_R + e, vec(s * 0.353, -0.03, 0.925), FORE_R + e, hand_r)
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        let ph = k.to_f32() * 0.62
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            let fj = (j + 1).to_f32()
+            // Updraft heat-wind lifting and fluttering his braids!
+            let lift = 6.0 + 4.5 * fj + 3.5 * (time * 6.5 + ph - fj).sin()
+            let side_w = 3.2 * fj * (time * 5.2 + ph).cos()
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_rot, rot(lift, side_w, 0.0)))
+        }
+    }
+    pose
+}
+
+priv fn ec_append_hero(mut dst: Mesh, time: f32) {
+    let m = model_new()
+    m.stage = false
+    m.crowd = false
+    face(mut m)
+    tailor(mut m)
+    carry_hand(mut m, -1.0)
+    carry_hand(mut m, 1.0)
+    hair(mut m)
+    let pose = ec_tpose(m.anchors, time)
+    let src = pose_mesh(move m, pose)
+    let base = dst.points.len().to_u32()
+    for v in src.points {
+        // Convert Z-up (-Y forward) to Y-up (+Z forward facing camera!)
+        let yup = vec(v.p.x, v.p.z, -v.p.y)
+        let nup = unit(vec(v.n.x, v.n.z, -v.n.y))
+        dst.points.push(Vertex { p: yup, n: nup, local: v.local, attr: v.attr })
+    }
+    for f in src.faces {
+        dst.faces.push(Face { a: base + f.a, b: base + f.b, c: base + f.c, kind: EC_KIND_CHAR })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Scorched Rocky Ground + 160 Levitating Jagged Basalt Debris Chunks
+// -----------------------------------------------------------------------------
+
+priv fn ec_vtx(mut m: Mesh, p: V, n: V, local: V, mat_id: u32, ay: f32) -> u32 {
+    put(mut m, Vertex { p, n, local, attr: vec(mat_id.to_f32(), ay, 0.0) })
+}
+
+priv fn ec_ground_y(x: f32, z: f32) -> f32 {
+    // Flat directly under Anime Guap's shoes, rugged cracked volcanic ground + silhouetted distant rubble ridges!
+    let r = (x * x + z * z).sqrt()
+    let flat = smooth(0.35, 1.45, r)
+    let bump = 0.11 * ec_fbm(vec(x * 0.65, z * 0.65, 2.1), 3) +
+               0.036 * noise(vec(x * 2.8, z * 2.8, 5.4))
+    let far_mound = smooth(12.0, 38.0, -z) * (0.45 + 0.85 * hi(0.0, ec_fbm(vec(x * 0.18, z * 0.14, 7.2), 3)))
+    bump * flat + far_mound
+}
+
+priv fn ec_build_ground(mut m: Mesh) {
+    let nx = 72u32
+    let nz = 72u32
+    let cols = nx + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..(nz + 1) {
+        let vz = j.to_f32() / nz.to_f32()
+        let z = 7.5 - 48.0 * (0.20 * vz + 0.80 * vz * vz)
+        let span = 9.0 + hi(0.0, -z) * 0.95
+        for i in 0u32..cols {
+            let ux = i.to_f32() / nx.to_f32() * 2.0 - 1.0
+            let x = ux * span
+            let y = ec_ground_y(x, z)
+            let e = 0.08f32
+            let hx = ec_ground_y(x + e, z) - ec_ground_y(x - e, z)
+            let hz = ec_ground_y(x, z + e) - ec_ground_y(x, z - e)
+            let n = unit(vec(-hx, 2.0 * e, -hz))
+            let _ = ec_vtx(mut m, vec(x, y, z), n, vec(x, y, z), EC_GROUND, 0.0)
+        }
+    }
+    for j in 0u32..nz {
+        for i in 0u32..nx {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, EC_KIND_WORLD)
+        }
+    }
+}
+
+// Faceted jagged volcanic rock chunk displaced with sharp angular ridges!
+priv fn ec_rock(mut m: Mesh, center: V, rad_v: V, rot: Basis, seed: f32) {
+    let slices = 9u32
+    let stacks = 6u32
+    let cols = slices + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..(stacks + 1) {
+        let v = j.to_f32() / stacks.to_f32()
+        let phi = (v - 0.5) * PI
+        let cp = phi.cos(); let sp = phi.sin()
+        for i in 0u32..cols {
+            let u = i.to_f32() / slices.to_f32()
+            let th = u * TAU
+            let dir = vec(cp * th.cos(), sp, cp * th.sin())
+            let jagged = 0.72 + 0.42 * noise(add(scale(dir, 2.3), vec(seed, seed * 1.7, seed * 0.6))) +
+                         0.16 * noise(add(scale(dir, 5.1), vec(seed * 2.1, 1.3, 4.7)))
+            let loc = vec(dir.x * rad_v.x * jagged, dir.y * rad_v.y * jagged, dir.z * rad_v.z * jagged)
+            let wp = add(center, basis_mul(rot, loc))
+            let wn = unit(basis_mul(rot, dir))
+            let _ = ec_vtx(mut m, wp, wn, loc, EC_ROCK, seed)
+        }
+    }
+    // Crisp flat-faceted normals per quad so floating debris catches sharp fiery rim highlights!
+    for j in 0u32..stacks {
+        for i in 0u32..slices {
+            let ia = start + j * cols + i
+            let ib = ia + 1
+            let ic = ia + cols + 1
+            let id = ia + cols
+            let p0 = m.points[ia.to_u64()].p
+            let p1 = m.points[ib.to_u64()].p
+            let p2 = m.points[ic.to_u64()].p
+            let p3 = m.points[id.to_u64()].p
+            let fn_v = cross(sub(p1, p0), sub(p2, p0))
+            if dot(fn_v, fn_v) > 1.0e-12 {
+                let n = unit(fn_v)
+                let a = ec_vtx(mut m, p0, n, m.points[ia.to_u64()].local, EC_ROCK, seed)
+                let b = ec_vtx(mut m, p1, n, m.points[ib.to_u64()].local, EC_ROCK, seed)
+                let c = ec_vtx(mut m, p2, n, m.points[ic.to_u64()].local, EC_ROCK, seed)
+                let d = ec_vtx(mut m, p3, n, m.points[id.to_u64()].local, EC_ROCK, seed)
+                quad(mut m, a, b, c, d, EC_KIND_WORLD)
+            }
+        }
+    }
+}
+
+priv fn ec_build_debris(mut m: Mesh, time: f32) {
+    let rng = Stream { state: 0x9c4e1b27 }
+    // 1. Hero foreground & mid-ground dramatic floating basalt boulders (framing left & right edges, NEVER blocking Guap's face!)
+    let hero_rocks: [[f32; 4]; 32] = [
+        [-1.35, 1.72,  0.62, 0.085], [-1.02, 1.18,  0.85, 0.068], [-0.72, 1.56,  0.48, 0.052],
+        [-0.54, 1.08,  0.96, 0.062], [-1.52, 0.92,  0.52, 0.095], [-1.18, 0.45,  1.25, 0.115],
+        [ 1.28, 1.78,  0.56, 0.092], [ 0.94, 1.24,  0.78, 0.064], [ 0.68, 1.62,  0.42, 0.048],
+        [ 0.58, 1.04,  0.92, 0.058], [ 1.46, 0.88,  0.60, 0.088], [ 1.15, 0.38,  1.42, 0.128],
+        [-2.25, 2.35, -0.55, 0.185], [-1.95, 1.55, -0.85, 0.155], [-2.55, 0.78, -0.40, 0.195],
+        [ 2.18, 2.28, -0.60, 0.175], [ 1.88, 1.48, -0.80, 0.145], [ 2.48, 0.72, -0.35, 0.185],
+        [-1.65, 2.65, -1.65, 0.140], [ 1.72, 2.58, -1.55, 0.135], [-0.95, 2.42, -1.90, 0.105],
+        [ 0.92, 2.38, -1.85, 0.098], [-2.85, 1.45,  0.25, 0.220], [ 2.75, 1.38,  0.30, 0.210],
+        [-0.82, 0.26,  2.15, 0.088], [ 0.96, 0.24,  2.05, 0.096],
+        // Tight hero foreground framing basalt chunks (Image 1!)
+        [-0.56, 1.66,  0.48, 0.044], [ 0.58, 1.68,  0.46, 0.048], [-0.46, 1.16,  0.52, 0.042],
+        [ 0.48, 1.14,  0.54, 0.044], [-0.36, 1.64,  0.32, 0.028], [ 0.38, 1.52,  0.34, 0.026]
+    ]
+    for rk in hero_rocks {
+        let seed = rng.next() * 40.0
+        let lift = 0.09 * time + 0.035 * (time * 1.8 + seed).sin()
+        let pos = vec(rk[0], rk[1] + lift, rk[2])
+        let r = rk[3]
+        let rv = vec(r * (0.85 + 0.45 * rng.next()), r * (0.58 + 0.42 * rng.next()), r * (0.72 + 0.45 * rng.next()))
+        let rot = euler(seed + time * 0.45, seed * 1.3 - time * 0.32, seed * 0.7)
+        ec_rock(mut m, pos, rv, rot, seed)
+    }
+
+    // 2. Swirling mid-air rubble ring + scattered ground scorched stones (125 chunks!)
+    for _ in 0u32..125u32 {
+        let u = rng.next()
+        let ang = rng.next() * TAU
+        let dist = if u < 0.65 { mixf(0.95, 4.6, rng.next()) } else { mixf(4.6, 12.0, rng.next()) }
+        let x = ang.cos() * dist * 1.15
+        let z = -0.3 + ang.sin() * dist * 0.85
+        let y = if u < 0.22 {
+            ec_ground_y(x, z) + mixf(0.01, 0.06, rng.next())
+        } else {
+            mixf(0.18, 3.85, rng.next()) + 0.07 * time
+        }
+        // Keep central face corridor right in front of Anime Guap crystal clear!
+        if absf(x) < 0.42 && y > 1.25 && y < 1.95 && z > -0.15 && z < 2.2 { continue }
+        let r = mixf(0.022, 0.135, rng.next().pow(1.6)) * (0.75 + 0.12 * dist)
+        let rv = vec(r * (0.75 + 0.55 * rng.next()), r * (0.48 + 0.48 * rng.next()), r * (0.68 + 0.52 * rng.next()))
+        let seed = rng.next() * 90.0
+        let rot = euler(seed + time * 0.5, seed * 1.4, seed * 0.8 - time * 0.4)
+        ec_rock(mut m, vec(x, y, z), rv, rot, seed)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Colossal Blazing Crimson Eclipse Orb, Apocalyptic Clouds & 3D Volumetric Aura!
+// -----------------------------------------------------------------------------
+
+// Distance from point p to line segment [a, b]
+priv fn ec_seg_dist(p: V, a: V, b: V) -> f32 {
+    let ab = sub(b, a)
+    let t = sat(dot(sub(p, a), ab) / hi(1.0e-6, dot(ab, ab)))
+    length(sub(p, add(a, scale(ab, t))))
+}
+
+// Signed distance to Anime Guap's outstretched heroic T-pose silhouette capsules (Y-up world space!)
+priv fn ec_hero_sdf(p: V) -> f32 {
+    let d_arm_l = ec_seg_dist(p, vec( 0.18, 1.45, 0.0), vec( 0.90, 1.32, 0.0)) - 0.068
+    let d_arm_r = ec_seg_dist(p, vec(-0.18, 1.45, 0.0), vec(-0.90, 1.32, 0.0)) - 0.068
+    let d_torso = ec_seg_dist(p, vec(0.0, 0.92, 0.0), vec(0.0, 1.44, 0.0)) - 0.165
+    let d_legs = ec_seg_dist(p, vec(0.0, 0.08, 0.0), vec(0.0, 0.90, 0.0)) - 0.140
+    let d_head = length(sub(p, vec(0.0, 1.67, 0.0))) - 0.105
+    lo(lo(lo(d_arm_l, d_arm_r), d_torso), lo(d_legs, d_head))
+}
+
+// Crisp High-Contrast 3D Licking Anime Golden-Orange Fire Aura erupting cleanly BEHIND & AROUND Guap!
+priv fn ec_volumetric_aura(ray: Ray, t_max: f32, hit_char: bool, time: f32, is_wide: bool, mut rng: Stream) -> (V, f32) {
+    // Keep 100% of Anime Guap's pinstripe suit, sleeves, cuffs, shirt, tie & face crisp and unobstructed in front!
+    if hit_char { return (V {}, 1.0) }
+    let inv_x = 1.0 / (if absf(ray.d.x) > 1.0e-6 { ray.d.x } else { 1.0e-6 })
+    let inv_y = 1.0 / (if absf(ray.d.y) > 1.0e-6 { ray.d.y } else { 1.0e-6 })
+    let inv_z = 1.0 / (if absf(ray.d.z) > 1.0e-6 { ray.d.z } else { 1.0e-6 })
+    let tx0 = (-1.35 - ray.o.x) * inv_x; let tx1 = (1.35 - ray.o.x) * inv_x
+    let ty0 = ( 0.00 - ray.o.y) * inv_y; let ty1 = (2.10 - ray.o.y) * inv_y
+    let tz0 = (-0.32 - ray.o.z) * inv_z; let tz1 = ( 0.24 - ray.o.z) * inv_z
+    let t_enter = hi(0.05, hi(lo(tx0, tx1), hi(lo(ty0, ty1), lo(tz0, tz1))))
+    let t_exit = lo(t_max, lo(hi(tx0, tx1), lo(hi(ty0, ty1), hi(tz0, tz1))))
+    if t_exit <= t_enter { return (V {}, 1.0) }
+
+    let steps = 18u32
+    let dt = (t_exit - t_enter) / steps.to_f32()
+    let emit_acc = V {}
+    let trans = 1.0f32
+    let jitter = rng.next()
+    for s in 0u32..steps {
+        let t = t_enter + (s.to_f32() + jitter) * dt
+        let p = add(ray.o, scale(ray.d, t))
+        let z_env = bell((p.z + 0.04) / 0.16)
+        if z_env < 0.08 { continue }
+        let d = ec_hero_sdf(p)
+        // Keep fire licking tightly off shoulders, arms & body — leaving head silhouette crisp against the crimson orb!
+        let head_clear = smooth(0.06, 0.17, length(sub(p, vec(0.0, 1.69, 0.0))))
+        let reach = if is_wide { 0.185f32 } else { 0.165f32 }
+        if d > -0.01 && d < reach {
+            // High-frequency upward-licking curled anime flame tongues (sharp & fiery, NEVER blurry fog!)
+            let up_p = vec(p.x * 8.4, p.y * 6.8 - time * 5.2, p.z * 6.5)
+            let w1 = ec_fbm(scale(up_p, 0.82), 3)
+            let w2 = ec_fbm(add(scale(up_p, 0.82), vec(4.1, 2.3, 1.7)), 3)
+            let flame_n = ec_fbm(add(up_p, vec(w1 * 1.65, w2 * 1.25, 0.0)), 3)
+            let wisps = noise(add(scale(up_p, 2.8), vec(w1 * 2.4, -time * 7.0, 3.1)))
+            let shell = 1.0 - sat(d / reach)
+            let up_bias = if p.y > 1.36 && absf(p.x) > 0.12 { 0.18f32 } else { 0.0f32 }
+            let raw_f = (shell + up_bias) * 1.16 + flame_n * 0.82 + wisps * 0.28
+            let rho = smooth(0.62, 0.78, raw_f) * head_clear * z_env
+            if rho > 0.01 {
+                let hot = sat((raw_f - 0.62) * 2.6)
+                // Crisp fiery orange-red outer edge -> blazing amber -> bright solar yellow core!
+                let edge_c = vec(2.05, 0.16, 0.015)
+                let mid_c = vec(2.55, 0.78, 0.045)
+                let core_c = vec(3.15, 2.15, 0.28)
+                let fcol = mix(edge_c, mid_c, smooth(0.05, 0.50, hot))
+                fcol = mix(fcol, core_c, smooth(0.52, 0.96, hot))
+                let a = sat(rho * dt * 9.5)
+                emit_acc = add(emit_acc, scale(fcol, trans * a))
+                trans *= (1.0 - a * 0.95)
+                if trans < 0.03 { break }
+            }
+        }
+    }
+    (emit_acc, trans)
+}
+
+// Colossal Saturated Blood-Red Magma Eclipse Orb + Blazing Solar Corona + High-Contrast Apocalyptic Sky!
+priv fn ec_sky_color(d: V, is_wide: bool, time: f32) -> V {
+    // Positioned so BOTH Hero (Image 1) and Wide (Image 2) showcase the full dramatic curved rim of the crimson orb!
+    let orb_dir = if is_wide { unit(vec(0.0, 0.235, -1.0)) } else { unit(vec(0.0, 0.205, -1.0)) }
+    let orb_rad = if is_wide { 0.415f32 } else { 0.365f32 }
+    let right_o = unit(cross(orb_dir, vec(0.0, 1.0, 0.0)))
+    let up_o = unit(cross(right_o, orb_dir))
+    let lx = dot(d, right_o)
+    let ly = dot(d, up_o)
+    let lz = dot(d, orb_dir)
+    let r = (lx * lx + ly * ly).sqrt()
+    let ang = ly.atan2(lx)
+
+    // 1. Deep dark charred volcanic storm clouds (high dramatic contrast so the red orb & flames EXPLODE!)
+    let cloud_p = vec(d.x * 2.6 + time * 0.08, d.y * 3.2 - time * 0.04, 1.4)
+    let cw = ec_fbm(scale(cloud_p, 0.65), 3)
+    let smoke = ec_fbm(add(cloud_p, vec(cw * 1.4, cw * 0.9, 0.0)), 4)
+    let smoke_m = smooth(-0.34, 0.26, smoke)
+    let dark_smoke = vec(0.022, 0.008, 0.007)
+    let fiery_cloud = vec(0.46, 0.075, 0.012)
+    let bg = mix(fiery_cloud, dark_smoke, smoke_m)
+
+    let horiz = bell((d.y + (if is_wide { 0.02 } else { 0.14 })) / 0.10)
+    let city_lights = smooth(-0.08, 0.40, ec_fbm(vec(d.x * 22.0, d.y * 32.0, 3.7), 3))
+    if !is_wide {
+        // Image 1: Cool bright blue-sky & sunlit silver-white city skyline bokeh peeking beneath his fiery arms!
+        let city_band = smooth(-0.04, -0.18, d.y)
+        let sky_blue = mix(vec(0.22, 0.44, 0.80), vec(0.96, 0.98, 1.06), city_lights)
+        bg = mix(bg, sky_blue, city_band * 0.95)
+    } else {
+        // Image 2: Burning amber-gold city skyline embers along horizon + dramatic diagonal cyan sky slash on right!
+        bg = add(bg, scale(vec(1.05, 0.34, 0.05), horiz * (0.35 + 0.85 * city_lights)))
+        let diag = d.y - (0.48 * d.x - 0.22)
+        let rift_m = bell(diag / 0.042) * smooth(0.24, 0.56, d.x)
+        bg = mix(bg, vec(0.18, 0.66, 0.88), sat(rift_m * 0.92))
+    }
+
+    // 2. Saturated Blood-Crimson Outer Glow + Crisp Solar Gold Corona Rim encircling the Orb!
+    if lz > 0.0 {
+        let rim_d = r - orb_rad
+        let prom_n = ec_fbm(vec(ang.cos() * 4.5 + time * 0.22, ang.sin() * 4.5 - time * 0.16, r * 4.5), 4)
+        let prom_wisp = ec_fbm(vec(ang.cos() * 10.0, ang.sin() * 10.0, r * 9.5 - time * 0.5), 3)
+        let warped_d = rim_d - (0.042 * prom_n + 0.018 * prom_wisp)
+        // Tight rich scarlet outer glow (leaves outer frame corners brooding dark for epic contrast!)
+        let outer_halo = (-hi(0.0, warped_d) * 8.5).exp()
+        bg = add(bg, scale(vec(1.25, 0.075, 0.010), outer_halo * (0.65 + 0.45 * (1.0 - smoke_m))))
+        let corona = (-sq(warped_d / 0.030)).exp()
+        let inner_cor = (-sq(warped_d / 0.011)).exp()
+        bg = add(bg, scale(vec(2.35, 0.50, 0.035), corona))
+        bg = add(bg, scale(vec(3.05, 1.85, 0.24), inner_cor * 0.95))
+
+        // 3. The Colossal Deep BLOOD-RED Magma Planet / Eclipse Orb Surface!
+        if r < orb_rad + 0.010 {
+            let u_r = sat(r / orb_rad)
+            let z_s = hi(0.0, 1.0 - u_r * u_r).sqrt()
+            let sp = vec(lx / orb_rad, ly / orb_rad, z_s)
+            let sw1 = ec_fbm(add(scale(sp, 2.5), vec(time * 0.07, -time * 0.05, 1.5)), 4)
+            let sw2 = ec_fbm(add(scale(sp, 5.4), vec(sw1 * 1.9, -sw1 * 1.5, 4.2)), 4)
+            let veins = sat(1.0 - absf(sw2 * 2.0))
+            let crust = smooth(-0.14, 0.28, sw1 + 0.44 * sw2)
+            let flare = smooth(0.32, 0.60, sw2 - sw1 * 0.45)
+
+            let dark_crust = vec(0.045, 0.004, 0.004)
+            let deep_blood = vec(0.85, 0.018, 0.006)
+            let magma_scarlet = vec(1.95, 0.048, 0.010)
+            let solar_flare = vec(2.65, 0.62, 0.040)
+
+            let orb_c = mix(magma_scarlet, dark_crust, crust * (0.80 + 0.20 * z_s))
+            orb_c = add(orb_c, scale(deep_blood, veins.pow(2.4) * 0.85))
+            orb_c = add(orb_c, scale(solar_flare, sat(flare).pow(2.0) * 1.05))
+            let limb = sat(1.0 - z_s).pow(3.8)
+            orb_c = add(orb_c, scale(vec(2.45, 0.68, 0.05), limb * 1.15))
+            let edge_blend = 1.0 - smooth(orb_rad - 0.009, orb_rad + 0.009, r)
+            bg = mix(bg, orb_c, edge_blend)
+        }
+    }
+
+    // 4. Crisp drifting golden-orange ember sparks!
+    let ep = vec(d.x * 28.0, d.y * 28.0 - time * 1.8, 4.5)
+    let em = noise(ep)
+    if em > 0.74 {
+        let spark = sat((em - 0.74) / 0.26).pow(3.2)
+        bg = add(bg, scale(vec(3.2, 1.55, 0.22), spark * 1.6))
+    }
+    bg
+}
+
+// -----------------------------------------------------------------------------
+// Fiery Rim-Lit Character & Basalt Debris/Ground Shading (Anime Cinema Look!)
+// -----------------------------------------------------------------------------
+
+priv fn ec_shade_character(m: Mesh, v: Vertex, n: V, g: V, wo: V, time: f32, mut rng: Stream) -> V {
+    let k = (v.attr.z + 0.5).to_i32()
+    let c = v.local
+    let o = add(v.p, scale(g, 0.0005))
+
+    if k == GLINT { return scale(c, 3.6) }
+    if k == STRIPE {
+        let a = v.attr.x; let t = v.attr.y * 72.0
+        c = add(c, scale(vec(0.065, 0.062, 0.058), bell((fract(a + 0.5) - 0.5) / 0.082)))
+        c = scale(c, 1.0 + 0.035 * (TAU * 9.0 * (a + t)).sin() + 0.075 * noise(vec(a * 6.0, t * 6.0, 3.0)))
+    }
+    // Iconic crimson-red sunburst throat tattoo peeking cleanly above the white collar & black tie knot!
+    if k == SKIN && v.p.y > 1.50 && v.p.y < 1.585 && v.p.z > 0.01 && absf(v.p.x) < 0.052 {
+        let rx = v.p.x * 34.0
+        let ry = (v.p.y - 1.515) * 30.0
+        let rad_t = (rx * rx + ry * ry).sqrt()
+        let spike = 0.62 + 0.46 * (ry.atan2(rx) * 9.0).cos()
+        if rad_t < spike && ry > -0.15 {
+            c = mix(c, vec(0.58, 0.022, 0.020), 0.90)
+        }
+    }
+    if k == EYE || k == IRIS { c = scale(c, 1.45) }
+    // Keep cornrow braids JET BLACK so they stay ultra-sharp against the crimson orb!
+    if k == HAIR { c = scale(c, 0.48) }
+
+    let orb_d = unit(vec(0.0, 0.35, -1.0))
+    let side_l = unit(vec(-0.92, 0.18, -0.35))
+    let side_r = unit(vec( 0.92, 0.18, -0.35))
+    let top_d = unit(vec(0.0, 0.94, -0.34))
+
+    let ao_d = ec_cosine(n, rng.next(), rng.next())
+    let ao_h = trace(m, Ray { o, d: ao_d }, SOLID_MASK, 0.24, false)
+    let ao = if ao_h.id < 0 { 1.0f32 } else { 0.30 + 0.70 * sat(ao_h.t / 0.24) }
+
+    // Moody sculpted front fill (deep cool shadow contrast on front of face & pinstripe suit, crisp white collar!)
+    let front_key = unit(vec(-0.15, 0.32, 0.94))
+    let nl_f = sat(dot(n, front_key))
+    let sky_h = 0.5 + 0.5 * n.y
+    let cool_fill = mix(vec(0.14, 0.12, 0.13), vec(0.22, 0.24, 0.30), sky_h)
+    let front_lit = add(cool_fill, scale(vec(0.46, 0.38, 0.32), nl_f * (if k == SKIN { 0.68 } else { 0.58 })))
+
+    // RAZOR-SHARP SOLAR GOLD RIM LIGHT hugging ONLY the grazing edges of cheeks, ears, collar, shoulders & sleeves!
+    let nv = sat(dot(n, wo))
+    let fres = sat(1.0 - nv).pow(3.4)
+    let rim_side = hi(sat(dot(n, side_l)), sat(dot(n, side_r)))
+    let rim_top = sat(dot(n, top_d))
+    let rim_back = sat(dot(n, orb_d) * 0.5 + 0.5)
+    let flicker = 0.95 + 0.05 * (time * 11.0 + v.p.x * 8.0 + v.p.y * 6.0).sin()
+    let rim_mask = if k == HAIR { 0.24f32 } else if k == INK || k == EYE || k == IRIS { 0.08f32 } else if k == SKIN { 0.92f32 } else { 1.08f32 }
+    let rim_power = fres * (0.35 + 1.45 * rim_side + 0.85 * rim_top) * flicker * rim_mask
+    let gold_rim = scale(vec(3.4, 1.55, 0.16), rim_power)
+    let crimson_bounce = scale(vec(1.15, 0.18, 0.03), (rim_back * fres * 0.55 + hi(0.0, -n.y) * 0.28) * flicker)
+
+    let hv = unit(add(side_l, wo))
+    let hv2 = unit(add(side_r, wo))
+    let sp_s = hi(sat(dot(n, hv)), sat(dot(n, hv2))).pow(if k == METAL || k == LEATHER { 48.0 } else { 28.0 })
+    let sp_gain = if k == METAL { 2.4f32 } else if k == LEATHER { 0.65f32 } else if k == SKIN { 0.16f32 } else { 0.04f32 }
+
+    let lit = add(mul(c, add(front_lit, crimson_bounce)), add(gold_rim, scale(vec(2.2, 1.35, 0.45), sp_s * sp_gain)))
+    scale(lit, ao)
+}
+
+priv fn ec_shade_world(m: Mesh, v: Vertex, n: V, g: V, wo: V, time: f32, mut rng: Stream) -> V {
+    let id = (v.attr.x + 0.5).to_u32()
+    let p = v.p
+    let o = add(p, scale(g, 0.002))
+
+    let orb_dir = unit(vec(0.0, 0.22, -0.975))
+    let (kt, kb) = ec_onb(orb_dir)
+    let kr = 0.08 * rng.next().sqrt(); let kp = TAU * rng.next()
+    let light_d = unit(add(orb_dir, add(scale(kt, kr * kp.cos()), scale(kb, kr * kp.sin()))))
+    let vis = if trace(m, Ray { o, d: light_d }, SOLID_MASK, 28.0, true).id < 0 { 1.0f32 } else { 0.06f32 }
+
+    let ao_d = ec_cosine(n, rng.next(), rng.next())
+    let ao_h = trace(m, Ray { o, d: ao_d }, SOLID_MASK, 0.65, false)
+    let ao = if ao_h.id < 0 { 1.0f32 } else { 0.26 + 0.74 * sat(ao_h.t / 0.65) }
+
+    let nv = sat(dot(n, wo))
+    let fres = sat(1.0 - nv).pow(3.2)
+    let flicker = 0.95 + 0.05 * (time * 9.0 + p.x * 2.5).sin()
+
+    if id == EC_GROUND {
+        let cr = noise(vec(p.x * 3.8, p.z * 3.8, 1.4))
+        let tex = 0.65 + 0.48 * ec_fbm(vec(p.x * 1.6, p.z * 1.6, 2.2), 3)
+        let alb = scale(vec(0.085, 0.042, 0.028), tex)
+        let d_hero = length(vec(p.x, 0.0, p.z))
+        let aura_pool = (-d_hero * 0.95).exp() * 1.65 * flicker
+        let nl = sat(dot(n, light_d) * 0.55 + 0.45)
+        let fire_col = vec(1.85, 0.42, 0.06)
+        let diff = mul(alb, add(vec(0.10, 0.028, 0.016), scale(fire_col, nl * vis * 1.15 + aura_pool)))
+        let hv = unit(add(light_d, wo))
+        let spec = sat(dot(n, hv)).pow(22.0) * vis * (0.22 + 0.38 * fres)
+        let crack = smooth(0.58, 0.80, cr) * (-d_hero * 0.45).exp()
+        let emit = scale(vec(2.1, 0.42, 0.04), crack * 0.38 * flicker)
+        return add(emit, scale(add(diff, scale(vec(1.9, 0.48, 0.08), spec)), ao))
+    }
+
+    // EC_ROCK: Heavy dark charred volcanic basalt with crisp fiery crimson-orange rim edge (Image 1 & 2!)
+    let tex = 0.72 + 0.38 * noise(scale(v.local, 24.0))
+    let alb = scale(vec(0.028, 0.018, 0.016), tex)
+    let nl_orb = sat(dot(n, light_d))
+    let rim_d = unit(sub(vec(0.0, 1.45, -1.5), p))
+    let nl_aura = sat(dot(n, rim_d))
+    let rim_edge = fres * (0.28 + 1.35 * hi(nl_orb, nl_aura)) * flicker
+    let diff = mul(alb, add(vec(0.08, 0.028, 0.020), scale(vec(1.95, 0.44, 0.07), nl_orb * vis + nl_aura * 0.50)))
+    let rim_col = scale(vec(2.4, 0.65, 0.08), rim_edge * 0.52)
+    scale(add(diff, rim_col), ao)
+}
+
+// -----------------------------------------------------------------------------
+// Scene Shader + Linear HDR Separable Gaussian Optical Bloom + ACES Filmic Grade
+// -----------------------------------------------------------------------------
+
+struct EclipseShot {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    is_wide: bool,
+    time: f32
+}
+
+impl Shader for EclipseShot {
+    fn shade(scene: EclipseShot, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let offset = V {}
+        if scene.camera.radius > 0.0 {
+            let r = scene.camera.radius * at(s, 2).sqrt()
+            let phi = TAU * at(s, 3)
+            offset = scale(add(scale(scene.camera.right, phi.cos()), scale(scene.camera.up, phi.sin())), r)
+        }
+        let film = add(
+            scale(scene.camera.right, (2.0 * u - 1.0) * scene.aspect * scene.camera.half_span),
+            scale(scene.camera.up, (1.0 - 2.0 * v) * scene.camera.half_span)
+        )
+        let ray = Ray { o: add(scene.camera.eye, offset), d: unit(sub(add(scene.camera.forward, film), offset)) }
+        let seed = hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x41a7c329)
+        let rng = Stream { state: seed }
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        let t_hit = if h.id < 0 { 1.0e6f32 } else { h.t }
+
+        let bg_col = V {}
+        let hit_char = false
+        if h.id < 0 {
+            bg_col = ec_sky_color(ray.d, scene.is_wide, scene.time)
+        } else {
+            let pt = sample(scene.mesh, h)
+            let kind = scene.mesh.faces[h.id.to_u64()].kind
+            let g0 = geometric_normal(scene.mesh, h)
+            let front = dot(ray.d, g0) < 0.0
+            let g = if front { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+            if kind == EC_KIND_CHAR {
+                hit_char = true
+                bg_col = ec_shade_character(scene.mesh, pt, n, g, wo, scene.time, mut rng)
+            } else {
+                bg_col = ec_shade_world(scene.mesh, pt, n, g, wo, scene.time, mut rng)
+                // Seamless dark volcanic haze blending far rugged ground into the fiery sky horizon!
+                let haze = smooth(6.0, 26.0, h.t)
+                let sky_match = ec_sky_color(ray.d, scene.is_wide, scene.time)
+                bg_col = mix(bg_col, sky_match, haze * 0.92)
+            }
+        }
+
+        // Composite true 3D volumetric golden-orange fire aura cleanly wrapping behind Guap & around sleeves!
+        let (aura_emit, aura_trans) = ec_volumetric_aura(ray, t_hit, hit_char, scene.time, scene.is_wide, mut rng)
+        let hdr = add(aura_emit, scale(bg_col, aura_trans))
+        let vig = 1.0 - 0.24 * (sq(u * 2.0 - 1.0) + sq(v * 2.0 - 1.0)) * 0.5
+        let x = scale(vmax(vmin(hdr, splat(7.0)), V {}), 0.86 * vig)
+        let r_c = (x.x * (2.51 * x.x + 0.03)) / (x.x * (2.43 * x.x + 0.59) + 0.14)
+        let g_c = (x.y * (2.51 * x.y + 0.03)) / (x.y * (2.43 * x.y + 0.59) + 0.14)
+        let b_c = (x.z * (2.51 * x.z + 0.03)) / (x.z * (2.43 * x.z + 0.59) + 0.14)
+        let lift = 0.58f32
+        vec(sat(r_c) * lift, sat(g_c) * lift, sat(b_c) * lift)
+    }
+}
+
+// Fast Pure-Blood Post-Render Optical Fire Bloom & Heat Halation on RGB24 Frame!
+priv fn ec_apply_optical_bloom(rgb: [u8], w: u64, h: u64) -> std.bytes.Bytes {
+    let bw = hi(1.0, (w / 4).to_f32()).to_u64()
+    let bh = hi(1.0, (h / 4).to_f32()).to_u64()
+    let glow = Vec.filled(bw * bh, V {})
+    for by in 0u64..bh {
+        let sy = by * 4 + 2
+        if sy >= h { continue }
+        for bx in 0u64..bw {
+            let sx = bx * 4 + 2
+            if sx >= w { continue }
+            let idx = (sy * w + sx) * 3
+            let r = rgb[idx].to_f32() / 255.0
+            let g = rgb[idx + 1].to_f32() / 255.0
+            let b = rgb[idx + 2].to_f32() / 255.0
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b
+            let ex = hi(0.0, lum - 0.68) * 1.45
+            glow.items.set(by * bw + bx, vec(r * r * ex, g * g * ex * 0.82, b * b * ex * 0.65))
+        }
+    }
+    let tmp = Vec.filled(bw * bh, V {})
+    let rad = 9i64
+    let wt: [f32; 10] = [0.16, 0.145, 0.118, 0.086, 0.057, 0.035, 0.020, 0.011, 0.006, 0.003]
+    for _ in 0u32..2 {
+        for y in 0u64..bh {
+            for x in 0u64..bw {
+                let acc = scale(glow[y * bw + x], wt[0])
+                for k in 1i64..(rad + 1) {
+                    let xl = if x.to_i64() - k >= 0 { (x.to_i64() - k).to_u64() } else { 0 }
+                    let xr = if x + k.to_u64() < bw { x + k.to_u64() } else { bw - 1 }
+                    let wk = wt[k.to_u64()]
+                    acc = add(acc, scale(add(glow[y * bw + xl], glow[y * bw + xr]), wk))
+                }
+                tmp.items.set(y * bw + x, acc)
+            }
+        }
+        for y in 0u64..bh {
+            for x in 0u64..bw {
+                let acc = scale(tmp[y * bw + x], wt[0])
+                for k in 1i64..(rad + 1) {
+                    let yu = if y.to_i64() - k >= 0 { (y.to_i64() - k).to_u64() } else { 0 }
+                    let yd = if y + k.to_u64() < bh { y + k.to_u64() } else { bh - 1 }
+                    let wk = wt[k.to_u64()]
+                    acc = add(acc, scale(add(tmp[yu * bw + x], tmp[yd * bw + x]), wk))
+                }
+                glow.items.set(y * bw + x, acc)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(w * h * 3)
+    for y in 0u64..h {
+        let fy = (y.to_f32() + 0.5) * 0.25 - 0.5
+        let y0 = hi(0.0, fy.floor()).to_u64()
+        let y1 = if y0 + 1 < bh { y0 + 1 } else { bh - 1 }
+        let ty = sat(fy - y0.to_f32())
+        for x in 0u64..w {
+            let fx = (x.to_f32() + 0.5) * 0.25 - 0.5
+            let x0 = hi(0.0, fx.floor()).to_u64()
+            let x1 = if x0 + 1 < bw { x0 + 1 } else { bw - 1 }
+            let tx = sat(fx - x0.to_f32())
+            let c00 = glow[y0 * bw + x0]; let c10 = glow[y0 * bw + x1]
+            let c01 = glow[y1 * bw + x0]; let c11 = glow[y1 * bw + x1]
+            let g0 = mix(c00, c10, tx); let g1 = mix(c01, c11, tx)
+            let bl = scale(mix(g0, g1, ty), 0.42)
+            let idx = (y * w + x) * 3
+            let r = sat(rgb[idx].to_f32() / 255.0 + bl.x)
+            let g = sat(rgb[idx + 1].to_f32() / 255.0 + bl.y)
+            let b = sat(rgb[idx + 2].to_f32() / 255.0 + bl.z)
+            out.push_byte((r * 255.0 + 0.5).to_u8())
+            out.push_byte((g * 255.0 + 0.5).to_u8())
+            out.push_byte((b * 255.0 + 0.5).to_u8())
+        }
+    }
+    out
+}
+
+fn eclipse_shot(cam_name: str, w: u64, h: u64, time: f32) -> EclipseShot fails { std.Malformed } {
+    let m = mesh_new()
+    let is_wide = cam_name == "wide"
+    if is_wide { ec_build_ground(mut m) }
+    ec_build_debris(mut m, time)
+    ec_append_hero(mut m, time)
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+
+    // Image 1 (--cam hero): Tight low-angle chest-up god-mode portrait, outstretched arms spanning edge-to-edge!
+    let eye = vec(0.0, 1.38, 1.24)
+    let target = vec(0.0, 1.46, 0.0)
+    let fov = 37.5f32
+    let ap = 0.010f32
+    if is_wide {
+        // Image 2 (--cam wide): Epic low-angle full-body shot from scorched earth with colossal crimson orb!
+        eye = vec(0.0, 0.56, 4.85)
+        target = vec(0.0, 1.54, 0.0)
+        fov = 40.5
+        ap = 0.013
+    }
+    let .Some(camera) = lens(eye, target, fov, ap, vec(0.0, 1.0, 0.0))
+        else { fail std.Malformed { at: 2 } }
+    EclipseShot { mesh: move m, camera, aspect: w.to_f32() / h.to_f32(), is_wide, time }
+}
+
+fn eclipse_command(args: [str]) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() < 2 || args[0] != "eclipse" { return false }
+    if args[1] == "movie" {
+        if args.len() < 7 { fail std.Malformed { at: 2 } }
+        let w = whole(args[2], 160, 3840)?
+        let h = whole(args[3], 90, 2160)?
+        let spp = whole(args[4], 1, 512)?.to_u32()
+        let frames = whole(args[5], 1, 3600)?
+        let fps = whole(args[6], 1, 120)?
+        let cam = "hero"
+        let i = 7u64
+        while i < args.len() {
+            if args[i] == "--cam" && i + 1 < args.len() { cam = args[i + 1]; i += 1 }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        let tol = if spp >= 12 { 0.048f32 } else { 0.0f32 }
+        for f in 0u64..frames {
+            let t0 = std.sys.Clock.now()
+            let time = f.to_f32() / fps.to_f32()
+            let shot = eclipse_shot(cam, w, h, time)?
+            let opt = RenderOptions { size: h, width: w, spp, workers: 24, tolerance: tol, seed: 20261224 }
+            let enc = integrate_ppm(shot, opt)?
+            let bytes = enc.data.view_of()
+            let meta = ppm_layout(bytes)?
+            let bloomed = ec_apply_optical_bloom(bytes[meta.start..bytes.len()], w, h)
+            std.sys.Stdio.write_out_or_broken_pipe(bloomed.view_of())?
+            let dt = (std.sys.Clock.now() - t0).to_f32() / 1000000000.0
+            let sec = fmt4(dt)
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str("frame $f/$frames t=$time sec=$sec\n"))?
+        }
+        return true
+    }
+    let path = args[1]
+    if !std.text.ends_with(path, ".png") && !std.text.ends_with(path, ".ppm") {
+        fail std.Malformed { at: 1 }
+    }
+    let w = 1920u64
+    let h = 1080u64
+    let spp = 32u32
+    let cam = "hero"
+    let time = 0.0f32
+    let i = 2u64
+    if i < args.len() && !std.text.starts_with(args[i], "--") { w = whole(args[i], 160, 3840)?; i += 1 }
+    if i < args.len() && !std.text.starts_with(args[i], "--") { h = whole(args[i], 90, 2160)?; i += 1 }
+    if i < args.len() && !std.text.starts_with(args[i], "--") { spp = whole(args[i], 1, 512)?.to_u32(); i += 1 }
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cam" && i + 1 < args.len() { cam = args[i + 1]; i += 1 }
+        else if a == "--time" && i + 1 < args.len() { time = std.num.parse_f32(args[i + 1])?; i += 1 }
+        else { fail std.Malformed { at: i } }
+        i += 1
+    }
+    let t0 = std.sys.Clock.now()
+    let shot = eclipse_shot(cam, w, h, time)?
+    let tris = shot.mesh.faces.len()
+    let opt = RenderOptions { size: h, width: w, spp, workers: 24, tolerance: if spp >= 12 { 0.042 } else { 0.0 }, seed: 20261224 }
+    let enc = integrate_ppm(shot, opt)?
+    let bytes = enc.data.view_of()
+    let meta = ppm_layout(bytes)?
+    let bloomed = ec_apply_optical_bloom(bytes[meta.start..bytes.len()], w, h)
+    if std.text.ends_with(path, ".ppm") {
+        let hdr = std.bytes.of_str("P6\n$w $h\n255\n")
+        let out_b = std.bytes.Bytes.with_capacity(hdr.len() + bloomed.len())
+        out_b.push_bytes(hdr)
+        out_b.push_bytes(bloomed.view_of())
+        std.sys.Fs.write_atomic(path, out_b.view_of())?
+    } else {
+        let hdr = png_header(w, h, 1)
+        let body = png_frame(bloomed.view_of(), w, h, 0, 1, 1)?
+        hdr.push_bytes(body.view_of())
+        std.sys.Fs.write_atomic(path, hdr.view_of())?
+    }
+    let dt = (std.sys.Clock.now() - t0).to_f32() / 1000000000.0
+    let sec = fmt4(dt)
+    let samps = enc.samples
+    std.sys.Stdio.write_out("{\"scene\":\"eclipse\",\"cam\":\"$cam\",\"width\":$w,\"height\":$h,\"spp\":$spp,\"time\":$time,\"triangles\":$tris,\"samples\":$samps,\"seconds\":$sec,\"output\":\"$path\"}\n")?
+    true
+}

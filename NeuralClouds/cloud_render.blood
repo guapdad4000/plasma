@@ -1,0 +1,1253 @@
+namespace plasma_clouds
+
+// =============================================================================
+// Plasma Neural Cloudscape Renderer v6 — Multi-Mode Volumetric Engine
+//
+// Real-time instant switching across 3 rendering modes:
+//   - Mode 0 (Textured) : Ultra-fast 2-layer dynamic sky cloud texture
+//   - Mode 1 (Classic)  : Traditional raymarching + nested 6-step shadow march
+//                         + empirical dual-lobe HG / Beer-Powder heuristic
+//   - Mode 2 (Neural)   : Path-Traced Neural Multiple-Scattering Volumetric Clouds
+//                         using O(1) 6-level CloudMipPyramid neighborhood lookups
+//                         + 8-wide AVX2 16->16->16->4 LeakyReLU MLP (612 params)
+//
+// Features:
+//   - Monumental Sunset Cumulonimbus Canyon preset ("canyon") + 5 sky presets
+//   - Ray-traced 3D Explorer Airship with true volumetric cloud depth compositing
+//   - 2-way (Classic | Neural) and 3-way (Textured | Classic | Neural) split modes
+//   - Contrast-gated crepuscular god-rays, quarter-res optical bloom & AgX grade
+// =============================================================================
+
+const MODE_TEXTURED: u32 = 0
+const MODE_CLASSIC: u32 = 1
+const MODE_NEURAL: u32 = 2
+
+fn render_mode_name(mode: u32) -> str {
+    if mode == MODE_TEXTURED { "textured" }
+    else if mode == MODE_CLASSIC { "classic" }
+    else { "neural" }
+}
+
+fn render_mode_by_name(name: str) -> u32 {
+    if name == "textured" || name == "tex" || name == "0" { MODE_TEXTURED }
+    else if name == "classic" || name == "volumetric" || name == "1" { MODE_CLASSIC }
+    else { MODE_NEURAL }
+}
+
+@derive(Copy)
+struct CloudPreset {
+    id: u32 = 0,
+    sun_azim_deg: f32 = 11.0,
+    sun_elev_deg: f32 = 7.8,
+    coverage: f32 = 0.56,
+    density_mul: f32 = 1.24,
+    exposure: f32 = 0.88,
+    bloom_str: f32 = 0.28,
+    godray_str: f32 = 0.30,
+    cirrus_str: f32 = 0.84,
+    warm_grade: f32 = 1.08,
+    cool_grade: f32 = 1.08,
+    storm_darken: f32 = 0.0,
+    dawn_rose: f32 = 0.32,
+    cam_yaw_deg: f32 = 0.0,
+    cam_pitch_deg: f32 = 6.2,
+    fov_deg: f32 = 46.0
+}
+
+fn cloud_preset_by_name(name: str) -> CloudPreset {
+    if name == "golden" || name == "cathedral" || name == "2" {
+        return CloudPreset {
+            id: 1, sun_azim_deg: 36.0, sun_elev_deg: 14.5, coverage: 0.54,
+            density_mul: 1.24, exposure: 0.86, bloom_str: 0.24, godray_str: 0.24,
+            cirrus_str: 0.84, warm_grade: 1.04, cool_grade: 1.06,
+            storm_darken: 0.0, dawn_rose: 0.08, cam_yaw_deg: 0.0, cam_pitch_deg: 7.0, fov_deg: 46.0
+        }
+    }
+    if name == "shinkai" || name == "summer" || name == "3" {
+        return CloudPreset {
+            id: 2, sun_azim_deg: 56.0, sun_elev_deg: 36.0, coverage: 0.52,
+            density_mul: 1.22, exposure: 0.84, bloom_str: 0.16, godray_str: 0.10,
+            cirrus_str: 0.88, warm_grade: 1.00, cool_grade: 1.12,
+            storm_darken: 0.0, dawn_rose: 0.0, cam_yaw_deg: 0.0, cam_pitch_deg: 8.5, fov_deg: 46.0
+        }
+    }
+    if name == "sunset" || name == "crimson" || name == "4" {
+        return CloudPreset {
+            id: 3, sun_azim_deg: 24.0, sun_elev_deg: 7.2, coverage: 0.56,
+            density_mul: 1.20, exposure: 0.90, bloom_str: 0.30, godray_str: 0.28,
+            cirrus_str: 0.90, warm_grade: 1.12, cool_grade: 1.08,
+            storm_darken: 0.04, dawn_rose: 0.34, cam_yaw_deg: 0.0, cam_pitch_deg: 7.0, fov_deg: 46.0
+        }
+    }
+    if name == "storm" || name == "stormbreak" || name == "5" {
+        return CloudPreset {
+            id: 4, sun_azim_deg: 22.0, sun_elev_deg: 13.5, coverage: 0.64,
+            density_mul: 1.38, exposure: 0.92, bloom_str: 0.30, godray_str: 0.36,
+            cirrus_str: 0.42, warm_grade: 1.02, cool_grade: 1.14,
+            storm_darken: 0.52, dawn_rose: 0.0, cam_yaw_deg: 0.0, cam_pitch_deg: 7.0, fov_deg: 47.0
+        }
+    }
+    if name == "dawn" || name == "aurora" || name == "6" {
+        return CloudPreset {
+            id: 5, sun_azim_deg: -36.0, sun_elev_deg: 11.5, coverage: 0.50,
+            density_mul: 1.08, exposure: 0.88, bloom_str: 0.24, godray_str: 0.18,
+            cirrus_str: 0.92, warm_grade: 1.06, cool_grade: 1.08,
+            storm_darken: 0.0, dawn_rose: 0.64, cam_yaw_deg: 0.0, cam_pitch_deg: 7.5, fov_deg: 46.0
+        }
+    }
+    // Default ("canyon" / "airship" / "1"):
+    // Towering Sunset Cumulonimbus Canyon — 3/4 golden-raked left cathedral + blazing
+    // backlit molten-gold right rim, warm amber multi-bounce, and pink-purple shadows!
+    CloudPreset {
+        id: 0, sun_azim_deg: 24.0, sun_elev_deg: 9.2, coverage: 0.56,
+        density_mul: 1.32, exposure: 0.90, bloom_str: 0.30, godray_str: 0.34,
+        cirrus_str: 0.84, warm_grade: 1.08, cool_grade: 1.04,
+        storm_darken: 0.0, dawn_rose: 0.34, cam_yaw_deg: 0.0, cam_pitch_deg: 5.8, fov_deg: 46.0
+    }
+}
+
+fn preset_name_by_id(id: u32) -> str {
+    if id == 0 { "Sunset Airship Canyon" }
+    else if id == 1 { "Golden Cathedral" }
+    else if id == 2 { "Shinkai Summer" }
+    else if id == 3 { "Crimson Sunset" }
+    else if id == 4 { "Silver Stormbreak" }
+    else { "Cotton-Candy Dawn" }
+}
+
+@derive(Copy)
+struct RenderConfig {
+    w: u64 = 1280,
+    h: u64 = 720,
+    time_sec: f32 = 0.0,
+    steps: u64 = 96,
+    render_mode: u32 = 2,      // 0=Textured, 1=Classic, 2=Neural
+    split_compare: bool = false,
+    split_three: bool = false, // 3-panel vertical compare: Textured | Classic | Neural
+    show_airship: bool = false,
+    cam_yaw_off: f32 = 0.0,
+    cam_pitch_off: f32 = 0.0,
+    fov_scale: f32 = 1.0
+}
+
+const EARTH_R: f32 = 640.0
+const CAM_ALT: f32 = 3.55
+const CLOUD_MIN_H: f32 = 0.80
+const CLOUD_MAX_H: f32 = 11.40
+const CLOUD_THICK: f32 = 10.60
+
+@inline(always)
+fn deg2rad(d: f32) -> f32 { d * (PI / 180.0) }
+
+fn camera_basis(yaw_deg: f32, pitch_deg: f32) -> Basis {
+    let yr = deg2rad(yaw_deg)
+    let pr = deg2rad(pitch_deg)
+    let cy = yr.cos(); let sy = yr.sin()
+    let cp = pr.cos(); let sp = pr.sin()
+    let fwd = unit(vec(sy * cp, sp, cy * cp))
+    let right = unit(cross(vec(0.0, 1.0, 0.0), fwd))
+    let up = unit(cross(fwd, right))
+    Basis { x: right, y: up, z: fwd }
+}
+
+fn sun_direction(preset: CloudPreset) -> V {
+    let az = deg2rad(preset.sun_azim_deg)
+    let el = deg2rad(preset.sun_elev_deg)
+    let ce = el.cos()
+    unit(vec(az.sin() * ce, el.sin(), az.cos() * ce))
+}
+
+@inline(always)
+fn intersect_shell(o: V, d: V, r: f32) -> (f32, f32) {
+    let oc_y = o.y + EARTH_R
+    let b = o.x * d.x + oc_y * d.y + o.z * d.z
+    let c = o.x * o.x + oc_y * oc_y + o.z * o.z - r * r
+    let disc = b * b - c
+    if disc < 0.0 { return (-1.0, -1.0) }
+    let s = disc.sqrt()
+    (-b - s, -b + s)
+}
+
+@inline(always)
+fn altitude_km(p: V) -> f32 {
+    let dy = p.y + EARTH_R
+    (p.x * p.x + dy * dy + p.z * p.z).sqrt() - EARTH_R
+}
+
+// =============================================================================
+// Calibrated Linear-HDR Rayleigh + Mie Sky Dome + High-Altitude Silk Cirrus
+// =============================================================================
+
+fn sky_dome_eval(rd: V, sun_dir: V, preset: CloudPreset, time_sec: f32) -> (V, V) {
+    let elev = rd.y
+    let sun_e = hi(sun_dir.y, 0.025)
+    let mu = dot(rd, sun_dir)
+    let noon = ease(0.18, 0.62, sun_e)
+    let sunset = ease(0.22, 0.04, sun_e)
+
+    let zenith_day = vec(0.012, 0.092, 0.455)
+    let zenith_gold = vec(0.015, 0.052, 0.275)
+    let zenith_set = vec(0.024, 0.028, 0.165) // deep cobalt-indigo dusk zenith!
+    let zenith = mix(mix(zenith_gold, zenith_day, noon), zenith_set, sunset)
+
+    let mid_day = vec(0.078, 0.315, 0.780)
+    let mid_gold = vec(0.115, 0.185, 0.500)
+    let mid_set = vec(0.245, 0.105, 0.335) // velvety sunset rose-indigo transition!
+    let mid_sky = mix(mix(mid_gold, mid_day, noon), mid_set, sunset)
+
+    let hor_day = vec(0.320, 0.625, 0.945)
+    let hor_gold = vec(1.020, 0.490, 0.200)
+    let hor_set = vec(1.620, 0.480, 0.145) // blazing golden-amber sunset fire!
+    let horizon = mix(mix(hor_gold, hor_day, noon), hor_set, sunset)
+
+    if preset.dawn_rose > 0.01 {
+        let dr = preset.dawn_rose
+        zenith = mix(zenith, vec(0.032, 0.036, 0.195), dr * 0.55)
+        mid_sky = mix(mid_sky, vec(0.275, 0.120, 0.340), dr * 0.48)
+        horizon = mix(horizon, vec(1.420, 0.490, 0.250), dr * 0.42)
+    }
+    if preset.storm_darken > 0.01 {
+        let sd = preset.storm_darken
+        zenith = mix(zenith, vec(0.012, 0.024, 0.072), sd * 0.86)
+        mid_sky = mix(mid_sky, vec(0.058, 0.090, 0.176), sd * 0.76)
+        horizon = mix(horizon, vec(0.370, 0.265, 0.230), sd * 0.50)
+    }
+
+    let h_pos = hi(elev, 0.0)
+    let t_hor = (-h_pos * 5.8).exp()
+    let t_mid = (-h_pos * 2.00).exp()
+    let sky = mix(zenith, mid_sky, t_mid)
+    sky = mix(sky, horizon, t_hor)
+
+    let sun_az = sat(0.5 + 0.5 * mu).pow(3.0) * (-h_pos * 3.4).exp()
+    let sun_col = physical_sun_color(sun_e)
+    sky = add(sky, scale(mul(sun_col, vec(0.45, 0.25, 0.13)), sun_az * (0.44 + 0.50 * sunset)))
+
+    if elev < 0.0 {
+        let below = sat(absf(elev) * 4.8)
+        let sea_deep = mix(scale(zenith, 0.90), scale(mid_sky, 0.60), 0.50)
+        sky = mix(horizon, sea_deep, ease(0.0, 1.0, below))
+    }
+
+    let one_m = hi(0.0, 1.0 - mu)
+    let mie_wide = 0.068 / (1.0 + one_m * 26.0)
+    let sun_fade = ease(-0.04, 0.03, elev)
+    let haze_sky = add(sky, scale(sun_col, mie_wide * sun_fade))
+    let haze_graded = vec(haze_sky.x * preset.warm_grade, haze_sky.y, haze_sky.z * preset.cool_grade)
+
+    let mie_mid = 0.36 / (1.0 + one_m * 300.0)
+    let mie_core = 1.75 / (1.0 + one_m * 3400.0)
+    let disc = ease(0.00032, 0.00010, one_m) * 9.5
+    sky = add(haze_sky, scale(sun_col, (mie_mid + mie_core + disc) * sun_fade))
+
+    if elev > 0.08 && preset.cirrus_str > 0.01 {
+        let dist_c = (13.0 - CAM_ALT) / hi(elev, 0.10)
+        let wx = rd.x * dist_c * 0.082 + time_sec * 0.009
+        let wz = rd.z * dist_c * 0.082 - time_sec * 0.004
+        let rx = wx * 0.809 - wz * 0.588
+        let rz = wx * 0.588 + wz * 0.809
+        let curl = noise3(vec(rx * 0.95, rz * 0.95, 3.1))
+        let f1 = fbm3(vec(rx * 1.65 + curl * 1.35, rz * 0.42 - curl * 0.50, 6.4), 4)
+        let f2 = fbm3(vec(rx * 4.40 - curl * 0.75, rz * 1.45 + curl * 0.45, 11.9), 3)
+        let streak = ease(0.50, 0.82, f1 * 0.62 + f2 * 0.38) * ease(0.36, 0.74, f2)
+        let mask = ease(0.08, 0.24, elev) * ease(0.95, 0.42, elev)
+        let cirrus_a = sat(streak * mask * preset.cirrus_str * 0.52)
+        if cirrus_a > 0.002 {
+            let c_col = mix(
+                mix(vec(0.68, 0.84, 1.06), scale(sun_col, 0.92), 0.52 + 0.38 * sunset),
+                scale(sun_col, 1.25),
+                sat(0.35 + 0.65 * mu) * 0.55
+            )
+            if preset.dawn_rose > 0.01 {
+                c_col = mix(c_col, vec(1.30, 0.66, 0.78), preset.dawn_rose * 0.60)
+            }
+            sky = mix(sky, c_col, cirrus_a)
+        }
+    }
+
+    (vec(sky.x * preset.warm_grade, sky.y, sky.z * preset.cool_grade), haze_graded)
+}
+
+// =============================================================================
+// Mode 0: Fast 2-Layer Dynamic Textured Sky Clouds (Ground-Game Baseline!)
+// Zero volumetric raymarching — projects two animated FBM cloud decks onto
+// curved atmospheric shells with a cheap directional derivative highlight.
+// =============================================================================
+fn textured_clouds_eval(
+    rd: V, sun_dir: V, preset: CloudPreset, time_sec: f32,
+    sky: V, haze: V
+) -> (V, f32) {
+    let sun_e = hi(sun_dir.y, 0.025)
+    let mu = dot(rd, sun_dir)
+    let sun_col = physical_sun_color(sun_e)
+    let sky_amb = physical_sky_ambient(sun_e)
+    let col = sky
+    let trans = 1.0f32
+
+    // Layer 1 (Upper textured deck at alt = 6.2 km) & Layer 2 (Lower deck at alt = 2.1 km)
+    if rd.y > 0.015 {
+        let dist1 = lo((6.2 - CAM_ALT) / hi(rd.y, 0.05), 48.0)
+        let u1 = vec(rd.x * dist1 * 0.14 - time_sec * 0.04, 1.7, rd.z * dist1 * 0.14 - time_sec * 0.015)
+        let n1 = fbm3(u1, 4)
+        let n1_sun = fbm3(add(u1, scale(sun_dir, 0.28)), 3)
+        let cov = ease(0.56 - preset.coverage * 0.30, 0.84 - preset.coverage * 0.18, n1)
+        let fade = ease(0.015, 0.14, rd.y) * ease(48.0, 14.0, dist1)
+        let a1 = sat(cov * fade * 0.92)
+        if a1 > 0.002 {
+            let lit = sat(0.55 + (n1 - n1_sun) * 3.0) * (0.45 + 0.55 * sat(0.5 + 0.5 * mu))
+            let c1 = mix(scale(sky_amb, 0.85), scale(sun_col, 0.92), lit)
+            c1 = mix(c1, haze, sat((dist1 - 12.0) * 0.022))
+            col = mix(col, c1, a1)
+            trans *= (1.0 - a1 * 0.85)
+        }
+    } else if rd.y < -0.015 {
+        let dist2 = lo((CAM_ALT - 1.65) / hi(-rd.y, 0.05), 42.0)
+        let u2 = vec(rd.x * dist2 * 0.16 - time_sec * 0.05, 4.3, rd.z * dist2 * 0.16 - time_sec * 0.02)
+        let n2 = fbm3(u2, 4)
+        let n2_sun = fbm3(add(u2, scale(sun_dir, 0.25)), 3)
+        let cov2 = ease(0.32, 0.78, n2)
+        let fade2 = ease(-0.015, -0.10, rd.y) * ease(42.0, 12.0, dist2)
+        let a2 = sat(cov2 * fade2 * 0.95)
+        if a2 > 0.002 {
+            let lit2 = sat(0.45 + (n2 - n2_sun) * 2.8)
+            let c2 = mix(scale(sky_amb, 0.68), scale(sun_col, 0.82), lit2)
+            c2 = mix(c2, haze, sat((dist2 - 10.0) * 0.028))
+            col = mix(col, c2, a2)
+            trans *= (1.0 - a2 * 0.90)
+        }
+    }
+    (col, trans)
+}
+
+// =============================================================================
+// TRUE 3D SIGNED-DISTANCE VOLUMETRIC CLOUD SCULPTING
+//   - Preset 0 ("canyon"): Towering Sunset Cumulonimbus Canyon framing a sunlit
+//     sky corridor for the cruising 3D Airship!
+//   - Presets 1..5       : Monumental Cumulonimbus Cathedral + Rolling Cumulus Sea
+// =============================================================================
+
+@derive(Copy)
+struct CloudSample {
+    density: f32 = 0.0,
+    curvature: f32 = 0.5,
+    h_frac: f32 = 0.0
+}
+
+@inline(always)
+fn smin_sdf(a: f32, b: f32, k: f32) -> f32 {
+    let h = hi(k - absf(a - b), 0.0) / k
+    lo(a, b) - h * h * k * 0.25
+}
+
+@inline(always)
+fn sd_puff(x: f32, y: f32, z: f32, cx: f32, cy: f32, cz: f32, rx: f32, ry: f32, rz: f32) -> f32 {
+    let dx = (x - cx) / rx
+    let dy = (y - cy) / ry
+    let dz = (z - cz) / rz
+    let k0 = (dx * dx + dy * dy + dz * dz).sqrt()
+    let r_avg = (rx + ry + rz) * 0.3333333
+    (k0 - 1.0) * r_avg
+}
+
+fn cloud_macro_sdf(wx: f32, alt: f32, wz: f32, preset: CloudPreset) -> f32 {
+    let horiz_r = (wx * wx + wz * wz).sqrt()
+    // 1. Crisp Rolling Lower Cumulus Sea (clear below camera at 1.0..2.15 km)
+    let d_sea = 12.0f32
+    if alt < 3.8 {
+        let w_lo = fbm3(vec(wx * 0.092 + 2.3, wz * 0.092 - 1.9, 4.7), 3)
+        let w_hi = fbm3(vec(wx * 0.25 - 5.1, wz * 0.25 + 3.2, 9.1), 2)
+        let sea_n = w_lo * 0.62 + w_hi * 0.38
+        let cov_shift = (preset.coverage - 0.54) * 0.45
+        let near_clear = ease(10.0, 3.8, horiz_r) * 1.15
+        let sea_top = 0.65 + 1.50 * ease(0.28 - cov_shift, 0.78 - cov_shift * 0.5, sea_n) - near_clear
+        d_sea = hi(alt - sea_top, 0.90 - alt)
+    }
+
+    if preset.id == 0 {
+        // =====================================================================
+        // TOWERING SUNSET CUMULONIMBUS CANYON (Hero Airship Corridor!)
+        //   - Left Wall  : Colossal tiered cumulonimbus cliff rising to 10.6 km
+        //   - Right Wall : Towering sunlit anvil massif framing the canyon pass
+        //   - Center Gap : Open sunlit sky canyon leading to the setting sun!
+        // =====================================================================
+        // Left canyon massif (sculpted terraced cumulonimbus towers rising to 10.4 km!)
+        let l0 = sd_puff(wx, alt, wz, -8.4, 2.7, 15.0, 4.1, 1.9, 4.2)
+        let l1 = sd_puff(wx, alt, wz, -9.2, 5.2, 17.4, 4.3, 2.4, 4.6)
+        let l2 = sd_puff(wx, alt, wz, -9.4, 8.0, 19.8, 4.2, 2.2, 4.3)
+        let l3 = sd_puff(wx, alt, wz, -6.6, 9.4, 21.4, 3.3, 1.4, 3.6) // golden-rimmed anvil crown!
+        let l4 = sd_puff(wx, alt, wz, -12.2, 5.8, 26.5, 5.6, 3.1, 5.4)
+        let l5 = sd_puff(wx, alt, wz, -6.2, 4.0, 26.5, 3.6, 2.0, 4.0)
+        let d_left = smin_sdf(
+            smin_sdf(smin_sdf(l0, l1, 1.1), smin_sdf(l2, l3, 1.1), 1.2),
+            smin_sdf(l4, l5, 1.2),
+            1.3
+        )
+
+        // Right canyon massif (asymmetric sunlit canyon cliff + soaring golden pinnacle!)
+        let r0 = sd_puff(wx, alt, wz,  8.6, 2.8, 15.8, 4.1, 1.9, 4.3)
+        let r1 = sd_puff(wx, alt, wz,  9.2, 5.5, 18.2, 4.4, 2.5, 4.6)
+        let r2 = sd_puff(wx, alt, wz, 10.0, 8.3, 20.6, 4.1, 2.2, 4.3)
+        let r3 = sd_puff(wx, alt, wz,  6.9, 7.2, 19.2, 2.7, 1.5, 2.9) // sunlit canyon turret!
+        let r4 = sd_puff(wx, alt, wz, 12.8, 5.4, 27.0, 5.6, 3.1, 5.4)
+        let r5 = sd_puff(wx, alt, wz,  6.8, 3.6, 27.5, 3.7, 2.0, 4.1)
+        let d_right = smin_sdf(
+            smin_sdf(smin_sdf(r0, r1, 1.1), smin_sdf(r2, r3, 1.1), 1.2),
+            smin_sdf(r4, r5, 1.2),
+            1.3
+        )
+
+        // Carve a graceful low sunlit canyon floor down the middle so airship glides above deep glowing clouds!
+        let canyon_dip = ease(7.5, 1.5, absf(wx)) * 0.65
+        let d_sea_c = d_sea + canyon_dip
+
+        let f0 = sd_puff(wx, alt, wz, -15.5, 5.2, 34.5, 7.0, 3.2, 5.6)
+        let f1 = sd_puff(wx, alt, wz,  16.0, 5.4, 35.5, 7.2, 3.3, 5.6)
+        let f2 = sd_puff(wx, alt, wz,   0.6, 1.6, 34.0, 6.2, 1.1, 4.2)
+        let p0 = sd_puff(wx, alt, wz,  -5.6, 1.7, 11.6, 2.0, 0.85, 1.9)
+        let p1 = sd_puff(wx, alt, wz,   5.8, 1.8, 12.0, 2.1, 0.85, 2.0)
+        let d_far = smin_sdf(lo(f0, f1), f2, 1.3)
+        let d_walls = smin_sdf(d_left, d_right, 1.5)
+        return smin_sdf(lo(d_sea_c, lo(p0, p1)), smin_sdf(d_walls, d_far, 1.3), 1.0)
+    }
+
+    // Presets 1..5: Monumental Asymmetric Cumulonimbus Cathedral + Flanking Citadel
+    let h0 = sd_puff(wx, alt, wz, -5.6, 2.5, 19.5, 5.4, 1.7, 4.6)
+    let h1 = sd_puff(wx, alt, wz, -4.4, 4.4, 19.0, 4.0, 2.2, 3.6)
+    let h2 = sd_puff(wx, alt, wz, -3.2, 6.7, 18.6, 3.8, 2.3, 3.4)
+    let h3 = sd_puff(wx, alt, wz, -2.6, 9.0, 18.2, 2.6, 1.85, 2.5)
+    let h4 = sd_puff(wx, alt, wz, -6.2, 7.6, 19.4, 2.5, 1.65, 2.4)
+    let h5 = sd_puff(wx, alt, wz, -9.2, 5.2, 20.5, 3.6, 2.1, 3.2)
+    let h6 = sd_puff(wx, alt, wz,  0.4, 5.4, 19.2, 3.0, 1.9, 2.8)
+    let h7 = sd_puff(wx, alt, wz, -0.4, 7.6, 18.8, 2.7, 1.35, 2.4)
+    let d_hero = smin_sdf(
+        smin_sdf(smin_sdf(h0, h1, 1.1), smin_sdf(h2, h3, 1.0), 1.1),
+        smin_sdf(smin_sdf(h4, h5, 1.0), smin_sdf(h6, h7, 1.0), 1.0),
+        1.2
+    )
+
+    let r0 = sd_puff(wx, alt, wz,  9.8, 2.4, 22.0, 4.8, 1.6, 4.2)
+    let r1 = sd_puff(wx, alt, wz, 10.6, 4.6, 21.6, 3.9, 2.1, 3.5)
+    let r2 = sd_puff(wx, alt, wz, 12.2, 6.9, 22.2, 3.1, 1.85, 2.8)
+    let r3 = sd_puff(wx, alt, wz,  7.6, 4.1, 21.2, 2.5, 1.5, 2.4)
+    let d_right = smin_sdf(smin_sdf(r0, r1, 1.1), smin_sdf(r2, r3, 1.0), 1.1)
+
+    let f0 = sd_puff(wx, alt, wz, -17.5, 4.8, 28.0, 6.0, 2.8, 5.0)
+    let f1 = sd_puff(wx, alt, wz, -14.8, 7.6, 29.0, 4.0, 2.2, 3.6)
+    let f2 = sd_puff(wx, alt, wz,  19.5, 5.2, 31.5, 6.4, 2.9, 5.2)
+    let f3 = sd_puff(wx, alt, wz,   3.8, 3.8, 31.0, 4.8, 1.9, 4.0)
+    let p0 = sd_puff(wx, alt, wz,   5.4, 2.1, 13.5, 2.2, 0.95, 2.0)
+    let p1 = sd_puff(wx, alt, wz,  -6.6, 2.0, 12.8, 2.5, 1.00, 2.1)
+    let d_far = smin_sdf(smin_sdf(f0, f1, 1.3), lo(f2, f3), 1.2)
+    let d_fg = lo(p0, p1)
+
+    let d_towers = smin_sdf(d_hero, lo(d_right, d_far), 1.2)
+    smin_sdf(lo(d_sea, d_fg), d_towers, 1.0)
+}
+
+fn sample_cloud_world(
+    dnet: HashDensityNet,
+    p: V,
+    preset: CloudPreset,
+    time_sec: f32,
+    detail: bool
+) -> CloudSample {
+    let alt = altitude_km(p)
+    if alt < CLOUD_MIN_H || alt > CLOUD_MAX_H { return CloudSample {} }
+
+    let wind_x = time_sec * 0.14
+    let wind_z = time_sec * 0.04
+    let wx = p.x - wind_x
+    let wz = p.z - wind_z
+
+    let h_global = sat((alt - CLOUD_MIN_H) / CLOUD_THICK)
+    let shear = 0.62 * h_global * h_global
+    let sx = wx - shear
+    let sz = wz - 0.16 * h_global * h_global
+
+    let d_base = cloud_macro_sdf(sx, alt, sz, preset)
+    if d_base > 3.25 { return CloudSample {} }
+
+    let wp_q = vec(sx * 0.24, alt * 0.26, sz * 0.24)
+    let warp_x = noise3(add(wp_q, vec(1.7, 3.1, 5.3))) * 1.22
+    let warp_y = noise3(add(wp_q, vec(7.9, 2.3, 1.1))) * 1.02
+    let warp_z = noise3(add(wp_q, vec(4.1, 6.7, 8.9))) * 1.22
+    let bx = sx + warp_x
+    let by = alt + warp_y
+    let bz = sz + warp_z
+
+    let u_macro = vec(bx * (1.0 / 8.5) + 0.13, by * (1.0 / 7.2) + 0.07, bz * (1.0 / 8.5) + 0.29)
+    let (nd0, nc0) = hash_density_eval(dnet, u_macro)
+
+    if !detail {
+        let disp_fast = (nd0 - 0.44) * 2.85
+        let inside_f = -(d_base - disp_fast)
+        if inside_f <= 0.0 { return CloudSample {} }
+        let d_fast = smooth5(0.0, 0.90, inside_f) * (0.44 + 0.56 * nd0) * preset.density_mul
+        return CloudSample { density: d_fast, curvature: nc0, h_frac: h_global }
+    }
+
+    let u_meso = vec(bx * (1.0 / 3.4) + 0.47, by * (1.0 / 3.2) + 0.23, bz * (1.0 / 3.4) + 0.61)
+    let (nd1, nc1) = hash_density_eval(dnet, u_meso)
+
+    let dp0 = vec(bx * 0.54 + 1.7, by * 0.58 + 0.9, bz * 0.54 + 3.1)
+    let w0 = worley_billow3(dp0)
+    let w1 = worley_billow3(add(scale(dp0, 2.25), vec(9.4, 3.7, 14.2)))
+    let w2 = fbm3(add(scale(dp0, 4.30), vec(17.1, 8.3, 21.6)), 2)
+
+    let billow = nd0 * 0.28 + nd1 * 0.22 + w0 * 0.28 + w1 * 0.15 + w2 * 0.07
+    let curv = sat(nc0 * 0.18 + nc1 * 0.18 + w0 * 0.36 + w1 * 0.22 + w2 * 0.06)
+
+    let disp = (billow - 0.44) * 3.40 + (w0 - 0.48) * 0.88 + (w1 - 0.48) * 0.62 + (w2 - 0.50) * 0.28
+    let inside = -(d_base - disp)
+    if inside <= 0.0 { return CloudSample {} }
+
+    let soft_edge = smooth5(0.0, 0.85, inside)
+    let puff_core = 0.30 + 0.76 * ease(0.10, 0.88, billow)
+    let dens = soft_edge * puff_core * preset.density_mul
+    CloudSample { density: dens, curvature: curv, h_frac: h_global }
+}
+
+// =============================================================================
+// 3D Ray-Traced Explorer Airship (Analytic SDF + Volumetric Depth Integration)
+//   Cruises gracefully down the Sunset Cumulonimbus Canyon:
+//     - Ribbed ivory-canvas gasbag with crimson belt & gleaming brass rings
+//     - Cruciform canvas/brass tail fins + dorsal stabilizer
+//     - Suspended mahogany & brass keel gondola with warm glowing cabin windows
+//     - Twin outboard engine nacelles & spinning brass propellers
+// =============================================================================
+
+@derive(Copy)
+struct ShipHit {
+    hit: bool = false,
+    t: f32 = 1.0e6,
+    mat_id: u32 = 0, // 1=canvas, 2=crimson stripe, 3=brass, 4=mahogany gondola, 5=glowing window, 6=prop blur
+    local_p: V = V {}
+}
+
+@inline(always)
+fn sd_box3(p: V, b: V) -> f32 {
+    let qx = absf(p.x) - b.x
+    let qy = absf(p.y) - b.y
+    let qz = absf(p.z) - b.z
+    let mx = hi(qx, 0.0); let my = hi(qy, 0.0); let mz = hi(qz, 0.0)
+    (mx * mx + my * my + mz * mz).sqrt() + lo(hi(qx, hi(qy, qz)), 0.0)
+}
+
+@inline(always)
+fn sd_capsule_z(p: V, z0: f32, z1: f32, r: f32) -> f32 {
+    let zc = lo(hi(p.z, z0), z1)
+    let dz = p.z - zc
+    (p.x * p.x + p.y * p.y + dz * dz).sqrt() - r
+}
+
+// Airship SDF in ship-local space (nose at +Z, tail at -Z, up at +Y)
+fn airship_sdf(q: V, time_sec: f32) -> (f32, u32) {
+    // 1. Classic Zeppelin Prolate Ellipsoid Gasbag (length ~2.0, radius ~0.39) + fabric rib scalloping!
+    let ang = q.y.atan2(q.x)
+    let ribs = (ang * 14.0).cos().abs() * 0.0065
+    let ex = q.x / 0.39; let ey = q.y / 0.37; let ez = q.z / 1.02
+    let ek = (ex * ex + ey * ey + ez * ez).sqrt()
+    let d_hull = (ek - 1.0) * 0.50 - ribs
+    let best_d = d_hull
+    let mat = 1u32
+    // Material stripes & brass rings on hull
+    if absf(q.y + 0.02) < 0.055 && q.z > -0.78 && q.z < 0.78 { mat = 2 }
+    if q.z > 0.90 || absf(q.z - 0.52) < 0.020 || absf(q.z + 0.48) < 0.020 || absf(q.z) < 0.018 { mat = 3 }
+
+    // 2. Cruciform Swept Tail Stabilizer Fins (top, bottom, port, starboard)
+    let fz = q.z + 0.70
+    if fz > -0.36 && fz < 0.32 {
+        let sweep = sat((0.24 - fz) * 1.45)
+        let span = 0.24 + 0.34 * sweep
+        let d_vfin = sd_box3(vec(q.x, q.y, fz), vec(0.014, span, 0.24))
+        let d_hfin = sd_box3(vec(q.x, q.y, fz), vec(span, 0.014, 0.24))
+        let d_fin = lo(d_vfin, d_hfin)
+        if d_fin < best_d {
+            best_d = d_fin
+            mat = if fz > 0.16 { 3 } else if absf(q.x) > span - 0.08 || absf(q.y) > span - 0.08 { 2 } else { 1 }
+        }
+    }
+
+    // 3. Suspended Mahogany & Brass Keel Gondola + Cabin Deck (below hull at y = -0.47)
+    let gq = vec(q.x, q.y + 0.47, q.z - 0.05)
+    let g_len = 0.46f32
+    let d_gond = sd_box3(gq, vec(0.115 * (1.0 - 0.35 * sq(gq.z / g_len)), 0.092, g_len)) - 0.022
+    // Struts connecting gondola to hull
+    let d_str1 = sd_box3(vec(absf(q.x) - 0.095, q.y + 0.36, q.z - 0.22), vec(0.012, 0.095, 0.014))
+    let d_str2 = sd_box3(vec(absf(q.x) - 0.095, q.y + 0.36, q.z + 0.14), vec(0.012, 0.095, 0.014))
+    let d_g_all = lo(d_gond, lo(d_str1, d_str2))
+    if d_g_all < best_d {
+        best_d = d_g_all
+        mat = if d_gond <= lo(d_str1, d_str2) {
+            // Warm glowing rectangular cabin porthole windows along both sides of gondola!
+            let win_z = fract((gq.z + 0.34) * 7.5)
+            let is_win = absf(gq.y - 0.015) < 0.032 && absf(gq.z) < 0.34 && win_z > 0.24 && win_z < 0.72 && absf(gq.x) > 0.09
+            if is_win { 5u32 } else if gq.y < -0.055 { 3u32 } else { 4u32 }
+        } else {
+            3u32
+        }
+    }
+
+    // 4. Twin Outboard Engine Nacelles + Spinning Brass Propellers!
+    let nq = vec(absf(q.x) - 0.34, q.y + 0.28, q.z + 0.08)
+    let d_nac = sd_capsule_z(nq, -0.11, 0.11, 0.044)
+    let d_arm = sd_box3(vec(absf(q.x) - 0.22, q.y + 0.30, q.z + 0.08), vec(0.13, 0.014, 0.016))
+    // Spinning 3-blade propeller at rear of each nacelle
+    let pq = vec(nq.x, nq.y, nq.z + 0.135)
+    let spin = time_sec * 16.0
+    let pr = (pq.x * pq.x + pq.y * pq.y).sqrt()
+    let pa = pq.y.atan2(pq.x) + spin
+    let blade_w = (pa * 3.0).cos().abs()
+    let d_prop = hi(absf(pq.z) - 0.008, pr - (0.095 + 0.025 * blade_w))
+    let d_eng = lo(lo(d_nac, d_arm), d_prop)
+    if d_eng < best_d {
+        best_d = d_eng
+        mat = if d_prop <= lo(d_nac, d_arm) { 6u32 } else { 3u32 }
+    }
+
+    (best_d, mat)
+}
+
+fn airship_world_pose(time_sec: f32) -> (V, Basis) {
+    // Cruises smoothly forward down the sunlit canyon corridor with gentle buoyancy bob & roll!
+    let pos = vec(
+        -0.48 + (time_sec * 0.24).sin() * 0.22,
+        CAM_ALT - 0.24 + (time_sec * 0.55).sin() * 0.07,
+        5.90 + (time_sec * 0.18).sin() * 0.35
+    )
+    let yaw = deg2rad(22.0 + (time_sec * 0.22).cos() * 4.0)
+    let pitch = deg2rad(3.2 + (time_sec * 0.45).cos() * 1.4)
+    let cy = yaw.cos(); let sy = yaw.sin()
+    let cp = pitch.cos(); let sp = pitch.sin()
+    let fwd = unit(vec(sy * cp, sp, cy * cp))
+    let right = unit(cross(vec(0.0, 1.0, 0.0), fwd))
+    let up = unit(cross(fwd, right))
+    (pos, Basis { x: right, y: up, z: fwd })
+}
+
+fn world_to_ship(p: V, ship_pos: V, ship_b: Basis) -> V {
+    let rel = sub(p, ship_pos)
+    vec(dot(rel, ship_b.x), dot(rel, ship_b.y), dot(rel, ship_b.z))
+}
+
+fn intersect_airship(ro: V, rd: V, ship_pos: V, ship_b: Basis, time_sec: f32) -> ShipHit {
+    // Fast bounding sphere reject (R = 1.45)
+    let oc = sub(ro, ship_pos)
+    let b = dot(oc, rd)
+    let c = dot(oc, oc) - 1.45 * 1.45
+    let disc = b * b - c
+    if disc < 0.0 { return ShipHit {} }
+    let s = disc.sqrt()
+    let t0 = hi(0.1, -b - s)
+    let t1 = -b + s
+    if t1 <= t0 { return ShipHit {} }
+
+    let t = t0
+    for _ in 0u64..44u64 {
+        let wp = add(ro, scale(rd, t))
+        let lp = world_to_ship(wp, ship_pos, ship_b)
+        let (d, mat) = airship_sdf(lp, time_sec)
+        if d < 0.0025 {
+            return ShipHit { hit: true, t, mat_id: mat, local_p: lp }
+        }
+        t += hi(d * 0.85, 0.008)
+        if t > t1 { break }
+    }
+    ShipHit {}
+}
+
+fn shade_airship(
+    hit: ShipHit, rd: V, sun_dir: V, ship_b: Basis,
+    sun_col: V, sky_amb: V, time_sec: f32
+) -> V {
+    let q = hit.local_p
+    let e = 0.004f32
+    let (dxp, _) = airship_sdf(vec(q.x + e, q.y, q.z), time_sec)
+    let (dxm, _) = airship_sdf(vec(q.x - e, q.y, q.z), time_sec)
+    let (dyp, _) = airship_sdf(vec(q.x, q.y + e, q.z), time_sec)
+    let (dym, _) = airship_sdf(vec(q.x, q.y - e, q.z), time_sec)
+    let (dzp, _) = airship_sdf(vec(q.x, q.y, q.z + e), time_sec)
+    let (dzm, _) = airship_sdf(vec(q.x, q.y, q.z - e), time_sec)
+    let ln = unit(vec(dxp - dxm, dyp - dym, dzp - dzm))
+    // Transform normal back to world space
+    let n = unit(add(add(scale(ship_b.x, ln.x), scale(ship_b.y, ln.y)), scale(ship_b.z, ln.z)))
+    let vdir = scale(rd, -1.0)
+
+    // Material albedo + metalness/roughness + emissive cabin windows
+    let albedo = vec(0.76, 0.68, 0.56) // warm cream explorer canvas
+    let spec_str = 0.16f32
+    let spec_pow = 20.0f32
+    let emissive = V {}
+
+    if hit.mat_id == 2 {
+        albedo = vec(0.56, 0.13, 0.11) // crimson-terracotta stripe
+        spec_str = 0.18; spec_pow = 22.0
+    } else if hit.mat_id == 3 {
+        albedo = vec(0.72, 0.50, 0.22) // brushed warm steampunk brass
+        spec_str = 0.78; spec_pow = 48.0
+    } else if hit.mat_id == 4 {
+        albedo = vec(0.24, 0.13, 0.08) // oiled dark mahogany gondola
+        spec_str = 0.28; spec_pow = 28.0
+    } else if hit.mat_id == 5 {
+        albedo = vec(0.95, 0.78, 0.42) // glowing warm amber cabin windows!
+        emissive = vec(2.60, 1.45, 0.42)
+    } else if hit.mat_id == 6 {
+        albedo = vec(0.62, 0.48, 0.28) // spinning brass propeller
+        spec_str = 0.55; spec_pow = 36.0
+    }
+
+    let ndl = sat(dot(n, sun_dir))
+    let wrap = sat((dot(n, sun_dir) + 0.18) / 1.18)
+    let hvec = unit(add(sun_dir, vdir))
+    let ndh = hi(0.0, dot(n, hvec))
+    let spec = ndh.pow(spec_pow) * spec_str
+    let fres = (1.0 - hi(0.0, dot(n, vdir))).pow(3.2)
+    let rim = fres * (0.35 + 0.65 * sat(0.5 + 0.5 * dot(rd, sun_dir)))
+
+    let sky_w = 0.45 + 0.55 * sat(n.y * 0.5 + 0.5)
+    let bounce_w = 0.35 + 0.65 * sat(-n.y * 0.5 + 0.5)
+    let lit = add(
+        mul(albedo, add(
+            add(scale(sun_col, wrap * 0.96), scale(sky_amb, sky_w * 0.72)),
+            scale(mix(sky_amb, sun_col, 0.42), bounce_w * 0.32)
+        )),
+        add(scale(sun_col, spec * (0.35 + 0.65 * ndl) + rim * 0.58), emissive)
+    )
+    lit
+}
+
+// =============================================================================
+// Linear-HDR Volumetric Framebuffer & Complete 3-Mode Rendering Pipeline
+// =============================================================================
+
+struct CloudFrame {
+    w: u64 = 0,
+    h: u64 = 0,
+    hdr: Vec<V> = Vec.new(),
+    trans: Vec<f32> = Vec.new(),
+    pixels: Vec<u32> = Vec.new(),
+    march_ms: f32 = 0.0,
+    post_ms: f32 = 0.0,
+    neural_evals: u64 = 0,
+    mip_bake_ms: f32 = 0.0
+}
+
+fn cloud_frame_ensure(mut f: CloudFrame, w: u64, h: u64) {
+    if f.w == w && f.h == h && f.hdr.len() == w * h { return }
+    f.w = w; f.h = h
+    f.hdr = Vec.filled(w * h, V {})
+    f.trans = Vec.filled(w * h, 1.0f32)
+    f.pixels = Vec.filled(w * h, 0u32)
+}
+
+fn project_sun_uv(cam: Basis, sun_dir: V, aspect: f32, tan_half_fov: f32) -> (f32, f32, bool) {
+    let sz = dot(sun_dir, cam.z)
+    if sz <= 0.05 { return (-10.0, -10.0, false) }
+    let sx = dot(sun_dir, cam.x) / (sz * aspect * tan_half_fov)
+    let sy = dot(sun_dir, cam.y) / (sz * tan_half_fov)
+    (sx * 0.5 + 0.5, 0.5 - sy * 0.5, true)
+}
+
+// Determine active render mode for pixel column `cx` (supports normal, 2-way, and 3-way split!)
+@inline(always)
+priv fn pixel_mode(cfg: RenderConfig, cx: u64, w: u64) -> u32 {
+    if cfg.split_three {
+        let c1 = w / 3
+        let c2 = (w * 2) / 3
+        if cx < c1 { MODE_TEXTURED } else if cx < c2 { MODE_CLASSIC } else { MODE_NEURAL }
+    } else if cfg.split_compare {
+        if cx < w / 2 { MODE_CLASSIC } else { MODE_NEURAL }
+    } else {
+        cfg.render_mode
+    }
+}
+
+fn render_clouds_frame(
+    model: NeuralCloudModel,
+    mut pyr: CloudMipPyramid,
+    preset: CloudPreset,
+    cfg: RenderConfig,
+    mut frame: CloudFrame
+) needs { std.tasks.Tasks } {
+    let w = cfg.w; let h = cfg.h
+    cloud_frame_ensure(mut frame, w, h)
+
+    // Bake / refresh 6-level 3D MipPyramid only when Neural mode is active & scene/time moved!
+    let need_neural = cfg.render_mode == MODE_NEURAL || cfg.split_compare || cfg.split_three
+    if need_neural && (pyr.preset_id != preset.id || absf(pyr.baked_time - cfg.time_sec) > 0.35) {
+        cloud_mip_bake(mut pyr, model.density, preset, cfg.time_sec)
+    }
+
+    let cam = camera_basis(preset.cam_yaw_deg + cfg.cam_yaw_off, preset.cam_pitch_deg + cfg.cam_pitch_off)
+    let sun_dir = sun_direction(preset)
+    let sun_elev = hi(sun_dir.y, 0.025)
+    let aspect = w.to_f32() / h.to_f32()
+    let fov = lo(hi(preset.fov_deg * cfg.fov_scale, 22.0), 80.0)
+    let tan_half = (deg2rad(fov) * 0.5).sin() / (deg2rad(fov) * 0.5).cos()
+    let cam_o = vec(0.0, CAM_ALT, 0.0)
+
+    // Decoupled physical lighting colors for relighting the 4 path-traced transport outputs!
+    // Elevation-normalized sun gain keeps noon Shinkai clouds crisp alabaster-vs-cobalt while
+    // letting low sunset canyon walls blaze with molten gold rims, warm amber internal scatter,
+    // and richly textured pink-purple / twilight-indigo shadows!
+    let sun_col = physical_sun_color(sun_elev)
+    let sunset_f = ease(0.28, 0.05, sun_elev)
+    let sun_gain = mixf(0.56, 1.48, sunset_f)
+    let warm_sun = scale(mul(sun_col, mix(vec(1.00, 1.00, 1.00), vec(1.34, 0.78, 0.32), sunset_f)), sun_gain)
+    let deep_sun_col = scale(mul(sun_col, mix(vec(0.96, 0.96, 1.00), vec(1.48, 0.58, 0.28), sunset_f)), sun_gain)
+    let sky_col_base = scale(physical_sky_ambient(sun_elev), mixf(0.42, 0.50, sunset_f))
+    if preset.dawn_rose > 0.01 {
+        // Deep, luminous twilight pink-purple / plum shadow base (sculpted by puff AO!)
+        sky_col_base = mix(sky_col_base, vec(0.165, 0.068, 0.195), preset.dawn_rose * 0.74)
+    }
+    let gnd_col_base = mix(scale(sky_col_base, 0.58), mul(warm_sun, vec(0.22, 0.08, 0.13)), 0.38 + 0.34 * sunset_f)
+    let haze_col = mix(physical_horizon_glow(sun_elev), scale(sky_col_base, 1.45), 0.42)
+    let eval_counter = std.sync.Atomic.new(0u64)
+
+    let (ship_pos, ship_b) = airship_world_pose(cfg.time_sec)
+    let total = w * h
+    let inv_w = 1.0 / w.to_f32()
+    let inv_h = 1.0 / h.to_f32()
+    let max_steps = cfg.steps
+    let split_x = w / 2
+    let split3_a = w / 3
+    let split3_b = (w * 2) / 3
+    let fine_scale = 112.0 / hi(max_steps.to_f32(), 36.0)
+
+    let rgba = Vec.filled(total * 4, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut rgba, w * 4 * 2, |band: u64, mut part: [f32]| {
+        let rows = part.len() / (w * 4)
+        let local_evals = 0u64
+        for r in 0u64..rows {
+            let py = band * 2 + r
+            let ndc_y = (0.5 - (py.to_f32() + 0.5) * inv_h) * 2.0 * tan_half
+            let row_off = r * w * 4
+            let px = 0u64
+            while px < w {
+                let batch = if px + 8 <= w { 8u64 } else { w - px }
+                let rdx: [f32; 8] = [0.0; 8]; let rdy: [f32; 8] = [0.0; 8]; let rdz: [f32; 8] = [0.0; 8]
+                let mu_a: [f32; 8] = [0.0; 8]
+                let mode_a: [u32; 8] = [MODE_NEURAL; 8]
+                let t_cur: [f32; 8] = [0.0; 8]; let t_end: [f32; 8] = [0.0; 8]
+                let in_cloud: [bool; 8] = [false; 8]
+                let acc_r: [f32; 8] = [0.0; 8]; let acc_g: [f32; 8] = [0.0; 8]; let acc_b: [f32; 8] = [0.0; 8]
+                let trans_a: [f32; 8] = [1.0; 8]
+                let sky_r: [f32; 8] = [0.0; 8]; let sky_g: [f32; 8] = [0.0; 8]; let sky_b: [f32; 8] = [0.0; 8]
+                let haz_r: [f32; 8] = [0.0; 8]; let haz_g: [f32; 8] = [0.0; 8]; let haz_b: [f32; 8] = [0.0; 8]
+                let ship_hit_a: [bool; 8] = [false; 8]
+                let ship_r: [f32; 8] = [0.0; 8]; let ship_g: [f32; 8] = [0.0; 8]; let ship_b_col: [f32; 8] = [0.0; 8]
+                let any_march = false
+
+                for l in 0u64..batch {
+                    let cx = px + l
+                    let pm = pixel_mode(cfg, cx, w)
+                    mode_a[l] = pm
+                    let ndc_x = ((cx.to_f32() + 0.5) * inv_w - 0.5) * 2.0 * aspect * tan_half
+                    let rd = unit(add(add(scale(cam.x, ndc_x), scale(cam.y, ndc_y)), cam.z))
+                    rdx[l] = rd.x; rdy[l] = rd.y; rdz[l] = rd.z
+                    mu_a[l] = dot(rd, sun_dir)
+
+                    let (sk, hz) = sky_dome_eval(rd, sun_dir, preset, cfg.time_sec)
+                    sky_r[l] = sk.x; sky_g[l] = sk.y; sky_b[l] = sk.z
+                    haz_r[l] = hz.x; haz_g[l] = hz.y; haz_b[l] = hz.z
+
+                    // Optional 3D Ray-Traced Explorer Airship!
+                    let ship_t = 1.0e6f32
+                    if cfg.show_airship {
+                        let sh = intersect_airship(cam_o, rd, ship_pos, ship_b, cfg.time_sec)
+                        if sh.hit {
+                            ship_hit_a[l] = true
+                            ship_t = sh.t
+                            let scol = shade_airship(sh, rd, sun_dir, ship_b, warm_sun, scale(sky_col_base, 1.35), cfg.time_sec)
+                            // Gentle canyon atmospheric perspective on the airship
+                            let aer_s = 1.0 - fast_exp_neg(hi(0.0, sh.t - 3.0) * 0.025)
+                            let sfinal = mix(scol, hz, aer_s * 0.22)
+                            ship_r[l] = sfinal.x; ship_g[l] = sfinal.y; ship_b_col[l] = sfinal.z
+                        }
+                    }
+
+                    if pm == MODE_TEXTURED {
+                        // Mode 0: Instant 2-layer textured sky (zero raymarch!)
+                        if ship_hit_a[l] {
+                            acc_r[l] = ship_r[l]; acc_g[l] = ship_g[l]; acc_b[l] = ship_b_col[l]
+                            trans_a[l] = 0.0
+                        } else {
+                            let (tc, tt) = textured_clouds_eval(rd, sun_dir, preset, cfg.time_sec, sk, hz)
+                            acc_r[l] = tc.x; acc_g[l] = tc.y; acc_b[l] = tc.z
+                            trans_a[l] = tt
+                            sky_r[l] = 0.0; sky_g[l] = 0.0; sky_b[l] = 0.0
+                        }
+                        t_cur[l] = 1.0e6; t_end[l] = 0.0
+                    } else {
+                        let (lo_n, _) = intersect_shell(cam_o, rd, EARTH_R + CLOUD_MIN_H)
+                        let (_, hi_f) = intersect_shell(cam_o, rd, EARTH_R + CLOUD_MAX_H)
+                        let t0_r = 2.6f32
+                        let t1_r = if lo_n > t0_r { lo_n } else { hi_f }
+                        t1_r = lo(t1_r, 64.0)
+                        if ship_hit_a[l] { t1_r = lo(t1_r, ship_t) }
+                        if t1_r > t0_r + 0.3 {
+                            let jit = ign(cx, py)
+                            t_cur[l] = t0_r + 0.14 * fine_scale * jit
+                            t_end[l] = t1_r
+                            any_march = true
+                        } else {
+                            t_cur[l] = 1.0e6; t_end[l] = 0.0
+                        }
+                    }
+                }
+
+                // Volumetric Raymarch Loop (Classic Nested-Shadow vs O(1) MipPyramid AVX2 Neural!)
+                if any_march {
+                    for _ in 0u64..max_steps {
+                        let feat: [[f32; 8]; 16] = [[0.0; 8]; 16]
+                        let hit_mask: [bool; 8] = [false; 8]
+                        let hit_neural: [bool; 8] = [false; 8]
+                        let hit_dens: [f32; 8] = [0.0; 8]
+                        let hit_ds: [f32; 8] = [0.0; 8]
+                        let hit_dist: [f32; 8] = [0.0; 8]
+                        let hit_h: [f32; 8] = [0.0; 8]
+                        let hit_curv: [f32; 8] = [0.0; 8]
+                        let hit_slope: [f32; 8] = [0.5; 8]
+                        let hit_cl_r: [f32; 8] = [0.0; 8]
+                        let hit_cl_g: [f32; 8] = [0.0; 8]
+                        let hit_cl_b: [f32; 8] = [0.0; 8]
+                        let any_hit = false
+                        let any_neural_hit = false
+                        let any_alive = false
+
+                        for l in 0u64..batch {
+                            if t_cur[l] >= t_end[l] || trans_a[l] < 0.002 { continue }
+                            any_alive = true
+                            let dist = t_cur[l]
+                            let ds_fine = (0.145 + 0.009 * dist) * fine_scale
+                            let ds_coarse = (0.46 + 0.019 * dist) * fine_scale
+                            let p = vec(cam_o.x + rdx[l] * dist, cam_o.y + rdy[l] * dist, cam_o.z + rdz[l] * dist)
+                            let cs = sample_cloud_world(model.density, p, preset, cfg.time_sec, true)
+
+                            if cs.density > 0.003 {
+                                if !in_cloud[l] {
+                                    in_cloud[l] = true
+                                    let back = hi(2.6, dist - ds_coarse * 0.55)
+                                    let pb = vec(cam_o.x + rdx[l] * back, cam_o.y + rdy[l] * back, cam_o.z + rdz[l] * back)
+                                    let csb = sample_cloud_world(model.density, pb, preset, cfg.time_sec, true)
+                                    if csb.density > 0.003 { dist = back; p = pb; cs = csb }
+                                }
+                                any_hit = true
+                                hit_mask[l] = true
+                                hit_dens[l] = cs.density
+                                hit_ds[l] = ds_fine
+                                hit_dist[l] = dist
+                                hit_h[l] = cs.h_frac
+                                hit_curv[l] = cs.curvature
+
+                                if mode_a[l] == MODE_NEURAL {
+                                    // Mode 2 (Neural): ZERO nested shadow march loops!
+                                    // 12 O(1) L2-cached MipPyramid lookups -> 16 inputs for 8-wide AVX2 MLP,
+                                    // plus 1 ultra-fast local HashDensityNet delta for crisp cauliflower puff relief!
+                                    any_neural_hit = true
+                                    hit_neural[l] = true
+                                    let fx = mip_extract_features(pyr, p, sun_dir, mu_a[l], cs.density)
+                                    for fi in 0u64..16u64 { feat[fi][l] = fx[fi] }
+                                    let s_micro = sample_cloud_world(model.density, add(p, scale(sun_dir, 0.32)), preset, cfg.time_sec, false).density
+                                    let s_mip = mip_sample(pyr, 0, add(p, scale(sun_dir, 0.55)))
+                                    hit_slope[l] = sat(0.5 + 0.5 * ((cs.density - s_micro) * 3.8 + (cs.density - s_mip) * 1.4))
+                                } else {
+                                    // Mode 1 (Classic): Expensive traditional nested 6-step shadow march + empirical HG!
+                                    let s1 = sample_cloud_world(model.density, add(p, scale(sun_dir, 0.35)), preset, cfg.time_sec, true).density
+                                    let s2 = sample_cloud_world(model.density, add(p, scale(sun_dir, 0.90)), preset, cfg.time_sec, false).density
+                                    let s3 = sample_cloud_world(model.density, add(p, scale(sun_dir, 2.00)), preset, cfg.time_sec, false).density
+                                    let s4 = sample_cloud_world(model.density, add(p, scale(sun_dir, 4.10)), preset, cfg.time_sec, false).density
+                                    let s5 = sample_cloud_world(model.density, add(p, scale(sun_dir, 7.80)), preset, cfg.time_sec, false).density
+                                    let s_up = sample_cloud_world(model.density, add(p, vec(0.0, 1.80, 0.0)), preset, cfg.time_sec, false).density
+                                    let tau_sun = (cs.density * 0.35 + s1 * 0.65 + s2 * 1.05 + s3 * 1.55 + s4 * 2.15 + s5 * 3.10) * 1.45
+                                    let tau_sky = (cs.density * 0.30 + s_up * 2.20) * (1.15 - 0.55 * cs.h_frac)
+                                    let cl = classic_empirical_transport(tau_sun, tau_sky, mu_a[l], cs.h_frac)
+                                    let cr = add(
+                                        add(scale(warm_sun, cl[0] * 0.92), scale(deep_sun_col, cl[1] * 0.85)),
+                                        add(scale(sky_col_base, cl[2] * 0.88), scale(gnd_col_base, cl[3] * 0.42))
+                                    )
+                                    hit_cl_r[l] = cr.x; hit_cl_g[l] = cr.y; hit_cl_b[l] = cr.z
+                                }
+                                t_cur[l] = dist + ds_fine
+                            } else {
+                                in_cloud[l] = false
+                                t_cur[l] = dist + ds_coarse
+                            }
+                        }
+
+                        if !any_alive { break }
+                        if any_hit {
+                            let o_dir: [f32; 8] = [0.0; 8]
+                            let o_deep: [f32; 8] = [0.0; 8]
+                            let o_sky: [f32; 8] = [0.0; 8]
+                            let o_gnd: [f32; 8] = [0.0; 8]
+                            if any_neural_hit {
+                                let inp: [simd<f32, 8>; 16] = [
+                                    std.simd.f32x8.from_array(feat[0]),  std.simd.f32x8.from_array(feat[1]),
+                                    std.simd.f32x8.from_array(feat[2]),  std.simd.f32x8.from_array(feat[3]),
+                                    std.simd.f32x8.from_array(feat[4]),  std.simd.f32x8.from_array(feat[5]),
+                                    std.simd.f32x8.from_array(feat[6]),  std.simd.f32x8.from_array(feat[7]),
+                                    std.simd.f32x8.from_array(feat[8]),  std.simd.f32x8.from_array(feat[9]),
+                                    std.simd.f32x8.from_array(feat[10]), std.simd.f32x8.from_array(feat[11]),
+                                    std.simd.f32x8.from_array(feat[12]), std.simd.f32x8.from_array(feat[13]),
+                                    std.simd.f32x8.from_array(feat[14]), std.simd.f32x8.from_array(feat[15])
+                                ]
+                                let so = scatter_net_eval_x8(model.scatter, inp)
+                                o_dir = std.simd.f32x8.to_array(so.sun_dir)
+                                o_deep = std.simd.f32x8.to_array(so.sun_deep)
+                                o_sky = std.simd.f32x8.to_array(so.sky)
+                                o_gnd = std.simd.f32x8.to_array(so.ground)
+                                local_evals += 1
+                            }
+
+                            for l in 0u64..batch {
+                                if !hit_mask[l] { continue }
+                                let rad = V {}
+                                if hit_neural[l] {
+                                    // Relight the 4 path-traced multi-scattering transport channels!
+                                    // Crisp cauliflower crevice AO + local sun slope gives dense warm internal
+                                    // golden-apricot scattering AND richly layered pink-purple shadow texture!
+                                    let puff_ao = 0.26 + 0.82 * sat(hit_curv[l] * 1.12)
+                                    let puff_lit = (0.34 + 0.92 * hit_slope[l]) * (0.62 + 0.52 * hit_curv[l])
+                                    let deep_lit = (0.50 + 0.68 * hit_slope[l]) * (0.66 + 0.48 * hit_curv[l])
+                                    let shadow_tex = puff_ao * (0.68 + 0.48 * hit_h[l])
+                                    // Warm rose-coral transition glow where deep multi-bounce meets twilight shadow!
+                                    let rose_mid = mul(warm_sun, vec(0.55, 0.22, 0.36))
+                                    let mid_glow = sat(o_deep[l] * 1.35) * sat(1.15 - o_dir[l]) * sunset_f
+                                    let c_dir = scale(warm_sun, o_dir[l] * 1.24 * puff_lit)
+                                    let c_deep = add(
+                                        scale(deep_sun_col, o_deep[l] * 1.48 * deep_lit),
+                                        scale(rose_mid, mid_glow * 0.62 * (0.60 + 0.55 * hit_curv[l]))
+                                    )
+                                    let c_sky = scale(sky_col_base, o_sky[l] * 0.92 * shadow_tex)
+                                    let c_gnd = scale(gnd_col_base, o_gnd[l] * 0.58 * shadow_tex)
+                                    rad = add(add(c_dir, c_deep), add(c_sky, c_gnd))
+
+                                    if preset.storm_darken > 0.01 {
+                                        let sd = preset.storm_darken
+                                        let dark = mixf(0.30, 0.94, hit_h[l])
+                                        rad = mix(rad, mul(rad, vec(dark * 0.78, dark * 0.88, dark * 1.22)), sd * 0.74)
+                                    }
+                                } else {
+                                    rad = vec(hit_cl_r[l], hit_cl_g[l], hit_cl_b[l])
+                                }
+
+                                let aer = 1.0 - fast_exp_neg(hi(0.0, hit_dist[l] - 13.5) * 0.021)
+                                let far_tint = mix(haze_col, vec(haz_r[l], haz_g[l], haz_b[l]), 0.56)
+                                rad = mix(rad, far_tint, aer * 0.54)
+
+                                let sigma = hit_dens[l] * MIP_SIGMA_T
+                                let step_t = fast_exp_neg(sigma * hit_ds[l])
+                                let step_a = 1.0 - step_t
+                                let w_step = trans_a[l] * step_a
+                                acc_r[l] += rad.x * w_step
+                                acc_g[l] += rad.y * w_step
+                                acc_b[l] += rad.z * w_step
+                                trans_a[l] *= step_t
+                            }
+                        }
+                    }
+                }
+
+                for l in 0u64..batch {
+                    let cx = px + l
+                    let fr = 0.0f32; let fg = 0.0f32; let fb = 0.0f32; let tr = 0.0f32
+                    if mode_a[l] == MODE_TEXTURED {
+                        fr = acc_r[l]; fg = acc_g[l]; fb = acc_b[l]; tr = trans_a[l]
+                    } else if ship_hit_a[l] {
+                        // True volumetric depth composite: foreground wisps over crisp ray-traced airship!
+                        tr = trans_a[l]
+                        fr = acc_r[l] + ship_r[l] * tr
+                        fg = acc_g[l] + ship_g[l] * tr
+                        fb = acc_b[l] + ship_b_col[l] * tr
+                        tr = 0.0
+                    } else {
+                        let tr_raw = trans_a[l]
+                        tr = tr_raw * smooth5(0.002, 0.018, tr_raw)
+                        fr = acc_r[l] + sky_r[l] * tr
+                        fg = acc_g[l] + sky_g[l] * tr
+                        fb = acc_b[l] + sky_b[l] * tr
+                    }
+                    if (cfg.split_compare && (cx == split_x || cx + 1 == split_x)) ||
+                       (cfg.split_three && (cx == split3_a || cx + 1 == split3_a || cx == split3_b || cx + 1 == split3_b)) {
+                        fr = 2.4; fg = 2.4; fb = 2.4
+                    }
+                    let o = row_off + cx * 4
+                    part[o] = fr; part[o + 1] = fg; part[o + 2] = fb; part[o + 3] = tr
+                }
+                px += 8
+            }
+        }
+        let _ = eval_counter.fetch_add(local_evals, .Relaxed)
+    })
+
+    for i in 0u64..total {
+        let o = i * 4
+        frame.hdr.items.set(i, vec(rgba[o], rgba[o + 1], rgba[o + 2]))
+        frame.trans.items.set(i, rgba[o + 3])
+    }
+
+    // =========================================================================
+    // Post Pass 1: Contrast-Gated Volumetric Crepuscular God-Rays
+    // =========================================================================
+    let (su, sv, sun_vis) = project_sun_uv(cam, sun_dir, aspect, tan_half)
+    if preset.godray_str > 0.01 && sun_vis && su > -0.25 && su < 1.25 && sv > -0.25 && sv < 1.25 {
+        let tr_ro = frame.trans.view_of()
+        let shaft_col = scale(sun_col, preset.godray_str * 0.28)
+        let wf = w.to_f32(); let hf = h.to_f32()
+        std.tasks.par_for_chunks_mut<V>(mut frame.hdr, w * 8, |band: u64, mut part: [V]| {
+            let rows = part.len() / w
+            for r in 0u64..rows {
+                let y = band * 8 + r
+                let v = (y.to_f32() + 0.5) * inv_h
+                for x in 0u64..w {
+                    let u = (x.to_f32() + 0.5) * inv_w
+                    let du = su - u; let dv = sv - v
+                    let d2 = du * du * aspect * aspect + dv * dv
+                    if d2 < 0.78 {
+                        let jit = ign(x, y)
+                        let steps_g = 16u64
+                        let step_u = du / steps_g.to_f32()
+                        let step_v = dv / steps_g.to_f32()
+                        let cu = u + step_u * jit; let cv = v + step_v * jit
+                        let decay = 1.0f32; let acc = 0.0f32; let occ = 0.0f32
+                        for _ in 0u64..steps_g {
+                            if cu >= 0.0 && cu < 1.0 && cv >= 0.0 && cv < 1.0 {
+                                let sx = lo(wf - 1.0, cu * wf).to_u64()
+                                let sy = lo(hf - 1.0, cv * hf).to_u64()
+                                let tv = tr_ro[sy * w + sx]
+                                acc += tv * tv * decay
+                                occ += (1.0 - tv) * decay
+                            }
+                            cu += step_u; cv += step_v
+                            decay *= 0.88
+                        }
+                        let falloff = (1.0 / (1.0 + d2 * 8.5)) * ease(0.0, 0.35, occ * 0.28 + (1.0 - tr_ro[y * w + x]) * 0.55)
+                        let k = r * w + x
+                        part[k] = add(part[k], scale(shaft_col, (acc / steps_g.to_f32()) * falloff))
+                    }
+                }
+            }
+        })
+    }
+
+    // =========================================================================
+    // Post Pass 2: High-Threshold Quarter-Res Optical Bloom (lum > 1.38 only!)
+    // =========================================================================
+    let bw = hi(1.0, (w / 4).to_f32()).to_u64()
+    let bh = hi(1.0, (h / 4).to_f32()).to_u64()
+    let bloom_a = Vec.filled(bw * bh, V {})
+    let bloom_b = Vec.filled(bw * bh, V {})
+    if preset.bloom_str > 0.005 {
+        let hdr_ro = frame.hdr.view_of()
+        for by in 0u64..bh {
+            let y0 = by * 4
+            let y1 = if y0 + 2 < h { y0 + 2 } else { h - 1 }
+            for bx in 0u64..bw {
+                let x0 = bx * 4
+                let x1 = if x0 + 2 < w { x0 + 2 } else { w - 1 }
+                let s = scale(add(add(hdr_ro[y0 * w + x0], hdr_ro[y0 * w + x1]),
+                                  add(hdr_ro[y1 * w + x0], hdr_ro[y1 * w + x1])), 0.25)
+                let lum = 0.2126 * s.x + 0.7152 * s.y + 0.0722 * s.z
+                let excess = hi(0.0, lum - 1.38)
+                let weight = excess / hi(lum + 0.45, 0.45)
+                let cap = lo(lum, 5.5) / hi(lum, 0.001)
+                bloom_a.items.set(by * bw + bx, scale(s, weight * cap))
+            }
+        }
+        let rad = hi(2.0, (bw.to_f32() * 0.020)).to_u64()
+        for _ in 0u64..2u64 {
+            let inv_d = 1.0 / (2 * rad + 1).to_f32()
+            for y in 0u64..bh {
+                let row = y * bw
+                let sum = scale(bloom_a[row], rad.to_f32())
+                for i in 0u64..rad { sum = add(sum, bloom_a[row + (if i < bw { i } else { bw - 1 })]) }
+                for x in 0u64..bw {
+                    let xr = if x + rad < bw { x + rad } else { bw - 1 }
+                    sum = add(sum, bloom_a[row + xr])
+                    if x > 0 {
+                        let xl = if x > rad { x - rad - 1 } else { 0u64 }
+                        sum = sub(sum, bloom_a[row + xl])
+                    }
+                    bloom_b.items.set(row + x, vmax(V {}, scale(sum, inv_d)))
+                }
+            }
+            let acc_v = Vec.filled(bw, V {})
+            for x in 0u64..bw { acc_v.items.set(x, scale(bloom_b[x], rad.to_f32())) }
+            for y in 0u64..rad {
+                let row = (if y < bh { y } else { bh - 1 }) * bw
+                for x in 0u64..bw { acc_v.items.set(x, add(acc_v[x], bloom_b[row + x])) }
+            }
+            for y in 0u64..bh {
+                let yr = (if y + rad < bh { y + rad } else { bh - 1 }) * bw
+                for x in 0u64..bw { acc_v.items.set(x, add(acc_v[x], bloom_b[yr + x])) }
+                if y > 0 {
+                    let yl = (if y > rad { y - rad - 1 } else { 0u64 }) * bw
+                    for x in 0u64..bw { acc_v.items.set(x, sub(acc_v[x], bloom_b[yl + x])) }
+                }
+                let orow = y * bw
+                for x in 0u64..bw { bloom_a.items.set(orow + x, vmax(V {}, scale(acc_v[x], inv_d))) }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Post Pass 3: AgX Filmic Tonemap + Painterly Vibrance + Anti-Banding Dither
+    // =========================================================================
+    let hdr_ro = frame.hdr.view_of()
+    let bl_ro = bloom_a.view_of()
+    let do_bloom = preset.bloom_str > 0.005
+    let bl_str = preset.bloom_str
+    let exp_mul = preset.exposure
+    std.tasks.par_for_chunks_mut<u32>(mut frame.pixels, w * 8, |band: u64, mut dst: [u32]| {
+        let rows = dst.len() / w
+        for r in 0u64..rows {
+            let y = band * 8 + r
+            let fy = hi(0.0, lo((bh - 1).to_f32(), (y.to_f32() + 0.5) * 0.25 - 0.5))
+            let by0 = fy.floor().to_u64()
+            let by1 = if by0 + 1 < bh { by0 + 1 } else { bh - 1 }
+            let ty = fy - by0.to_f32()
+            let vy = (y.to_f32() + 0.5) * inv_h - 0.5
+            for x in 0u64..w {
+                let c = hdr_ro[y * w + x]
+                if do_bloom {
+                    let fx = hi(0.0, lo((bw - 1).to_f32(), (x.to_f32() + 0.5) * 0.25 - 0.5))
+                    let bx0 = fx.floor().to_u64()
+                    let bx1 = if bx0 + 1 < bw { bx0 + 1 } else { bw - 1 }
+                    let tx = fx - bx0.to_f32()
+                    let g0 = mix(bl_ro[by0 * bw + bx0], bl_ro[by0 * bw + bx1], tx)
+                    let g1 = mix(bl_ro[by1 * bw + bx0], bl_ro[by1 * bw + bx1], tx)
+                    c = add(c, scale(mix(g0, g1, ty), bl_str))
+                }
+                let vx = (x.to_f32() + 0.5) * inv_w - 0.5
+                let vig = exp_mul * (1.03 - 0.16 * (sq(vx) + sq(vy)))
+                c = scale(vmax(V {}, c), vig)
+
+                let ar = 0.875 * c.x + 0.062 * c.y + 0.063 * c.z
+                let ag = 0.036 * c.x + 0.902 * c.y + 0.062 * c.z
+                let ab = 0.036 * c.x + 0.062 * c.y + 0.902 * c.z
+
+                let tr = sat((ar * (2.51 * ar + 0.03)) / (ar * (2.43 * ar + 0.59) + 0.14))
+                let tg = sat((ag * (2.51 * ag + 0.03)) / (ag * (2.43 * ag + 0.59) + 0.14))
+                let tb = sat((ab * (2.51 * ab + 0.03)) / (ab * (2.43 * ab + 0.59) + 0.14))
+
+                let lm = 0.2126 * tr + 0.7152 * tg + 0.0722 * tb
+                let vib = 1.16f32
+                let vr = sat(lm + (tr - lm) * vib)
+                let vg = sat(lm + (tg - lm) * vib)
+                let vb = sat(lm + (tb - lm) * vib)
+
+                let dith = (ign(x, y) - 0.5) * (1.2 / 255.0)
+                let sr = sat(vr.pow(1.0 / 2.2) + dith)
+                let sg = sat(vg.pow(1.0 / 2.2) + dith)
+                let sb = sat(vb.pow(1.0 / 2.2) + dith)
+                let ur = (sr * 255.0 + 0.5).to_u32()
+                let ug = (sg * 255.0 + 0.5).to_u32()
+                let ub = (sb * 255.0 + 0.5).to_u32()
+                dst[r * w + x] = (ur << 16) | (ug << 8) | ub
+            }
+        }
+    })
+
+    frame.neural_evals = eval_counter.load(.Relaxed) * 8
+}

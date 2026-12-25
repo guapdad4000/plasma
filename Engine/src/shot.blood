@@ -1,0 +1,65 @@
+namespace plasma
+
+// PBP1. Little-endian input contract documented in FORMAT.md. The mesh
+// is unbuilt. No nodes, precomputed lighting, samples or pixels on disk.
+fn read_scalar(data: [u8], k: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data,k))
+}
+fn read_vector(data: [u8], k: u64) -> V {
+    vec(read_scalar(data,k),read_scalar(data,k+4),read_scalar(data,k+8))
+}
+fn valid_v(v: V) -> bool { v.x.is_finite() && v.y.is_finite() && v.z.is_finite() }
+
+fn decode_shot(d: [u8]) -> Shot fails { std.Malformed } {
+    if d.len() < 72 || std.bytes.load_u32_le(d,0) != 0x31504250 { fail std.Malformed { at:0 } }
+    let n = std.bytes.load_u32_le(d,4).to_u64()
+    let f = std.bytes.load_u32_le(d,8).to_u64()
+    let np = std.bytes.load_u32_le(d,12).to_u64()
+    if n == 0 || n > 6000000 || f == 0 || f > 12000000 || np > 512 ||
+        d.len() != 72+24*np+48*n+16*f { fail std.Malformed { at:4 } }
+    let span = read_scalar(d,16)
+    let aim = read_vector(d,24)
+    let eye = read_vector(d,36)
+    let right = read_vector(d,48)
+    let up = read_vector(d,60)
+    if !span.is_finite() || span <= 0.0 || !valid_v(aim) || !valid_v(eye) ||
+        !valid_v(right) || !valid_v(up) { fail std.Malformed { at:16 } }
+    let patches: Vec<Patch> = Vec.with_capacity(np)
+    let k: u64 = 72
+    for i in 0u64..np {
+        let a = Patch { center:read_vector(d,k), sx:read_scalar(d,k+12), sy:read_scalar(d,k+16), weight:read_scalar(d,k+20) }
+        if !valid_v(a.center) || !(a.sx > 0.0 && a.sy > 0.0) || !(a.sx+a.sy+a.weight).is_finite() {
+            fail std.Malformed { at:k }
+        }
+        patches.push(a)
+        k += 24
+    }
+    let cam = Camera { span,aim,eye,right,up,patches:move patches }
+    let m = mesh_new()
+    m.points.reserve(n)
+    m.faces.reserve(f)
+    for i in 0u64..n {
+        let v = Vertex { p:read_vector(d,k), n:read_vector(d,k+12),
+                         local:read_vector(d,k+24), attr:read_vector(d,k+36) }
+        if !valid_v(v.p) || !valid_v(v.n) || !valid_v(v.local) || !valid_v(v.attr) ||
+           absf(v.attr.z) > 1000000.0 || absf(v.attr.x) > 100000.0 || absf(v.attr.y) > 100000.0 {
+            fail std.Malformed { at:k }
+        }
+        m.points.push(v)
+        k += 48
+    }
+    for i in 0u64..f {
+        let face = Face { a:std.bytes.load_u32_le(d,k), b:std.bytes.load_u32_le(d,k+4),
+                          c:std.bytes.load_u32_le(d,k+8), kind:std.bytes.load_u32_le(d,k+12) }
+        if face.kind > 4 || face.a.to_u64() >= n || face.b.to_u64() >= n || face.c.to_u64() >= n {
+            fail std.Malformed { at:k }
+        }
+        m.faces.push(face)
+        k += 16
+    }
+    Shot { mesh:move m, camera:move cam }
+}
+fn read_shot(path:str) -> Shot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let data = std.sys.Fs.read_regular_bounded(path,480012360)?
+    decode_shot(data)?
+}

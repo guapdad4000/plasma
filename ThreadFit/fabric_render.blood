@@ -1,0 +1,501 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// Pure-Blood 3D PBR Woven-Fabric Software Renderer for Plasma ThreadFit
+// Features:
+//   - Perspective camera + Z-buffer triangle rasterizer with backface two-sided shading
+//   - Physically-based textile shading for all 9 fabrics:
+//       * Microfiber Charlie sheen grazing rim (silk satin vs matte wool/linen)
+//       * Procedural UV weave normal & thread modulation (plain, sheer gauze,
+//         satin, diagonal denim twill, felted wool, puffed stitched quilt)
+//       * Translucent open-weave gauze alpha blending + subsurface wrap lighting
+//   - Studio cyclorama gradient + analytical floor shadow projection
+//   - Optional solid capsules (courier mannequin / bed hand / bamboo rod) & mattress box
+//   - Multi-core parallel background & post-process tone mapping (ACES filmic)
+// =============================================================================
+
+struct RenderCam {
+    eye: V = V { x: 0.0, y: -2.2, z: 1.05 },
+    target: V = V { x: 0.0, y: 0.0, z: 0.92 },
+    right: V = V { x: 1.0, y: 0.0, z: 0.0 },
+    up: V = V { x: 0.0, y: 0.0, z: 1.0 },
+    fwd: V = V { x: 0.0, y: 1.0, z: 0.0 },
+    focal: f32 = 1.0,
+    w: u64 = 1280,
+    h: u64 = 720
+}
+
+fn render_cam_look(eye: V, target: V, fov_deg: f32, w: u64, h: u64) -> RenderCam {
+    let fwd = v_unit(v_sub(target, eye))
+    let right = v_unit(v_cross(fwd, v3(0.0, 0.0, 1.0)))
+    let up = v_cross(right, fwd)
+    let sy = tanf(0.5 * fov_deg * (PI / 180.0))
+    let focal = (h.to_f32() * 0.5) / sy
+    RenderCam { eye, target, right, up, fwd, focal, w, h }
+}
+
+fn render_cam_orbit(target: V, dist: f32, yaw_deg: f32, pitch_deg: f32, fov_deg: f32, w: u64, h: u64) -> RenderCam {
+    let yr = yaw_deg * (PI / 180.0)
+    let pr = clamp(pitch_deg, -35.0, 65.0) * (PI / 180.0)
+    let cp = cosf(pr); let sp = sinf(pr)
+    let sy = sinf(yr); let cy = cosf(yr)
+    let eye = v3(target.x + dist * cp * sy, target.y - dist * cp * cy, target.z + dist * sp)
+    render_cam_look(eye, target, fov_deg, w, h)
+}
+
+@inline(always)
+fn project_pt(cam: RenderCam, p: V) -> (f32, f32, f32) {
+    let rel = v_sub(p, cam.eye)
+    let z = v_dot(rel, cam.fwd)
+    if z <= 0.04 { return (0.0, 0.0, -1.0) }
+    let inv_z = cam.focal / z
+    let sx = cam.w.to_f32() * 0.5 + v_dot(rel, cam.right) * inv_z
+    let sy = cam.h.to_f32() * 0.5 - v_dot(rel, cam.up) * inv_z
+    (sx, sy, z)
+}
+
+@derive(Copy)
+struct SolidBox {
+    active: bool = false,
+    min_p: V = V {},
+    max_p: V = V {},
+    color: V = V { x: 0.72, y: 0.70, z: 0.68 }
+}
+
+struct RenderBuffer {
+    w: u64 = 0,
+    h: u64 = 0,
+    hdr: Vec<V> = [],
+    zbuf: Vec<f32> = [],
+    pixels: Vec<u32> = []
+}
+
+fn render_buf_prepare(mut buf: RenderBuffer, w: u64, h: u64) {
+    let n = w * h
+    if buf.w != w || buf.h != h || buf.hdr.len() != n {
+        buf.w = w; buf.h = h
+        buf.hdr = Vec.filled(n, v_zero())
+        buf.zbuf = Vec.filled(n, 1.0e9f32)
+        buf.pixels = Vec.filled(n, 0u32)
+    } else {
+        for i in 0u64..n { buf.zbuf.items.set(i, 1.0e9f32) }
+    }
+}
+
+// Studio cyclorama background with floor grid + soft contact shadows
+fn render_studio_bg(mut buf: RenderBuffer, cam: RenderCam, floor_z: f32, shadow_center: V, shadow_r: f32)
+    needs { std.tasks.Tasks } {
+    let w = buf.w; let h = buf.h
+    let wf = w.to_f32(); let hf = h.to_f32()
+    let inv_f = 1.0 / cam.focal
+    std.tasks.par_for_chunks_mut<V>(mut buf.hdr, w * 8, |band: u64, mut part: [V]| {
+        let y0 = band * 8
+        let rows = part.len() / w
+        for ry in 0u64..rows {
+            let y = y0 + ry
+            let py = (hf * 0.5 - y.to_f32()) * inv_f
+            let row_off = ry * w
+            for x in 0u64..w {
+                let px = (x.to_f32() - wf * 0.5) * inv_f
+                let dir = v_unit(v_add(cam.fwd, v_add(v_mul(cam.right, px), v_mul(cam.up, py))))
+                let col = v_zero()
+                if dir.z < -0.002 && cam.eye.z > floor_z {
+                    let t = (floor_z - cam.eye.z) / dir.z
+                    if t > 0.0 && t < 35.0 {
+                        let hp = v_add(cam.eye, v_mul(dir, t))
+                        let dist2 = (hp.x - shadow_center.x) * (hp.x - shadow_center.x) +
+                                    (hp.y - shadow_center.y) * (hp.y - shadow_center.y)
+                        let fade = 1.0 / (1.0 + dist2 * 0.055)
+                        // Subtle studio floor tile / measuring grid (0.5m pitch)
+                        let gx = fabsf(hp.x * 2.0 - floorf(hp.x * 2.0 + 0.5))
+                        let gy = fabsf(hp.y * 2.0 - floorf(hp.y * 2.0 + 0.5))
+                        let line = if gx < 0.014 || gy < 0.014 { 0.045 } else { 0.0 }
+                        // Soft contact shadow directly under garment
+                        let sh = 1.0 - 0.52 * expf(-dist2 / hi(0.05, shadow_r * shadow_r))
+                        let base_r = (0.145 + 0.135 * fade - line) * sh
+                        let base_g = (0.155 + 0.140 * fade - line) * sh
+                        let base_b = (0.180 + 0.150 * fade - line) * sh
+                        // Horizon blend into studio backdrop
+                        let hmix = sat((t - 4.0) / 14.0)
+                        col = v_mix(v3(base_r, base_g, base_b), v3(0.095, 0.112, 0.145), hmix)
+                    } else {
+                        col = v3(0.095, 0.112, 0.145)
+                    }
+                } else {
+                    // Warm-neutral dark atelier cyclorama gradient with subtle key glow
+                    let gy = sat(dir.z * 0.9 + 0.35)
+                    let key_glow = hi(0.0, v_dot(dir, v_unit(v3(0.55, -0.45, 0.65))))
+                    let g2 = key_glow * key_glow * 0.06
+                    col = v3(
+                        lerp1(0.095, 0.048, gy) + g2 * 1.1,
+                        lerp1(0.112, 0.058, gy) + g2 * 1.0,
+                        lerp1(0.145, 0.082, gy) + g2 * 0.95
+                    )
+                }
+                part[row_off + x] = col
+            }
+        }
+    })
+}
+
+// Physically-based woven textile BRDF + micro-weave bump
+@inline(always)
+priv fn shade_fabric(
+    pos: V, n_in: V, view_dir: V, u: f32, v: f32,
+    mat: FabricMat, base_col: V, is_cut_edge: f32
+) -> (V, f32) {
+    let n = n_in
+    let ndotv0 = v_dot(n, view_dir)
+    if ndotv0 < 0.0 { n = v_neg(n); ndotv0 = -ndotv0 }
+    let ndotv = hi(0.001, ndotv0)
+
+    // Procedural textile weave micro-structure in pattern UV space
+    let sc = mat.weave_scale
+    let warp_s = sinf(u * sc * TAU)
+    let weft_s = sinf(v * sc * TAU)
+    let weave_mod = 1.0f32
+    let alpha = mat.opacity
+    let sheen_boost = 0.0f32
+
+    if mat.weave_kind == 1 {
+        // Sheer open-weave gauze / chiffon: fine visible mesh holes + translucent edges
+        let mesh = 0.5 + 0.25 * warp_s + 0.25 * weft_s
+        weave_mod = 0.88 + 0.20 * mesh
+        alpha = clamp(mat.opacity + 0.26 * (1.0 - ndotv) + 0.10 * mesh, 0.35, 0.94)
+    } else if mat.weave_kind == 2 {
+        // Satin silk: anisotropic sheen bands along warp threads
+        let aniso = sinf((u * 1.8 + v * 0.35) * sc * 0.5 * TAU)
+        weave_mod = 0.96 + 0.06 * aniso
+        sheen_boost = 0.28 * (0.5 + 0.5 * warp_s)
+    } else if mat.weave_kind == 3 {
+        // Indigo diagonal twill denim (2/1 twill rib + white weft flecks)
+        let twill = sinf((u * 2.0 + v * 1.0) * sc * TAU)
+        let fleck = sinf((u * 0.7 - v * 1.3) * sc * 1.4 * TAU)
+        weave_mod = 0.88 + 0.16 * twill + 0.05 * fleck
+    } else if mat.weave_kind == 4 {
+        // Heavy felted winter wool: coarse heather grain
+        let grain = sinf(u * sc * TAU) * cosf(v * sc * 1.15 * TAU)
+        weave_mod = 0.90 + 0.12 * grain
+    } else if mat.weave_kind == 5 {
+        // Quilted diamond stitching (quilt / comforter): pillowed diamond puff shading
+        let d1 = sinf((u + v) * sc * PI)
+        let d2 = sinf((u - v) * sc * PI)
+        let puff = fabsf(d1 * d2)
+        let stitch = if puff < 0.08 { 0.78 } else { 0.94 + 0.12 * sqrtf(puff) }
+        weave_mod = stitch
+    } else {
+        // Plain weave cotton / linen slub
+        let plain = warp_s * weft_s
+        let slub = sinf(v * sc * 0.17 * TAU) * 0.05
+        weave_mod = 0.94 + 0.08 * plain + slub
+    }
+
+    // Convert sRGB material color to linear light space before PBR shading
+    let lin_base = v3(powf(sat(base_col.x), 2.2), powf(sat(base_col.y), 2.2), powf(sat(base_col.z), 2.2))
+    let albedo = v_mul(lin_base, weave_mod)
+    if is_cut_edge > 0.5 {
+        albedo = v_mix(albedo, v3(0.85, 0.68, 0.44), 0.38)
+    }
+
+    // Studio 3-point lighting: crisp sculptural warm key, soft cool fill, rim backlight
+    let key_dir = v_unit(v3(0.62, -0.52, 0.58))
+    let fill_dir = v_unit(v3(-0.72, -0.35, 0.58))
+    let rim_dir = v_unit(v3(-0.25, 0.82, 0.50))
+
+    let ndl_key = v_dot(n, key_dir)
+    let key_wrap = sat((ndl_key + 0.14) / 1.14)
+    let key_back = if mat.opacity < 0.95 { sat(-ndl_key) * 0.42 } else { sat(-ndl_key) * 0.06 }
+    let ndl_fill = sat((v_dot(n, fill_dir) + 0.18) / 1.18)
+    let ndl_rim = sat(v_dot(n, rim_dir))
+
+    // Specular / satin highlight + Charlie grazing cloth sheen
+    let h_key = v_unit(v_add(key_dir, view_dir))
+    let ndh = hi(0.0, v_dot(n, h_key))
+    let rough = clamp(mat.roughness, 0.18, 0.98)
+    let spec_pow = lerp1(52.0, 6.0, rough)
+    let spec = powf(ndh, spec_pow) * (1.0 - rough * 0.72) * (0.42 + mat.sheen * 0.75 + sheen_boost)
+
+    let fresnel = powf(1.0 - ndotv, 3.0)
+    let sheen_term = fresnel * (mat.sheen * 0.58 + sheen_boost * 0.35) * (0.35 + 0.65 * key_wrap)
+    let rim_term = fresnel * (0.24 + 0.58 * ndl_rim) * (0.35 + 0.65 * mat.sheen)
+
+    // Subtle height AO near floor (z ~ 0)
+    let ao = clamp(0.68 + 0.32 * sat(pos.z * 1.4), 0.68, 1.0)
+
+    let diff_light = v_add(
+        v_add(v_mul(v3(1.32, 1.24, 1.10), key_wrap * 1.04 + key_back),
+              v_mul(v3(0.40, 0.50, 0.68), ndl_fill * 0.38)),
+        v_mul(v3(0.14, 0.16, 0.21), ao)
+    )
+    let sheen_col = v_mix(albedo, v3(1.0, 0.96, 0.90), 0.55)
+    let lit = v_add(
+        v3(albedo.x * diff_light.x, albedo.y * diff_light.y, albedo.z * diff_light.z),
+        v_add(
+            v_mul(sheen_col, spec * 0.72 + sheen_term),
+            v_mul(v3(0.88, 0.93, 1.04), rim_term * 0.48)
+        )
+    )
+    (lit, alpha)
+}
+
+// Rasterize a single triangle with perspective-correct depth + PBR fabric shading
+fn rasterize_fabric_tri(
+    mut buf: RenderBuffer, cam: RenderCam,
+    p0: V, p1: V, p2: V, n0: V, n1: V, n2: V,
+    u0: f32, v0: f32, u1: f32, v1: f32, u2: f32, v2: f32,
+    mat: FabricMat, base_col: V, is_cut: f32
+) {
+    let (x0, y0, z0) = project_pt(cam, p0)
+    let (x1, y1, z1) = project_pt(cam, p1)
+    let (x2, y2, z2) = project_pt(cam, p2)
+    if z0 <= 0.04 || z1 <= 0.04 || z2 <= 0.04 { return }
+
+    let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if fabsf(area) < 0.001 { return }
+    let inv_area = 1.0 / area
+
+    let wf = buf.w.to_f32(); let hf = buf.h.to_f32()
+    let min_x = clamp(floorf(lo(x0, lo(x1, x2))), 0.0, wf - 1.0).to_u64()
+    let max_x = clamp(ceilf(hi(x0, hi(x1, x2))), 0.0, wf - 1.0).to_u64()
+    let min_y = clamp(floorf(lo(y0, lo(y1, y2))), 0.0, hf - 1.0).to_u64()
+    let max_y = clamp(ceilf(hi(y0, hi(y1, y2))), 0.0, hf - 1.0).to_u64()
+    if min_x > max_x || min_y > max_y { return }
+
+    let iz0 = 1.0 / z0; let iz1 = 1.0 / z1; let iz2 = 1.0 / z2
+    let w_stride = buf.w
+    for y in min_y..(max_y + 1) {
+        let py = y.to_f32() + 0.5
+        let row = y * w_stride
+        for x in min_x..(max_x + 1) {
+            let px = x.to_f32() + 0.5
+            let w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) * inv_area
+            let w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 < -0.0005 || w1 < -0.0005 || w2 < -0.0005 { continue }
+            let inv_z = w0 * iz0 + w1 * iz1 + w2 * iz2
+            if inv_z <= 0.0 { continue }
+            let z = 1.0 / inv_z
+            let idx = row + x
+            if z >= buf.zbuf[idx] { continue }
+
+            let bw0 = (w0 * iz0) * z
+            let bw1 = (w1 * iz1) * z
+            let bw2 = (w2 * iz2) * z
+            let wp = v_add(v_add(v_mul(p0, bw0), v_mul(p1, bw1)), v_mul(p2, bw2))
+            let wn = v_unit(v_add(v_add(v_mul(n0, bw0), v_mul(n1, bw1)), v_mul(n2, bw2)))
+            let uu = u0 * bw0 + u1 * bw1 + u2 * bw2
+            let vv = v0 * bw0 + v1 * bw1 + v2 * bw2
+            let vdir = v_unit(v_sub(cam.eye, wp))
+            let (col, alpha) = shade_fabric(wp, wn, vdir, uu, vv, mat, base_col, is_cut)
+            if alpha >= 0.99 {
+                buf.zbuf.items.set(idx, z)
+                buf.hdr.items.set(idx, col)
+            } else {
+                // Translucent sheer fabric (gauze): blend over existing background/inner layer
+                let prev = buf.hdr[idx]
+                buf.hdr.items.set(idx, v_mix(prev, col, alpha))
+                buf.zbuf.items.set(idx, z + 0.002)
+            }
+        }
+    }
+}
+
+// Rasterize a matte studio mannequin capsule (torso/limbs/hand/bamboo rod)
+fn rasterize_capsule(mut buf: RenderBuffer, cam: RenderCam, cap: Capsule, col: V) {
+    let segs = 12u64
+    let ab = v_sub(cap.b, cap.a)
+    let len = v_len_exact(ab)
+    let ax = if len > 1.0e-5 { v_mul(ab, 1.0 / len) } else { v3(0.0, 0.0, 1.0) }
+    let ref_v = if fabsf(ax.z) < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }
+    let t1 = v_unit(v_cross(ax, ref_v))
+    let t2 = v_cross(ax, t1)
+    let dummy_mat = FabricMat { roughness: 0.65, sheen: 0.08, opacity: 1.0, weave_scale: 1.0, weave_kind: 0 }
+
+    // 4-ring tapered capsule (hemisphere bottom, shaft, hemisphere top)
+    let rings_t: [f32; 5] = [-1.0, 0.0, 0.5, 1.0, 2.0]
+    let prev_pts = Vec.filled(segs, v_zero())
+    let prev_nrm = Vec.filled(segs, v_zero())
+    let cur_pts = Vec.filled(segs, v_zero())
+    let cur_nrm = Vec.filled(segs, v_zero())
+
+    for r_i in 0u64..5u64 {
+        let rt = rings_t[r_i]
+        let centre = if rt < 0.0 { v_sub(cap.a, v_mul(ax, cap.ra * 0.82)) }
+                     else if rt > 1.0 { v_add(cap.b, v_mul(ax, cap.rb * 0.82)) }
+                     else { v_mix(cap.a, cap.b, rt) }
+        let rad = if rt < 0.0 { cap.ra * 0.45 }
+                  else if rt > 1.0 { cap.rb * 0.45 }
+                  else { lerp1(cap.ra, cap.rb, rt) }
+        let nz = if rt < 0.0 { -0.75 } else if rt > 1.0 { 0.75 } else { 0.0 }
+        for s in 0u64..segs {
+            let ang = TAU * s.to_f32() / segs.to_f32()
+            let ca = cosf(ang); let sa = sinf(ang)
+            let radial = v_add(v_mul(t1, ca), v_mul(t2, sa))
+            let nrm = v_unit(v_add(radial, v_mul(ax, nz)))
+            cur_pts.items.set(s, v_add(centre, v_mul(radial, rad)))
+            cur_nrm.items.set(s, nrm)
+        }
+        if r_i > 0 {
+            for s in 0u64..segs {
+                let s1 = (s + 1) % segs
+                rasterize_fabric_tri(mut buf, cam, prev_pts[s], cur_pts[s], cur_pts[s1], prev_nrm[s], cur_nrm[s], cur_nrm[s1], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, dummy_mat, col, 0.0)
+                rasterize_fabric_tri(mut buf, cam, prev_pts[s], cur_pts[s1], prev_pts[s1], prev_nrm[s], cur_nrm[s1], prev_nrm[s1], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, dummy_mat, col, 0.0)
+            }
+        }
+        for s in 0u64..segs { prev_pts.items.set(s, cur_pts[s]); prev_nrm.items.set(s, cur_nrm[s]) }
+    }
+}
+
+fn rasterize_box(mut buf: RenderBuffer, cam: RenderCam, b: SolidBox) {
+    if !b.active { return }
+    let x0 = b.min_p.x; let y0 = b.min_p.y; let z0 = b.min_p.z
+    let x1 = b.max_p.x; let y1 = b.max_p.y; let z1 = b.max_p.z
+    let c0 = v3(x0, y0, z0); let c1 = v3(x1, y0, z0); let c2 = v3(x1, y1, z0); let c3 = v3(x0, y1, z0)
+    let c4 = v3(x0, y0, z1); let c5 = v3(x1, y0, z1); let c6 = v3(x1, y1, z1); let c7 = v3(x0, y1, z1)
+    let dm = FabricMat { roughness: 0.85, sheen: 0.06, opacity: 1.0, weave_scale: 10.0, weave_kind: 0 }
+    // Top (+Z)
+    let nz = v3(0.0, 0.0, 1.0)
+    rasterize_fabric_tri(mut buf, cam, c4, c5, c6, nz, nz, nz, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, dm, b.color, 0.0)
+    rasterize_fabric_tri(mut buf, cam, c4, c6, c7, nz, nz, nz, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, dm, b.color, 0.0)
+    // Front (-Y)
+    let nfy = v3(0.0, -1.0, 0.0)
+    rasterize_fabric_tri(mut buf, cam, c0, c1, c5, nfy, nfy, nfy, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, dm, v_mul(b.color, 0.92), 0.0)
+    rasterize_fabric_tri(mut buf, cam, c0, c5, c4, nfy, nfy, nfy, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, dm, v_mul(b.color, 0.92), 0.0)
+    // Back (+Y)
+    let nby = v3(0.0, 1.0, 0.0)
+    rasterize_fabric_tri(mut buf, cam, c2, c3, c7, nby, nby, nby, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, dm, v_mul(b.color, 0.88), 0.0)
+    rasterize_fabric_tri(mut buf, cam, c2, c7, c6, nby, nby, nby, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, dm, v_mul(b.color, 0.88), 0.0)
+    // Right (+X)
+    let nrx = v3(1.0, 0.0, 0.0)
+    rasterize_fabric_tri(mut buf, cam, c1, c2, c6, nrx, nrx, nrx, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, dm, v_mul(b.color, 0.95), 0.0)
+    rasterize_fabric_tri(mut buf, cam, c1, c6, c5, nrx, nrx, nrx, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, dm, v_mul(b.color, 0.95), 0.0)
+    // Left (-X)
+    let nlx = v3(-1.0, 0.0, 0.0)
+    rasterize_fabric_tri(mut buf, cam, c3, c0, c4, nlx, nlx, nlx, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, dm, v_mul(b.color, 0.90), 0.0)
+    rasterize_fabric_tri(mut buf, cam, c3, c4, c7, nlx, nlx, nlx, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, dm, v_mul(b.color, 0.90), 0.0)
+}
+
+fn rasterize_draw_mesh(mut buf: RenderBuffer, cam: RenderCam, mesh: DrawMesh, offset: V) {
+    for patch in mesh.patches {
+        let mat = fabric_by_id(patch.mat_id)
+        let tri = patch.tri
+        let has_uv = patch.uv.len() >= patch.p.len() * 2
+        let has_col = patch.rgba.len() >= patch.p.len() * 4
+        let k = 0u64
+        while k + 2 < tri.len() {
+            let i0 = tri[k].to_u64(); let i1 = tri[k + 1].to_u64(); let i2 = tri[k + 2].to_u64()
+            let p0 = v_add(patch.p[i0], offset)
+            let p1 = v_add(patch.p[i1], offset)
+            let p2 = v_add(patch.p[i2], offset)
+            let u0 = if has_uv { patch.uv[i0 * 2] } else { 0.0 }
+            let v0 = if has_uv { patch.uv[i0 * 2 + 1] } else { 0.0 }
+            let u1 = if has_uv { patch.uv[i1 * 2] } else { 0.0 }
+            let v1 = if has_uv { patch.uv[i1 * 2 + 1] } else { 0.0 }
+            let u2 = if has_uv { patch.uv[i2 * 2] } else { 0.0 }
+            let v2 = if has_uv { patch.uv[i2 * 2 + 1] } else { 0.0 }
+            let col = if has_col {
+                let r = (patch.rgba[i0 * 4].to_f32() + patch.rgba[i1 * 4].to_f32() + patch.rgba[i2 * 4].to_f32()) * (1.0 / 765.0)
+                let g = (patch.rgba[i0 * 4 + 1].to_f32() + patch.rgba[i1 * 4 + 1].to_f32() + patch.rgba[i2 * 4 + 1].to_f32()) * (1.0 / 765.0)
+                let b = (patch.rgba[i0 * 4 + 2].to_f32() + patch.rgba[i1 * 4 + 2].to_f32() + patch.rgba[i2 * 4 + 2].to_f32()) * (1.0 / 765.0)
+                v3(r, g, b)
+            } else {
+                v3(mat.color_r, mat.color_g, mat.color_b)
+            }
+            rasterize_fabric_tri(
+                mut buf, cam, p0, p1, p2, patch.norm[i0], patch.norm[i1], patch.norm[i2],
+                u0, v0, u1, v1, u2, v2, mat, col, 0.0
+            )
+            k += 3
+        }
+    }
+}
+
+fn rasterize_cut_world(mut buf: RenderBuffer, cam: RenderCam, w: CutWorld) {
+    let n = w.nodes.len()
+    let norms = Vec.filled(n, v_zero())
+    for tr in w.faces {
+        let a = tr.a.to_u64(); let b = tr.b.to_u64(); let c = tr.c.to_u64()
+        let z = v_cross(v_sub(w.nodes[b].p, w.nodes[a].p), v_sub(w.nodes[c].p, w.nodes[a].p))
+        norms.items.set(a, v_add(norms[a], z))
+        norms.items.set(b, v_add(norms[b], z))
+        norms.items.set(c, v_add(norms[c], z))
+    }
+    for i in 0u64..n { norms.items.set(i, v_unit(norms[i])) }
+    let is_border = Vec.filled(n, 0u8)
+    for b_id in w.borders { is_border.items.set(b_id.to_u64(), 1u8) }
+
+    // Render bamboo rod if enabled
+    if w.rod.r > 0.0 {
+        let rc = cap_make(w.rod.x - w.rod.half_len, w.rod.y, w.rod.z, w.rod.r, w.rod.x + w.rod.half_len, w.rod.y, w.rod.z, w.rod.r)
+        rasterize_capsule(mut buf, cam, rc, v3(0.62, 0.50, 0.30))
+    }
+
+    // Top mounting bar for hanging cut sheet
+    let bar = cap_make(-0.82, 0.0, 2.095, 0.016, 0.82, 0.0, 2.095, 0.016)
+    rasterize_capsule(mut buf, cam, bar, v3(0.42, 0.44, 0.48))
+
+    let mat = w.mat
+    let base_col = v3(mat.color_r, mat.color_g, mat.color_b)
+    for tr in w.faces {
+        let a = tr.a.to_u64(); let b = tr.b.to_u64(); let c = tr.c.to_u64()
+        let na = w.nodes[a]; let nb = w.nodes[b]; let nc = w.nodes[c]
+        // Subtle color tint by disconnected island id so cut pieces read clearly!
+        let pid = w.part_id[a]
+        let col = if pid == 0 { base_col }
+                  else if (pid & 1) != 0 { v3(lo(1.0, base_col.x * 1.08), base_col.y * 0.94, base_col.z * 0.90) }
+                  else { v3(base_col.x * 0.92, lo(1.0, base_col.y * 1.04), lo(1.0, base_col.z * 1.08)) }
+        let bflag = if is_border[a] != 0 || is_border[b] != 0 || is_border[c] != 0 { 1.0 } else { 0.0 }
+        rasterize_fabric_tri(
+            mut buf, cam, na.p, nb.p, nc.p, norms[a], norms[b], norms[c],
+            na.u.to_f32(), na.w.to_f32(), nb.u.to_f32(), nb.w.to_f32(), nc.u.to_f32(), nc.w.to_f32(),
+            mat, col, bflag
+        )
+    }
+}
+
+// ACES filmic tone map + sRGB gamma -> packed 0x00RRGGBB in parallel across CPU cores
+@inline(always)
+priv fn aces_tonemap(x: f32) -> f32 {
+    let v = hi(0.0, x * 1.08)
+    sat((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14))
+}
+
+@inline(always)
+priv fn lin_to_srgb_u8(x: f32) -> u32 {
+    let s = powf(aces_tonemap(x), 1.0 / 2.2)
+    clamp(s * 255.0 + 0.5, 0.0, 255.0).to_u32()
+}
+
+fn render_tonemap_parallel(mut buf: RenderBuffer) needs { std.tasks.Tasks } {
+    let w = buf.w
+    let hdr = buf.hdr
+    std.tasks.par_for_chunks_mut<u32>(mut buf.pixels, w * 8, |band: u64, mut dst: [u32]| {
+        let base = band * w * 8
+        for i in 0u64..dst.len() {
+            let c = hdr[base + i]
+            let r = lin_to_srgb_u8(c.x)
+            let g = lin_to_srgb_u8(c.y)
+            let b = lin_to_srgb_u8(c.z)
+            dst[i] = (r << 16) | (g << 8) | b
+        }
+    })
+}
+
+// Draw a thin crisp UI line in pixel buffer (for cut stroke feedback & sleep indicator)
+fn draw_overlay_line(mut pixels: [u32], w: u64, h: u64, x0: i32, y0: i32, x1: i32, y1: i32, col: u32) {
+    let dx = if x1 > x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 > y0 { y1 - y0 } else { y0 - y1 }
+    let steps = if dx > dy { dx } else { dy }
+    if steps == 0 { return }
+    for s in 0i32..(steps + 1) {
+        let t = s.to_f32() / steps.to_f32()
+        let x = (x0.to_f32() + (x1 - x0).to_f32() * t).to_i32()
+        let y = (y0.to_f32() + (y1 - y0).to_f32() * t).to_i32()
+        if x >= 1 && x + 1 < w.to_i32() && y >= 1 && y + 1 < h.to_i32() {
+            let xu = x.to_u64(); let yu = y.to_u64()
+            pixels[yu * w + xu] = col
+            pixels[yu * w + xu + 1] = col
+            pixels[(yu + 1) * w + xu] = col
+        }
+    }
+}

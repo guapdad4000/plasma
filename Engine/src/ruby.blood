@@ -1,0 +1,140 @@
+namespace plasma
+
+// Lab 01 materials.hpp. Pores, folds and freckles sample object space.
+struct RubyScene {
+    mesh: Mesh, coat: RubyCoat, studio: Studio, span: f32, angle: f32,
+    macro_look: bool, front: bool, smooth_skin: bool, color: V, rough_delta: f32
+}
+
+fn ruby_material(scene: RubyScene, v: Vertex, kind: u32) -> Finish {
+    if kind == ACCENT {
+        if scene.macro_look {
+            return Finish { base:vec(0.51,0.21,0.035), tint:vec(1.0,0.82,0.54), rough:0.37,
+                            gloss:0.42, wrap:0.32 }
+        }
+        return Finish { base:vec(0.38,0.118,0.021), tint:vec(1.0,0.72,0.42), rough:0.36,
+                        gloss:0.38, wrap:0.28 }
+    }
+    if scene.macro_look {
+        let pores = field(scale(v.local,232.0))
+        let folds = field(scale(v.local,32.0))
+        let freckles = 0.95+0.137*pores.value+0.19*folds.value
+        let rough = 0.174+0.042*pores.value+0.029*folds.value
+        let color = scale(vec(0.395,0.00055,0.0031),freckles)
+        let bump = add(scale(pores.grad,0.047),scale(folds.grad,0.017))
+        return Finish { base:mul(color,scene.color), bump, tint:vec(1.0,0.81,0.74),
+                        rough:hi(0.01,rough+scene.rough_delta), gloss:0.86, wrap:0.235, diffuse_back:0.024 }
+    }
+    let base = vec(0.528,0.000768,0.002688)
+    let bump = V {}
+    let rough: f32 = 0.31
+    if !scene.smooth_skin {
+        let skin = field(scale(v.local,165.0))
+        let speckle = 0.96+0.085*skin.value+0.114*noise(scale(v.local,31.0))
+        base = scale(vec(0.55,0.0008,0.0028),speckle)
+        bump = add(scale(skin.grad,0.085),scale(field(scale(v.local,38.0)).grad,0.019))
+        rough += 0.065*skin.value
+    }
+    Finish { base:mul(base,scene.color), bump, tint:vec(1.0,0.84,0.82),
+             rough:hi(0.01,rough+scene.rough_delta), gloss:0.52, wrap:0.17, diffuse_back:0.055 }
+}
+
+fn ruby_veil(v: Vertex, ray: Ray, color: V) -> V {
+    let h = unit(vec(-0.48,0.94,0.23))
+    let grazing = p5(1.0-0.84*sat(absf(dot(v.n,ray.d))))
+    let key = sat(dot(v.n,h)*0.71+0.32)
+    let grain = ease(0.015,0.74,noise(scale(v.local,315.0)))
+    let veil = (0.020+1.35*grazing)*grain*key*ease(-0.51,0.72,v.p.y)
+    let tint = mix(vec(0.68,0.46,0.74),splat(1.0),ease(-0.51,0.47,v.p.y))
+    add(mul(color,tint),scale(vec(1.0,0.82,0.79),veil))
+}
+
+impl Shader for RubyScene {
+    fn shade(scene: RubyScene, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let pitch = scene.span/size.to_f32()
+        let half = size.to_f32()*0.5
+        let x = (i.to_f32()+at(s,0)-half)*pitch
+        let y = (half-j.to_f32()-at(s,1))*pitch
+        let ray = Ray { o:vec(x,y,5.0), d:V { z:-1.0 } }
+        let hit = trace(scene.mesh,ray,VISIBLE,1.0e15,false)
+        let color = vec(1.56,1.18,1.01)
+        if hit.id >= 0 {
+            let v = sample(scene.mesh,hit)
+            let kind = scene.mesh.faces[hit.id.to_u64()].kind
+            color = illuminate(scene.mesh,scene.studio,v,kind,ray,s,ruby_material(scene,v,kind))
+            if scene.macro_look && kind == GEL { color = ruby_veil(v,ray,color) }
+        }
+        if scene.coat.nodes.len() > 0 {
+            return ruby_velvet(scene.coat,scene.mesh,scene.angle,ray,hit.t,color)
+        }
+        color
+    }
+}
+
+fn ruby_panel(mut studio: Studio, p: V, w: f32, h: f32, flux: f32, spec: f32, tilt: f32)
+    fails { std.Malformed } {
+    let .Some(box) = softbox(p,V {},splat(1.0),w,h,flux,spec,tilt)
+        else { fail std.Malformed { at:2 } }
+    studio.lights.push(move box)
+}
+
+// Repose only the body. Its immutable local coordinates and normals keep
+// repeated turns independent of rounding in preceding frames.
+fn ruby_rotate(mut scene: RubyScene, yaw: f32) fails { std.Malformed } {
+    if !yaw.is_finite() { fail std.Malformed { at:3 } }
+    let angle = rad(yaw)
+    scene.angle = angle
+    for v in mut scene.mesh.points {
+        v.p = turn(v.local,angle)
+        v.n = turn(v.attr,angle)
+    }
+    if !build(mut scene.mesh) { fail std.Malformed { at:4 } }
+}
+
+priv fn ruby_studio(macro_look: bool, front: bool, light: f32) -> Studio fails { std.Malformed } {
+    if !light.is_finite() { fail std.Malformed { at:1 } }
+    let studio = studio_new()
+    studio.ambient = vec(0.048,0.018,0.024)
+    if macro_look {
+        studio.ambient = vec(0.012,0.012,0.024)
+        ruby_panel(mut studio,vec(-1.53,3.31,1.61),2.37,2.41,40.0,0.85,0.18)?
+        ruby_panel(mut studio,vec(0.9,3.1,-1.7),2.1,1.5,23.0,0.53,0.0)?
+    } else if front {
+        ruby_panel(mut studio,vec(0.0,0.1,3.8),4.0,4.0,31.0,0.60,0.0)?
+    } else {
+        ruby_panel(mut studio,vec(-2.0,3.2,1.88),3.0,2.0,35.0,0.68,0.0)?
+        ruby_panel(mut studio,vec(1.7,3.0,-1.45),2.6,1.0,23.0,0.63,0.0)?
+    }
+    rotate_panels(mut studio,light)
+    studio
+}
+
+// Absolute panel rotation avoids drift on long light sweeps.
+fn ruby_reframe(mut scene: RubyScene, ctl: Controls) fails { std.Malformed } {
+    let studio = ruby_studio(scene.macro_look,scene.front,ctl.light)?
+    std.mem.swap(mut scene.studio,mut studio)
+    if scene.angle != rad(ctl.yaw) { ruby_rotate(mut scene,ctl.yaw)? }
+}
+
+fn ruby_scene(name: str, ctl: Controls) -> RubyScene fails { std.Malformed } {
+    let macro_look = name == "macro" || name == "velvet"
+    if !(macro_look || name == "ruby" || name == "smooth" || name == "front") ||
+       !(ctl.scale > 0.0 && ctl.scale.is_finite() && ctl.light.is_finite()) {
+        fail std.Malformed { at:1 }
+    }
+    let studio = ruby_studio(macro_look,name == "front",ctl.light)?
+    let mesh = ruby_mesh()
+    let coat = if name == "velvet" { ruby_coat(mesh) } else { ruby_empty_coat() }
+    let span: f32 = if ctl.macro_view { 1.12 } else { 2.24 }
+    let scene = RubyScene { mesh:move mesh, coat:move coat, studio:move studio, span:span/ctl.scale,
+                            angle:0.0, macro_look, front:name == "front", smooth_skin:name == "smooth",
+                            color:vec(ctl.red,ctl.green,ctl.blue), rough_delta:ctl.rough-0.19 }
+    ruby_rotate(mut scene,ctl.yaw)?
+    scene
+}
+
+fn ruby_frame(name: str, opt: RenderOptions, ctl: Controls) -> Encoded
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let scene = ruby_scene(name,ctl)?
+    integrate_ppm(scene,opt)?
+}

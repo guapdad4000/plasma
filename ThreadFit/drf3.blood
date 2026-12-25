@@ -1,0 +1,1588 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// Bit-Exact ThreadFit DRF3 (Fabric.bytes) & MSH1 (Fabric.mesh.bytes) Codec
+// + Render Adapter (Draw / Patch / ReducedPatch LOD) & Procedural Garment Builders
+// =============================================================================
+
+const DRF3_MAGIC: u32 = 0x33465244
+const MSH1_MAGIC: u32 = 0x3148534d
+
+@derive(Copy)
+struct Params {
+    rho: f32 = 0.115,
+    air: f32 = 0.29,
+    tangent: f32 = 0.05,
+    lee: f32 = 1.0,
+    k: f32 = 16.0,
+    damping: f32 = 5.8,
+    radius: f32 = 0.35,
+    mobility: f32 = 1.0,
+    invm: f32 = 1.0,
+    cover: f32 = 1.0,
+    mu: f32 = 0.16,
+    preload: f32 = 1.0
+}
+
+@derive(Copy)
+struct EdgeSpec {
+    i: i32 = 0,
+    j: i32 = 0,
+    compliance: f32 = 0.0
+}
+
+@derive(Copy)
+struct Rim {
+    l: i32 = 0,
+    r: i32 = 0,
+    u: i32 = 0,
+    d: i32 = 0
+}
+
+@derive(Copy)
+struct Plane {
+    normal: V = V {},
+    gap: f32 = 1.0
+}
+
+@derive(Copy)
+struct Sample {
+    i0: i32 = 0, i1: i32 = 0, i2: i32 = 0, i3: i32 = 0,
+    w0: f32 = 1.0, w1: f32 = 0.0, w2: f32 = 0.0, w3: f32 = 0.0
+}
+
+@inline(always)
+fn sample_gather(pts: [V], q: Sample) -> V {
+    let a = v_add(v_mul(pts[q.i0.to_u64()], q.w0), v_mul(pts[q.i1.to_u64()], q.w1))
+    let b = v_add(v_mul(pts[q.i2.to_u64()], q.w2), v_mul(pts[q.i3.to_u64()], q.w3))
+    v_add(a, b)
+}
+
+@derive(Copy)
+struct Support {
+    i: i32 = -1,
+    w: f32 = 0.0
+}
+
+@derive(Copy)
+struct Wall {
+    vertex: i32 = 0,
+    support: i32 = -1,
+    n: V = V {},
+    gap: f32 = 0.0
+}
+
+@derive(Copy)
+struct Inlet {
+    plus: i32 = 0,
+    minus: i32 = 0,
+    stride_plus: i32 = 1,
+    stride_minus: i32 = 1,
+    columns: i32 = 2,
+    porosity: f32 = 0.0,
+    discharge: f32 = 0.0,
+    multiplier: f32 = 0.0
+}
+
+@derive(Copy)
+struct Zones {
+    start: i32 = 0,
+    end: i32 = 0,
+    gauss_v: f32 = 0.0,
+    gauss_u: f32 = 0.0
+}
+
+@derive(Copy)
+struct Shape {
+    n: i32 = 0,
+    ne: i32 = 0,
+    m: i32 = 0,
+    extras: i32 = 0,
+    contacts: i32 = 0,
+    vents: i32 = 0,
+    slits: i32 = 0,
+    smooths: i32 = 0,
+    inner: i32 = -1,
+    passes: i32 = 6,
+    flags: i32 = 0,
+    id: i32 = 0,
+    max_acc: f32 = 95.0,
+    clearance: f32 = 0.004,
+    normal_scale: f32 = 1.0,
+    edge_scale: f32 = 1.0
+}
+
+struct StripData {
+    rows: i32 = 0,
+    cols: i32 = 0,
+    axis: i32 = 1,
+    outward: f32 = 1.0,
+    front_share: f32 = 0.5,
+    front: Vec<i32> = [],
+    back: Vec<i32> = [],
+    falloff: Vec<f32> = [],
+    limit: Vec<f32> = []
+}
+
+@derive(Copy)
+struct Carrier {
+    a: i32 = 0,
+    b: i32 = 0,
+    t: f32 = 0.0
+}
+
+@derive(Copy)
+struct ReturnBand {
+    first: i32 = 0,
+    rows: i32 = 0,
+    folds: i32 = 0,
+    period: i32 = 0,
+    start: i32 = 0,
+    end: i32 = 0,
+    shoulder: i32 = 0,
+    couple: f32 = 0.0,
+    blend: f32 = 0.0
+}
+
+@derive(Copy)
+struct RibbonPair {
+    a: i32 = 0,
+    b: i32 = 0,
+    na: i32 = 0,
+    nb: i32 = 0,
+    wa: i32 = 0,
+    wb: i32 = 0,
+    clearance: f32 = 0.004,
+    depth: f32 = 0.02
+}
+
+@derive(Copy)
+struct FadeSpec {
+    offset: i32 = 0,
+    rows: i32 = 0,
+    cols: i32 = 0,
+    passes: i32 = 1
+}
+
+struct FoldRangeData {
+    rows: i32 = 0,
+    cols: i32 = 0,
+    min_span: f32 = 0.0,
+    ids: Vec<i32> = []
+}
+
+@derive(Copy)
+struct SelfConfig {
+    spacing: f32 = 0.0,
+    margin: f32 = 0.0,
+    mu: f32 = 0.0,
+    relax: f32 = 0.0
+}
+
+@derive(Copy)
+struct StretchPair {
+    i: i32 = 0,
+    j: i32 = 0
+}
+
+struct StretchSpec {
+    enabled: bool = false,
+    cycles: i32 = 4,
+    percent: f32 = 0.047,
+    allowance: f32 = 0.000035,
+    pairs: Vec<StretchPair> = []
+}
+
+struct DrfLayer {
+    shape: Shape = Shape {},
+    rest: Vec<V> = [],
+    props: Vec<Params> = [],
+    edges: Vec<EdgeSpec> = [],
+    rim: Vec<Rim> = [],
+    planes: Vec<Plane> = [],
+    driver: Vec<i32> = [],
+    supports: Vec<Support> = [],
+    bind: Vec<V> = [],
+    skin: Vec<Sample> = [],
+    extra: Vec<Sample> = [],
+    walls: Vec<Wall> = [],
+    ports: Vec<Inlet> = [],
+    areas: Vec<Zones> = [],
+    slits: Vec<StripData> = [],
+    has_range: bool = false,
+    range: Vec<f32> = [],
+    has_band: bool = false,
+    band: ReturnBand = ReturnBand {},
+    carriers: Vec<Carrier> = [],
+    has_ribbons: bool = false,
+    ribbons: RibbonPair = RibbonPair {},
+    has_corridor: bool = false,
+    corridor_layer: i32 = -1,
+    corridor_lips: Vec<i32> = [],
+    fades: Vec<FadeSpec> = [],
+    spans: Vec<FoldRangeData> = [],
+    has_self: bool = false,
+    self_cfg: SelfConfig = SelfConfig {},
+    stretch: StretchSpec = StretchSpec {}
+}
+
+struct DrfProfile {
+    layers: Vec<DrfLayer> = []
+}
+
+// =============================================================================
+// Binary Little-Endian Reader & Writer Helpers
+// =============================================================================
+
+@derive(Copy)
+struct BinCursor {
+    pos: u64 = 0
+}
+
+priv fn read_u32(data: [u8], mut cur: BinCursor) -> u32 fails { std.Malformed } {
+    if cur.pos + 4 > data.len() { fail std.Malformed { at: cur.pos } }
+    let v = std.bytes.load_u32_le(data, cur.pos)
+    cur.pos += 4
+    v
+}
+
+priv fn read_i32(data: [u8], mut cur: BinCursor) -> i32 fails { std.Malformed } {
+    read_u32(data, mut cur)?.to_i32()
+}
+
+priv fn read_f32(data: [u8], mut cur: BinCursor) -> f32 fails { std.Malformed } {
+    std.f32.from_bits(read_u32(data, mut cur)?)
+}
+
+priv fn read_v3(data: [u8], mut cur: BinCursor) -> V fails { std.Malformed } {
+    let x = read_f32(data, mut cur)?
+    let y = read_f32(data, mut cur)?
+    let z = read_f32(data, mut cur)?
+    V { x, y, z }
+}
+
+priv fn push_i32(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.to_u32())
+}
+
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+priv fn push_v3(mut out: std.bytes.Bytes, v: V) {
+    push_f32(mut out, v.x); push_f32(mut out, v.y); push_f32(mut out, v.z)
+}
+
+priv fn samples_valid(s: [Sample], count: i32) -> bool {
+    for q in s {
+        if q.i0 < 0 || q.i0 >= count || q.i1 < 0 || q.i1 >= count ||
+           q.i2 < 0 || q.i2 >= count || q.i3 < 0 || q.i3 >= count { return false }
+        if !(q.w0 >= -1.0e-4 && q.w0 <= 1.0001 &&
+             q.w1 >= -1.0e-4 && q.w1 <= 1.0001 &&
+             q.w2 >= -1.0e-4 && q.w2 <= 1.0001 &&
+             q.w3 >= -1.0e-4 && q.w3 <= 1.0001) { return false }
+    }
+    true
+}
+
+fn band_valid(b: ReturnBand, n: i32) -> bool {
+    b.first >= 0 && b.rows > 0 && b.rows <= n && b.folds > 2 && b.folds <= n &&
+    b.period > 3 && b.period <= n && b.start <= b.end && b.start >= -b.period && b.end < b.period &&
+    b.shoulder >= 0 && 2 * b.shoulder < b.period &&
+    b.first.to_i64() + b.rows.to_i64() * b.folds.to_i64() * b.period.to_i64() <= n.to_i64() &&
+    b.couple >= 0.0 && b.couple <= 1.0 && b.blend >= 0.0 && b.blend < 0.5
+}
+
+fn ribbon_valid(rb: RibbonPair, n: i32) -> bool {
+    rb.a >= 0 && rb.b >= 0 && rb.na > 2 && rb.nb > 2 && rb.na <= 2048 && rb.nb <= 2048 &&
+    rb.wa >= 2 && rb.wb >= 2 &&
+    rb.a.to_i64() + rb.wa.to_i64() * rb.na.to_i64() <= n.to_i64() &&
+    rb.b.to_i64() + rb.wb.to_i64() * rb.nb.to_i64() <= n.to_i64() &&
+    rb.clearance > 0.0 && rb.depth > 0.0
+}
+
+fn self_cfg_valid(c: SelfConfig) -> bool {
+    c.spacing >= 0.0005 && c.spacing <= 0.25 && c.margin >= 0.001 && c.margin <= 0.2 &&
+    c.mu >= 0.0 && c.mu <= 2.0 && c.relax > 0.0 && c.relax <= 1.0
+}
+
+fn strip_valid(s: StripData, n: i32) -> bool {
+    if s.rows < 2 || s.cols < 2 || s.axis < 1 || s.axis >= s.cols || s.rows > 100000 || s.cols > 1024 { return false }
+    if !(s.front_share >= 0.0 && s.front_share <= 1.0) || !(s.outward == 1.0 || s.outward == -1.0) { return false }
+    let total = (s.rows * s.cols).to_u64()
+    if s.front.len() != total || s.back.len() != total || s.falloff.len() != total || s.limit.len() != (s.rows * 2).to_u64() {
+        return false
+    }
+    for i in 0u64..total {
+        if s.front[i] < 0 || s.front[i] >= n || s.back[i] < 0 || s.back[i] >= n ||
+           !(s.falloff[i] >= 0.0 && s.falloff[i] <= 1.0) { return false }
+    }
+    for i in 0u64..s.rows.to_u64() {
+        let l0 = s.limit[2 * i]; let l1 = s.limit[2 * i + 1]
+        if !(l0 >= -l1 && l1 >= 0.0) || s.falloff[i * s.cols.to_u64()] < 0.999 { return false }
+    }
+    true
+}
+
+// Decode a full upstream DRF3 profile byte buffer with complete validation
+fn decode_drf3(data: [u8]) -> DrfProfile fails { std.Malformed } {
+    if data.len() < 16 { fail std.Malformed { at: 0 } }
+    let cur = BinCursor { pos: 0 }
+    let magic = read_u32(data, mut cur)?
+    let version = read_i32(data, mut cur)?
+    let count = read_i32(data, mut cur)?
+    let size = read_i32(data, mut cur)?
+    if magic != DRF3_MAGIC || version != 3 || count < 1 || count > 16 || size.to_u64() != data.len() {
+        fail std.Malformed { at: 0 }
+    }
+    let layers: Vec<DrfLayer> = Vec.with_capacity(count.to_u64())
+    for layer_idx in 0u64..count.to_u64() {
+        let h = Shape {
+            n: read_i32(data, mut cur)?,
+            ne: read_i32(data, mut cur)?,
+            m: read_i32(data, mut cur)?,
+            extras: read_i32(data, mut cur)?,
+            contacts: read_i32(data, mut cur)?,
+            vents: read_i32(data, mut cur)?,
+            slits: read_i32(data, mut cur)?,
+            smooths: read_i32(data, mut cur)?,
+            inner: read_i32(data, mut cur)?,
+            passes: read_i32(data, mut cur)?,
+            flags: read_i32(data, mut cur)?,
+            id: read_i32(data, mut cur)?,
+            max_acc: read_f32(data, mut cur)?,
+            clearance: read_f32(data, mut cur)?,
+            normal_scale: read_f32(data, mut cur)?,
+            edge_scale: read_f32(data, mut cur)?
+        }
+        if h.n < 1 || h.n > 160000 || h.m < 1 || h.m > 500000 || h.extras < 0 || h.extras > 400000 ||
+           h.ne < 0 || h.ne > 10 * h.n || h.vents < 0 || h.vents > h.n || h.vents == 1 ||
+           h.slits < 0 || h.slits > 128 || h.smooths < 0 || h.smooths > h.n ||
+           h.contacts < 0 || h.contacts > h.m * 8 || h.inner >= layer_idx.to_i32() || h.inner < -1 ||
+           h.passes < 1 || h.passes > 64 || (h.flags & ~255) != 0 ||
+           !f_good(h.max_acc) || h.max_acc <= 0.0 || !f_good(h.clearance) || h.clearance < 0.0 ||
+           !f_good(h.normal_scale) || !f_good(h.edge_scale) {
+            fail std.Malformed { at: cur.pos }
+        }
+        let nu = h.n.to_u64()
+        let neu = h.ne.to_u64()
+        let mu = h.m.to_u64()
+        let exu = h.extras.to_u64()
+        let total = mu + exu
+        let parent_m = if h.inner >= 0 { layers[h.inner.to_u64()].shape.m } else { 0 }
+
+        let rest: Vec<V> = Vec.with_capacity(nu)
+        for _ in 0u64..nu {
+            let v = read_v3(data, mut cur)?
+            if !v_good(v) { fail std.Malformed { at: cur.pos } }
+            rest.push(v)
+        }
+        let props: Vec<Params> = Vec.with_capacity(nu)
+        for _ in 0u64..nu {
+            let p = Params {
+                rho: read_f32(data, mut cur)?,
+                air: read_f32(data, mut cur)?,
+                tangent: read_f32(data, mut cur)?,
+                lee: read_f32(data, mut cur)?,
+                k: read_f32(data, mut cur)?,
+                damping: read_f32(data, mut cur)?,
+                radius: read_f32(data, mut cur)?,
+                mobility: read_f32(data, mut cur)?,
+                invm: read_f32(data, mut cur)?,
+                cover: read_f32(data, mut cur)?,
+                mu: read_f32(data, mut cur)?,
+                preload: read_f32(data, mut cur)?
+            }
+            if !(p.rho > 0.0) || p.invm < 0.0 || p.radius < 0.0 ||
+               !f_good(p.rho) || !f_good(p.air) || !f_good(p.tangent) || !f_good(p.lee) ||
+               !f_good(p.k) || !f_good(p.damping) || !f_good(p.radius) || !f_good(p.mobility) ||
+               !f_good(p.invm) || !f_good(p.cover) || !f_good(p.mu) || !f_good(p.preload) {
+                fail std.Malformed { at: cur.pos }
+            }
+            props.push(p)
+        }
+        let edges: Vec<EdgeSpec> = Vec.with_capacity(neu)
+        for _ in 0u64..neu {
+            let ei = read_i32(data, mut cur)?
+            let ej = read_i32(data, mut cur)?
+            let ec = read_f32(data, mut cur)?
+            if ei < 0 || ei >= h.n || ej < 0 || ej >= h.n || !f_good(ec) || ec < 0.0 {
+                fail std.Malformed { at: cur.pos }
+            }
+            edges.push(EdgeSpec { i: ei, j: ej, compliance: ec })
+        }
+        let rim: Vec<Rim> = Vec.with_capacity(nu)
+        for _ in 0u64..nu {
+            let rm = Rim {
+                l: read_i32(data, mut cur)?,
+                r: read_i32(data, mut cur)?,
+                u: read_i32(data, mut cur)?,
+                d: read_i32(data, mut cur)?
+            }
+            if rm.l < 0 || rm.l >= h.n || rm.r < 0 || rm.r >= h.n ||
+               rm.u < 0 || rm.u >= h.n || rm.d < 0 || rm.d >= h.n {
+                fail std.Malformed { at: cur.pos }
+            }
+            rim.push(rm)
+        }
+        let planes: Vec<Plane> = Vec.with_capacity(nu)
+        for _ in 0u64..nu {
+            let pn = read_v3(data, mut cur)?
+            let pg = read_f32(data, mut cur)?
+            if !v_good(pn) || !f_good(pg) { fail std.Malformed { at: cur.pos } }
+            planes.push(Plane { normal: pn, gap: pg })
+        }
+        let driver: Vec<i32> = Vec.with_capacity(nu)
+        for _ in 0u64..nu {
+            let d = read_i32(data, mut cur)?
+            if d < 0 || d >= h.m { fail std.Malformed { at: cur.pos } }
+            driver.push(d)
+        }
+        let supports: Vec<Support> = Vec.with_capacity(nu)
+        for _ in 0u64..nu {
+            let si = read_i32(data, mut cur)?
+            let sw = read_f32(data, mut cur)?
+            if si < -1 || si >= parent_m || !f_good(sw) { fail std.Malformed { at: cur.pos } }
+            supports.push(Support { i: si, w: sw })
+        }
+        let bind: Vec<V> = Vec.with_capacity(total)
+        for _ in 0u64..total {
+            let v = read_v3(data, mut cur)?
+            if !v_good(v) { fail std.Malformed { at: cur.pos } }
+            bind.push(v)
+        }
+        let skin: Vec<Sample> = Vec.with_capacity(mu)
+        for _ in 0u64..mu {
+            skin.push(Sample {
+                i0: read_i32(data, mut cur)?, i1: read_i32(data, mut cur)?,
+                i2: read_i32(data, mut cur)?, i3: read_i32(data, mut cur)?,
+                w0: read_f32(data, mut cur)?, w1: read_f32(data, mut cur)?,
+                w2: read_f32(data, mut cur)?, w3: read_f32(data, mut cur)?
+            })
+        }
+        if !samples_valid(skin, h.n) { fail std.Malformed { at: cur.pos } }
+        let extra: Vec<Sample> = Vec.with_capacity(exu)
+        for _ in 0u64..exu {
+            extra.push(Sample {
+                i0: read_i32(data, mut cur)?, i1: read_i32(data, mut cur)?,
+                i2: read_i32(data, mut cur)?, i3: read_i32(data, mut cur)?,
+                w0: read_f32(data, mut cur)?, w1: read_f32(data, mut cur)?,
+                w2: read_f32(data, mut cur)?, w3: read_f32(data, mut cur)?
+            })
+        }
+        if !samples_valid(extra, h.m) { fail std.Malformed { at: cur.pos } }
+        let walls: Vec<Wall> = Vec.with_capacity(h.contacts.to_u64())
+        for _ in 0u64..h.contacts.to_u64() {
+            let wv = read_i32(data, mut cur)?
+            let ws = read_i32(data, mut cur)?
+            let wn = read_v3(data, mut cur)?
+            let wg = read_f32(data, mut cur)?
+            if wv < 0 || wv >= h.m || ws < -1 || ws >= parent_m || !v_good(wn) || !f_good(wg) {
+                fail std.Malformed { at: cur.pos }
+            }
+            walls.push(Wall { vertex: wv, support: ws, n: wn, gap: wg })
+        }
+        let ports: Vec<Inlet> = Vec.with_capacity(h.vents.to_u64())
+        for _ in 0u64..h.vents.to_u64() {
+            let q = Inlet {
+                plus: read_i32(data, mut cur)?,
+                minus: read_i32(data, mut cur)?,
+                stride_plus: read_i32(data, mut cur)?,
+                stride_minus: read_i32(data, mut cur)?,
+                columns: read_i32(data, mut cur)?,
+                porosity: read_f32(data, mut cur)?,
+                discharge: read_f32(data, mut cur)?,
+                multiplier: read_f32(data, mut cur)?
+            }
+            if q.columns < 1 || q.columns > h.n || !f_good(q.porosity) || !f_good(q.discharge) || !f_good(q.multiplier) {
+                fail std.Malformed { at: cur.pos }
+            }
+            for j in 0u64..q.columns.to_u64() {
+                let a = q.plus.to_i64() + j.to_i64() * q.stride_plus.to_i64()
+                let b = q.minus.to_i64() + j.to_i64() * q.stride_minus.to_i64()
+                if a < 0 || b < 0 || a >= h.n.to_i64() || b >= h.n.to_i64() {
+                    fail std.Malformed { at: cur.pos }
+                }
+            }
+            ports.push(q)
+        }
+        let areas: Vec<Zones> = Vec.with_capacity(h.smooths.to_u64())
+        for _ in 0u64..h.smooths.to_u64() {
+            let z = Zones {
+                start: read_i32(data, mut cur)?,
+                end: read_i32(data, mut cur)?,
+                gauss_v: read_f32(data, mut cur)?,
+                gauss_u: read_f32(data, mut cur)?
+            }
+            if z.start < 0 || z.end > h.n || z.start > z.end ||
+               !(z.gauss_v >= 0.0 && z.gauss_v <= 0.5 && z.gauss_u >= 0.0 && z.gauss_u <= 0.5) {
+                fail std.Malformed { at: cur.pos }
+            }
+            areas.push(z)
+        }
+        let slits: Vec<StripData> = Vec.with_capacity(h.slits.to_u64())
+        for _ in 0u64..h.slits.to_u64() {
+            let rows = read_i32(data, mut cur)?
+            let cols = read_i32(data, mut cur)?
+            let axis = read_i32(data, mut cur)?
+            let outward = read_f32(data, mut cur)?
+            let front_share = read_f32(data, mut cur)?
+            if rows < 2 || rows > 5000 || cols < 2 || cols > 512 { fail std.Malformed { at: cur.pos } }
+            let cnt = (rows * cols).to_u64()
+            let front: Vec<i32> = Vec.with_capacity(cnt)
+            for _ in 0u64..cnt { front.push(read_i32(data, mut cur)?) }
+            let back: Vec<i32> = Vec.with_capacity(cnt)
+            for _ in 0u64..cnt { back.push(read_i32(data, mut cur)?) }
+            let falloff: Vec<f32> = Vec.with_capacity(cnt)
+            for _ in 0u64..cnt { falloff.push(read_f32(data, mut cur)?) }
+            let limit: Vec<f32> = Vec.with_capacity((rows * 2).to_u64())
+            for _ in 0u64..(rows * 2).to_u64() { limit.push(read_f32(data, mut cur)?) }
+            let st = StripData { rows, cols, axis, outward, front_share, front, back, falloff, limit }
+            if !strip_valid(st, h.m) { fail std.Malformed { at: cur.pos } }
+            slits.push(move st)
+        }
+
+        let has_range = (h.flags & 1) != 0
+        let range: Vec<f32> = []
+        if has_range {
+            range = Vec.with_capacity(mu)
+            for _ in 0u64..mu {
+                let rv = read_f32(data, mut cur)?
+                if !f_good(rv) || rv < 0.0 { fail std.Malformed { at: cur.pos } }
+                range.push(rv)
+            }
+        }
+        let has_band = (h.flags & 2) != 0
+        let band = ReturnBand {}
+        let carriers: Vec<Carrier> = []
+        if has_band {
+            band = ReturnBand {
+                first: read_i32(data, mut cur)?,
+                rows: read_i32(data, mut cur)?,
+                folds: read_i32(data, mut cur)?,
+                period: read_i32(data, mut cur)?,
+                start: read_i32(data, mut cur)?,
+                end: read_i32(data, mut cur)?,
+                shoulder: read_i32(data, mut cur)?,
+                couple: read_f32(data, mut cur)?,
+                blend: read_f32(data, mut cur)?
+            }
+            if !band_valid(band, h.m) { fail std.Malformed { at: cur.pos } }
+            let cap = band.rows * band.folds
+            let ccnt = (cap * band.period).to_u64()
+            carriers = Vec.with_capacity(ccnt)
+            for _ in 0u64..ccnt {
+                let q = Carrier {
+                    a: read_i32(data, mut cur)?,
+                    b: read_i32(data, mut cur)?,
+                    t: read_f32(data, mut cur)?
+                }
+                if q.a < 0 || q.b < 0 || q.a >= cap || q.b >= cap || !(q.t >= 0.0 && q.t <= 1.0) {
+                    fail std.Malformed { at: cur.pos }
+                }
+                carriers.push(q)
+            }
+        }
+        let has_ribbons = (h.flags & 4) != 0
+        let ribbons = RibbonPair {}
+        let has_corridor = false
+        let corridor_layer = -1i32
+        let corridor_lips: Vec<i32> = []
+        if has_ribbons {
+            ribbons = RibbonPair {
+                a: read_i32(data, mut cur)?, b: read_i32(data, mut cur)?,
+                na: read_i32(data, mut cur)?, nb: read_i32(data, mut cur)?,
+                wa: read_i32(data, mut cur)?, wb: read_i32(data, mut cur)?,
+                clearance: read_f32(data, mut cur)?, depth: read_f32(data, mut cur)?
+            }
+            if !ribbon_valid(ribbons, h.m) { fail std.Malformed { at: cur.pos } }
+            if (h.flags & 8) != 0 {
+                has_corridor = true
+                corridor_layer = read_i32(data, mut cur)?
+                let lips = read_i32(data, mut cur)?
+                if corridor_layer < 0 || corridor_layer >= layer_idx.to_i32() || lips < 2 || lips > 800 {
+                    fail std.Malformed { at: cur.pos }
+                }
+                let cm = layers[corridor_layer.to_u64()].shape.m
+                corridor_lips = Vec.with_capacity((lips * 2).to_u64())
+                for _ in 0u64..(lips * 2).to_u64() {
+                    let li = read_i32(data, mut cur)?
+                    if li < 0 || li >= cm { fail std.Malformed { at: cur.pos } }
+                    corridor_lips.push(li)
+                }
+            }
+        }
+        let fades: Vec<FadeSpec> = []
+        if (h.flags & 16) != 0 {
+            let nf = read_i32(data, mut cur)?
+            if nf < 0 || nf > 50 { fail std.Malformed { at: cur.pos } }
+            fades = Vec.with_capacity(nf.to_u64())
+            for _ in 0u64..nf.to_u64() {
+                let fd = FadeSpec {
+                    offset: read_i32(data, mut cur)?,
+                    rows: read_i32(data, mut cur)?,
+                    cols: read_i32(data, mut cur)?,
+                    passes: read_i32(data, mut cur)?
+                }
+                if fd.rows < 3 || fd.cols < 3 || fd.passes < 1 || fd.passes > 12 || fd.offset < 0 ||
+                   fd.offset.to_i64() + fd.rows.to_i64() * fd.cols.to_i64() > h.m.to_i64() {
+                    fail std.Malformed { at: cur.pos }
+                }
+                fades.push(fd)
+            }
+        }
+        let spans: Vec<FoldRangeData> = []
+        if (h.flags & 32) != 0 {
+            let ns = read_i32(data, mut cur)?
+            if ns < 1 || ns > 100 { fail std.Malformed { at: cur.pos } }
+            spans = Vec.with_capacity(ns.to_u64())
+            for _ in 0u64..ns.to_u64() {
+                let sr = read_i32(data, mut cur)?
+                let sc = read_i32(data, mut cur)?
+                let mf = read_f32(data, mut cur)?
+                if sr < 1 || sc < 3 || sr.to_i64() * sc.to_i64() > h.m.to_i64() || !(mf >= 0.0 && mf <= 1.0) {
+                    fail std.Malformed { at: cur.pos }
+                }
+                let cnt = (sr * sc).to_u64()
+                let ids: Vec<i32> = Vec.with_capacity(cnt)
+                for _ in 0u64..cnt {
+                    let id = read_i32(data, mut cur)?
+                    if id < 0 || id >= h.m { fail std.Malformed { at: cur.pos } }
+                    ids.push(id)
+                }
+                spans.push(FoldRangeData { rows: sr, cols: sc, min_span: mf, ids })
+            }
+        }
+        let has_self = (h.flags & 64) != 0
+        let self_cfg = SelfConfig {}
+        if has_self {
+            self_cfg = SelfConfig {
+                spacing: read_f32(data, mut cur)?,
+                margin: read_f32(data, mut cur)?,
+                mu: read_f32(data, mut cur)?,
+                relax: read_f32(data, mut cur)?
+            }
+            if !self_cfg_valid(self_cfg) { fail std.Malformed { at: cur.pos } }
+        }
+        let stretch = StretchSpec {}
+        if (h.flags & 128) != 0 {
+            let cnt = read_i32(data, mut cur)?
+            let cycles = read_i32(data, mut cur)?
+            let pct = read_f32(data, mut cur)?
+            let allow = read_f32(data, mut cur)?
+            if cnt < 1 || cnt > h.m * 8 || cycles < 1 || cycles > 6 ||
+               !(pct >= 0.0 && pct <= 2.0 && allow >= 0.0 && allow <= 0.05) {
+                fail std.Malformed { at: cur.pos }
+            }
+            let pairs: Vec<StretchPair> = Vec.with_capacity(cnt.to_u64())
+            for _ in 0u64..cnt.to_u64() {
+                let pi = read_i32(data, mut cur)?
+                let pj = read_i32(data, mut cur)?
+                if pi < 0 || pi >= h.m || pj < 0 || pj >= h.m { fail std.Malformed { at: cur.pos } }
+                pairs.push(StretchPair { i: pi, j: pj })
+            }
+            stretch = StretchSpec { enabled: true, cycles, percent: pct, allowance: allow, pairs }
+        }
+
+        layers.push(DrfLayer {
+            shape: h, rest, props, edges, rim, planes, driver, supports,
+            bind, skin, extra, walls, ports, areas, slits,
+            has_range, range, has_band, band, carriers,
+            has_ribbons, ribbons, has_corridor, corridor_layer, corridor_lips,
+            fades, spans, has_self, self_cfg, stretch
+        })
+    }
+    if cur.pos != data.len() { fail std.Malformed { at: cur.pos } }
+    DrfProfile { layers }
+}
+
+// Encode a DrfProfile to bit-exact DRF3 binary format
+fn encode_drf3(profile: DrfProfile) -> std.bytes.Bytes fails { std.Malformed } {
+    let n_layers = profile.layers.len()
+    if n_layers < 1 || n_layers > 16 { fail std.Malformed { at: 0 } }
+    let body = std.bytes.Bytes.with_capacity(65536)
+    for layer in profile.layers {
+        let h = layer.shape
+        let flags = (if layer.has_range { 1 } else { 0 }) |
+                    (if layer.has_band { 2 } else { 0 }) |
+                    (if layer.has_ribbons { 4 } else { 0 }) |
+                    (if layer.has_corridor { 8 } else { 0 }) |
+                    (if layer.fades.len() > 0 { 16 } else { 0 }) |
+                    (if layer.spans.len() > 0 { 32 } else { 0 }) |
+                    (if layer.has_self { 64 } else { 0 }) |
+                    (if layer.stretch.enabled { 128 } else { 0 })
+        push_i32(mut body, layer.rest.len().to_i32())
+        push_i32(mut body, layer.edges.len().to_i32())
+        push_i32(mut body, layer.skin.len().to_i32())
+        push_i32(mut body, layer.extra.len().to_i32())
+        push_i32(mut body, layer.walls.len().to_i32())
+        push_i32(mut body, layer.ports.len().to_i32())
+        push_i32(mut body, layer.slits.len().to_i32())
+        push_i32(mut body, layer.areas.len().to_i32())
+        push_i32(mut body, h.inner)
+        push_i32(mut body, h.passes)
+        push_i32(mut body, flags)
+        push_i32(mut body, h.id)
+        push_f32(mut body, h.max_acc)
+        push_f32(mut body, h.clearance)
+        push_f32(mut body, h.normal_scale)
+        push_f32(mut body, h.edge_scale)
+
+        for v in layer.rest { push_v3(mut body, v) }
+        for p in layer.props {
+            push_f32(mut body, p.rho); push_f32(mut body, p.air)
+            push_f32(mut body, p.tangent); push_f32(mut body, p.lee)
+            push_f32(mut body, p.k); push_f32(mut body, p.damping)
+            push_f32(mut body, p.radius); push_f32(mut body, p.mobility)
+            push_f32(mut body, p.invm); push_f32(mut body, p.cover)
+            push_f32(mut body, p.mu); push_f32(mut body, p.preload)
+        }
+        for e in layer.edges { push_i32(mut body, e.i); push_i32(mut body, e.j); push_f32(mut body, e.compliance) }
+        for r in layer.rim { push_i32(mut body, r.l); push_i32(mut body, r.r); push_i32(mut body, r.u); push_i32(mut body, r.d) }
+        for pl in layer.planes { push_v3(mut body, pl.normal); push_f32(mut body, pl.gap) }
+        for d in layer.driver { push_i32(mut body, d) }
+        for sp in layer.supports { push_i32(mut body, sp.i); push_f32(mut body, sp.w) }
+        for bv in layer.bind { push_v3(mut body, bv) }
+        for sk in layer.skin {
+            push_i32(mut body, sk.i0); push_i32(mut body, sk.i1); push_i32(mut body, sk.i2); push_i32(mut body, sk.i3)
+            push_f32(mut body, sk.w0); push_f32(mut body, sk.w1); push_f32(mut body, sk.w2); push_f32(mut body, sk.w3)
+        }
+        for ex in layer.extra {
+            push_i32(mut body, ex.i0); push_i32(mut body, ex.i1); push_i32(mut body, ex.i2); push_i32(mut body, ex.i3)
+            push_f32(mut body, ex.w0); push_f32(mut body, ex.w1); push_f32(mut body, ex.w2); push_f32(mut body, ex.w3)
+        }
+        for wl in layer.walls {
+            push_i32(mut body, wl.vertex); push_i32(mut body, wl.support)
+            push_v3(mut body, wl.n); push_f32(mut body, wl.gap)
+        }
+        for pt in layer.ports {
+            push_i32(mut body, pt.plus); push_i32(mut body, pt.minus)
+            push_i32(mut body, pt.stride_plus); push_i32(mut body, pt.stride_minus); push_i32(mut body, pt.columns)
+            push_f32(mut body, pt.porosity); push_f32(mut body, pt.discharge); push_f32(mut body, pt.multiplier)
+        }
+        for ar in layer.areas {
+            push_i32(mut body, ar.start); push_i32(mut body, ar.end)
+            push_f32(mut body, ar.gauss_v); push_f32(mut body, ar.gauss_u)
+        }
+        for sl in layer.slits {
+            push_i32(mut body, sl.rows); push_i32(mut body, sl.cols); push_i32(mut body, sl.axis)
+            push_f32(mut body, sl.outward); push_f32(mut body, sl.front_share)
+            for v in sl.front { push_i32(mut body, v) }
+            for v in sl.back { push_i32(mut body, v) }
+            for v in sl.falloff { push_f32(mut body, v) }
+            for v in sl.limit { push_f32(mut body, v) }
+        }
+        if layer.has_range {
+            for rv in layer.range { push_f32(mut body, rv) }
+        }
+        if layer.has_band {
+            let b = layer.band
+            push_i32(mut body, b.first); push_i32(mut body, b.rows); push_i32(mut body, b.folds)
+            push_i32(mut body, b.period); push_i32(mut body, b.start); push_i32(mut body, b.end); push_i32(mut body, b.shoulder)
+            push_f32(mut body, b.couple); push_f32(mut body, b.blend)
+            for c in layer.carriers { push_i32(mut body, c.a); push_i32(mut body, c.b); push_f32(mut body, c.t) }
+        }
+        if layer.has_ribbons {
+            let rb = layer.ribbons
+            push_i32(mut body, rb.a); push_i32(mut body, rb.b); push_i32(mut body, rb.na)
+            push_i32(mut body, rb.nb); push_i32(mut body, rb.wa); push_i32(mut body, rb.wb)
+            push_f32(mut body, rb.clearance); push_f32(mut body, rb.depth)
+            if layer.has_corridor {
+                push_i32(mut body, layer.corridor_layer)
+                push_i32(mut body, (layer.corridor_lips.len() / 2).to_i32())
+                for li in layer.corridor_lips { push_i32(mut body, li) }
+            }
+        }
+        if layer.fades.len() > 0 {
+            push_i32(mut body, layer.fades.len().to_i32())
+            for fd in layer.fades {
+                push_i32(mut body, fd.offset); push_i32(mut body, fd.rows); push_i32(mut body, fd.cols); push_i32(mut body, fd.passes)
+            }
+        }
+        if layer.spans.len() > 0 {
+            push_i32(mut body, layer.spans.len().to_i32())
+            for sp in layer.spans {
+                push_i32(mut body, sp.rows); push_i32(mut body, sp.cols); push_f32(mut body, sp.min_span)
+                for id in sp.ids { push_i32(mut body, id) }
+            }
+        }
+        if layer.has_self {
+            push_f32(mut body, layer.self_cfg.spacing); push_f32(mut body, layer.self_cfg.margin)
+            push_f32(mut body, layer.self_cfg.mu); push_f32(mut body, layer.self_cfg.relax)
+        }
+        if layer.stretch.enabled {
+            push_i32(mut body, layer.stretch.pairs.len().to_i32())
+            push_i32(mut body, layer.stretch.cycles)
+            push_f32(mut body, layer.stretch.percent)
+            push_f32(mut body, layer.stretch.allowance)
+            for pr in layer.stretch.pairs { push_i32(mut body, pr.i); push_i32(mut body, pr.j) }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(16 + body.len())
+    out.push_u32_le(DRF3_MAGIC)
+    push_i32(mut out, 3)
+    push_i32(mut out, n_layers.to_i32())
+    push_i32(mut out, (16 + body.len()).to_i32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+// =============================================================================
+// MSH1 Render Mesh Codec & Draw Adapter (Draw.inl)
+// =============================================================================
+
+struct ReducedPatch {
+    active: bool = false,
+    map: Vec<i32> = [],
+    tri: Vec<i32> = [],
+    p: Vec<V> = [],
+    norm: Vec<V> = []
+}
+
+fn reduced_patch_init(pick: [i32], tri: [i32], max_src: i32) -> ReducedPatch fails { std.Malformed } {
+    let n = pick.len()
+    let m = tri.len()
+    if n < 3 || n > max_src.to_u64() || m < 3 || (m % 3) != 0 || m > 12000000 {
+        fail std.Malformed { at: 0 }
+    }
+    let map: Vec<i32> = Vec.with_capacity(n)
+    for v in pick {
+        if v < 0 || v >= max_src { fail std.Malformed { at: 0 } }
+        map.push(v)
+    }
+    let tv: Vec<i32> = Vec.with_capacity(m)
+    for idx in tri {
+        if idx < 0 || idx >= n.to_i32() { fail std.Malformed { at: 0 } }
+        tv.push(idx)
+    }
+    ReducedPatch { active: true, map, tri: tv, p: Vec.filled(n, v_zero()), norm: Vec.filled(n, v3(0.0, 0.0, 1.0)) }
+}
+
+fn reduced_patch_update(mut rp: ReducedPatch, src: [V], yup: bool) {
+    if !rp.active { return }
+    let n = rp.map.len()
+    for j in 0u64..n {
+        let v = src[rp.map[j].to_u64()]
+        rp.p.items.set(j, if yup { v3(v.x, v.z, v.y) } else { v })
+        rp.norm.items.set(j, v_zero())
+    }
+    let idx = 0u64
+    while idx + 2 < rp.tri.len() {
+        let a = rp.tri[idx].to_u64()
+        let b = rp.tri[idx + 1].to_u64()
+        let c = rp.tri[idx + 2].to_u64()
+        let z = v_cross(v_sub(rp.p[b], rp.p[a]), v_sub(rp.p[c], rp.p[a]))
+        rp.norm.items.set(a, v_add(rp.norm[a], z))
+        rp.norm.items.set(b, v_add(rp.norm[b], z))
+        rp.norm.items.set(c, v_add(rp.norm[c], z))
+        idx += 3
+    }
+    for j in 0u64..n {
+        rp.norm.items.set(j, v_unit(rp.norm[j]))
+    }
+}
+
+struct MeshPatch {
+    group: i32 = 0,
+    part: i32 = -1,
+    n: i32 = 0,
+    uv_split: i32 = 0,
+    fixed: Vec<V> = [],
+    tri: Vec<i32> = [],
+    smooth_tri: Vec<i32> = [],
+    split: Vec<i32> = [],
+    rgba: Vec<u8> = [],
+    uv: Vec<f32> = [],
+    p: Vec<V> = [],
+    norm: Vec<V> = [],
+    lod1: ReducedPatch = ReducedPatch {},
+    lod2: ReducedPatch = ReducedPatch {},
+    mat_id: u64 = 2
+}
+
+struct DrawMesh {
+    outputs: i32 = 1,
+    layers_mask: u32 = 0xffffffff,
+    yup: bool = false,
+    patches: Vec<MeshPatch> = []
+}
+
+fn patch_bake(mut patch: MeshPatch, src: [V], yup: bool) {
+    let n = patch.n.to_u64()
+    for j in 0u64..n {
+        let v = src[j]
+        patch.p.items.set(j, if yup { v3(v.x, v.z, v.y) } else { v })
+        patch.norm.items.set(j, v_zero())
+    }
+    let idx = 0u64
+    while idx + 2 < patch.smooth_tri.len() {
+        let a = patch.smooth_tri[idx].to_u64()
+        let b = patch.smooth_tri[idx + 1].to_u64()
+        let c = patch.smooth_tri[idx + 2].to_u64()
+        let z = v_cross(v_sub(patch.p[b], patch.p[a]), v_sub(patch.p[c], patch.p[a]))
+        patch.norm.items.set(a, v_add(patch.norm[a], z))
+        patch.norm.items.set(b, v_add(patch.norm[b], z))
+        patch.norm.items.set(c, v_add(patch.norm[c], z))
+        idx += 3
+    }
+    for j in 0u64..n {
+        patch.norm.items.set(j, v_unit(patch.norm[j]))
+    }
+    for j in 0u64..patch.uv_split.to_u64() {
+        let v = patch.split[j].to_u64()
+        patch.p.items.set(n + j, patch.p[v])
+        patch.norm.items.set(n + j, patch.norm[v])
+    }
+}
+
+fn decode_msh1(data: [u8], layer_counts: [i32], yup: bool) -> DrawMesh fails { std.Malformed } {
+    if data.len() < 12 || data.len() > 268435456 { fail std.Malformed { at: 0 } }
+    let cur = BinCursor { pos: 0 }
+    let magic = read_u32(data, mut cur)?
+    let count = read_i32(data, mut cur)?
+    let size = read_i32(data, mut cur)?
+    if magic != MSH1_MAGIC || count < 1 || count > 32 || size.to_u64() != data.len() {
+        fail std.Malformed { at: 0 }
+    }
+    let patches: Vec<MeshPatch> = Vec.with_capacity(count.to_u64())
+    for _ in 0u64..count.to_u64() {
+        let group = read_i32(data, mut cur)?
+        let part = read_i32(data, mut cur)?
+        let n = read_i32(data, mut cur)?
+        let uv_split = read_i32(data, mut cur)?
+        let index_count = read_i32(data, mut cur)?
+        if group < 0 || group > 31 || part < -1 || part >= layer_counts.len().to_i32() ||
+           n < 1 || n > 1400000 || uv_split < 0 || uv_split > 2 * n ||
+           index_count < 3 || index_count > 12000000 || (index_count % 3) != 0 {
+            fail std.Malformed { at: cur.pos }
+        }
+        let fixed: Vec<V> = []
+        if part < 0 {
+            fixed = Vec.with_capacity(n.to_u64())
+            for _ in 0u64..n.to_u64() { fixed.push(read_v3(data, mut cur)?) }
+        } else if layer_counts[part.to_u64()] != n {
+            fail std.Malformed { at: cur.pos }
+        }
+        let total = (n + uv_split).to_u64()
+        let tri: Vec<i32> = Vec.with_capacity(index_count.to_u64())
+        for _ in 0u64..index_count.to_u64() {
+            let ti = read_i32(data, mut cur)?
+            if ti < 0 || ti >= (n + uv_split) { fail std.Malformed { at: cur.pos } }
+            tri.push(ti)
+        }
+        let split: Vec<i32> = Vec.with_capacity(uv_split.to_u64())
+        for _ in 0u64..uv_split.to_u64() {
+            let si = read_i32(data, mut cur)?
+            if si < 0 || si >= n { fail std.Malformed { at: cur.pos } }
+            split.push(si)
+        }
+        let rgba_len = total * 4
+        if cur.pos + rgba_len > data.len() { fail std.Malformed { at: cur.pos } }
+        let rgba: Vec<u8> = Vec.with_capacity(rgba_len)
+        for j in 0u64..rgba_len { rgba.push(data[cur.pos + j]) }
+        cur.pos += rgba_len
+        let uv: Vec<f32> = Vec.with_capacity(total * 2)
+        for _ in 0u64..(total * 2) { uv.push(read_f32(data, mut cur)?) }
+        let smooth_tri: Vec<i32> = Vec.with_capacity(index_count.to_u64())
+        for ti in tri {
+            smooth_tri.push(if ti < n { ti } else { split[(ti - n).to_u64()] })
+        }
+        let patch = MeshPatch {
+            group, part, n, uv_split, fixed, tri, smooth_tri, split, rgba, uv,
+            p: Vec.filled(total, v_zero()),
+            norm: Vec.filled(total, v3(0.0, 0.0, 1.0)),
+            mat_id: 2
+        }
+        if part < 0 { patch_bake(mut patch, patch.fixed, yup) }
+        patches.push(move patch)
+    }
+    if cur.pos != data.len() { fail std.Malformed { at: cur.pos } }
+    DrawMesh { outputs: 1, layers_mask: 0xffffffff, yup, patches }
+}
+
+fn encode_msh1(mesh: DrawMesh) -> std.bytes.Bytes fails { std.Malformed } {
+    if mesh.patches.len() < 1 || mesh.patches.len() > 32 { fail std.Malformed { at: 0 } }
+    let body = std.bytes.Bytes.with_capacity(32768)
+    for p in mesh.patches {
+        push_i32(mut body, p.group)
+        push_i32(mut body, p.part)
+        push_i32(mut body, p.n)
+        push_i32(mut body, p.uv_split)
+        push_i32(mut body, p.tri.len().to_i32())
+        if p.part < 0 {
+            for v in p.fixed { push_v3(mut body, v) }
+        }
+        for ti in p.tri { push_i32(mut body, ti) }
+        for si in p.split { push_i32(mut body, si) }
+        body.push_bytes(p.rgba)
+        for u in p.uv { push_f32(mut body, u) }
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + body.len())
+    out.push_u32_le(MSH1_MAGIC)
+    push_i32(mut out, mesh.patches.len().to_i32())
+    push_i32(mut out, (12 + body.len()).to_i32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+fn save_obj_file(path: str, verts: [V], tri: [i32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(verts.len() * 32 + tri.len() * 8)
+    for v in verts {
+        let vx = v.x; let vy = v.y; let vz = v.z
+        out.push_str("v $vx $vy $vz\n")
+    }
+    let k = 0u64
+    while k + 2 < tri.len() {
+        let a = tri[k] + 1; let b = tri[k + 1] + 1; let c = tri[k + 2] + 1
+        out.push_str("f $a $b $c\n")
+        k += 3
+    }
+    std.sys.Fs.write_atomic(path, out.view_of())?
+}
+
+// =============================================================================
+// Procedural Grid, Swatch, Panel, Courier, Bedding & Layered Dress Builders
+// Exact pure-Blood port of codec.py, adapter.py, threadfit.py, scenes.py, portable_panel.py
+// =============================================================================
+
+fn grid_triangles(h: u64, w: u64, wrap: bool) -> Vec<i32> {
+    let cols = if wrap { w } else { w - 1 }
+    let tri: Vec<i32> = Vec.with_capacity((h - 1) * cols * 6)
+    for r in 0u64..(h - 1) {
+        for c in 0u64..cols {
+            let c1 = if c + 1 < w { c + 1 } else { 0 }
+            let a = (r * w + c).to_i32()
+            let b = ((r + 1) * w + c).to_i32()
+            let cc = ((r + 1) * w + c1).to_i32()
+            let d = (r * w + c1).to_i32()
+            tri.push(a); tri.push(b); tri.push(cc)
+            tri.push(a); tri.push(cc); tri.push(d)
+        }
+    }
+    move tri
+}
+
+fn build_grid_edges_and_rim(
+    h: u64, w: u64, closed: bool,
+    warp: f32, weft: f32, shear: f32, bend: f32,
+    mut edges: Vec<EdgeSpec>, mut rim: Vec<Rim>
+) {
+    edges.clear()
+    let inv_scale = 1.0 / 57600.0
+    // Family 0: warp (di=1, dj=0)
+    for r in 0u64..(h - 1) {
+        for c in 0u64..w {
+            edges.push(EdgeSpec { i: (r * w + c).to_i32(), j: ((r + 1) * w + c).to_i32(), compliance: warp * inv_scale })
+        }
+    }
+    // Family 1: weft (di=0, dj=1)
+    let w_end = if closed { w } else { w - 1 }
+    for r in 0u64..h {
+        for c in 0u64..w_end {
+            let c1 = (c + 1) % w
+            edges.push(EdgeSpec { i: (r * w + c).to_i32(), j: (r * w + c1).to_i32(), compliance: weft * inv_scale })
+        }
+    }
+    // Family 2: shear (1,1) and (1,-1)
+    for r in 0u64..(h - 1) {
+        for c in 0u64..w_end {
+            let c1 = (c + 1) % w
+            edges.push(EdgeSpec { i: (r * w + c).to_i32(), j: ((r + 1) * w + c1).to_i32(), compliance: shear * inv_scale })
+        }
+    }
+    let c_start = if closed { 0u64 } else { 1u64 }
+    for r in 0u64..(h - 1) {
+        for c in c_start..w {
+            let c1 = if c == 0 { w - 1 } else { c - 1 }
+            edges.push(EdgeSpec { i: (r * w + c).to_i32(), j: ((r + 1) * w + c1).to_i32(), compliance: shear * inv_scale })
+        }
+    }
+    // Family 3: bend (2,0) and (0,2)
+    if h >= 3 {
+        for r in 0u64..(h - 2) {
+            for c in 0u64..w {
+                edges.push(EdgeSpec { i: (r * w + c).to_i32(), j: ((r + 2) * w + c).to_i32(), compliance: bend * inv_scale })
+            }
+        }
+    }
+    if w >= 3 {
+        let b_end = if closed { w } else { w - 2 }
+        for r in 0u64..h {
+            for c in 0u64..b_end {
+                let c2 = (c + 2) % w
+                edges.push(EdgeSpec { i: (r * w + c).to_i32(), j: (r * w + c2).to_i32(), compliance: bend * inv_scale })
+            }
+        }
+    }
+
+    rim.clear()
+    for r in 0u64..h {
+        for c in 0u64..w {
+            let cur = (r * w + c).to_i32()
+            let left = if c > 0 { (r * w + c - 1).to_i32() } else if closed { (r * w + w - 1).to_i32() } else { cur }
+            let right = if c + 1 < w { (r * w + c + 1).to_i32() } else if closed { (r * w).to_i32() } else { cur }
+            let up = if r > 0 { ((r - 1) * w + c).to_i32() } else { cur }
+            let down = if r + 1 < h { ((r + 1) * w + c).to_i32() } else { cur }
+            rim.push(Rim { l: left, r: right, u: up, d: down })
+        }
+    }
+}
+
+struct PanelBuild {
+    h: u64 = 0,
+    w: u64 = 0,
+    closed: bool = false,
+    mat_id: u64 = 2,
+    reach: f32 = 0.35,
+    clearance: f32 = 0.005,
+    extension: f32 = 0.047,
+    exposure: f32 = 1.0,
+    preload_mult: f32 = 1.0,
+    restore_mult: f32 = 1.0,
+    passes: i32 = 8,
+    self_contact: bool = false,
+    bias_guard: bool = false,
+    parent: i32 = -1,
+    control: Vec<V> = [],
+    pin: Vec<f32> = [],
+    planes: Vec<Plane> = [],
+    links: Vec<i32> = []
+}
+
+fn compile_panel_layer(move spec: PanelBuild, part_id: i32, parent_layer_m: i32) -> (DrfLayer, MeshPatch) {
+    let h = spec.h; let w = spec.w; let n = h * w
+    let mat = fabric_by_id(spec.mat_id)
+    let rest: Vec<V> = Vec.with_capacity(n)
+    let bind: Vec<V> = Vec.with_capacity(n)
+    let props: Vec<Params> = Vec.with_capacity(n)
+    let driver: Vec<i32> = Vec.with_capacity(n)
+    let skin: Vec<Sample> = Vec.with_capacity(n)
+    let planes: Vec<Plane> = Vec.with_capacity(n)
+    let supports: Vec<Support> = Vec.with_capacity(n)
+    let walls: Vec<Wall> = []
+
+    for r in 0u64..h {
+        let a = if h > 1 { r.to_f32() / (h - 1).to_f32() } else { 0.0 }
+        for c in 0u64..w {
+            let idx = r * w + c
+            let p = spec.control[idx]
+            let u = clamp(spec.pin[idx], 0.0, 1.0)
+            rest.push(p)
+            bind.push(p)
+            props.push(Params {
+                rho: mat.rho,
+                air: mat.air * spec.exposure,
+                tangent: mat.tangent,
+                lee: 1.0,
+                k: mat.return_k * (1.6 - 0.6 * a) * spec.restore_mult,
+                damping: mat.damping,
+                radius: u * spec.reach,
+                mobility: u,
+                invm: u,
+                cover: 1.0,
+                mu: mat.friction,
+                preload: (1.0 + (1.0 - a) * 11.0) * mat.preload * spec.preload_mult
+            })
+            driver.push(idx.to_i32())
+            skin.push(Sample { i0: idx.to_i32(), i1: 0, i2: 0, i3: 0, w0: 1.0, w1: 0.0, w2: 0.0, w3: 0.0 })
+            let pl = if spec.planes.len() == n { spec.planes[idx] } else { Plane { normal: v_zero(), gap: 1.0 } }
+            planes.push(pl)
+            if spec.parent >= 0 && spec.links.len() == n {
+                let sid = spec.links[idx]
+                let nlen = v_len_exact(pl.normal)
+                let active = sid >= 0 && sid < parent_layer_m && nlen > 0.99
+                supports.push(Support { i: sid, w: if active { 1.0 } else { 0.0 } })
+                if active {
+                    walls.push(Wall { vertex: idx.to_i32(), support: sid, n: pl.normal, gap: pl.gap })
+                }
+            } else {
+                supports.push(Support { i: -1, w: 0.0 })
+            }
+        }
+    }
+
+    let edges: Vec<EdgeSpec> = []
+    let rim: Vec<Rim> = []
+    build_grid_edges_and_rim(h, w, spec.closed, mat.warp, mat.weft, mat.shear, mat.bend, mut edges, mut rim)
+
+    // Axial + optional diagonal stretch guard pairs (matches threadfit.py compile_outfit)
+    let stretch_pairs: Vec<StretchPair> = []
+    let w_end = if spec.closed { w } else { w - 1 }
+    let axial_count = (h - 1) * w + h * w_end
+    for k in 0u64..axial_count {
+        stretch_pairs.push(StretchPair { i: edges[k].i, j: edges[k].j })
+    }
+    if spec.bias_guard {
+        for r in 0u64..(h - 1) {
+            for c in 0u64..w_end {
+                let c1 = (c + 1) % w
+                stretch_pairs.push(StretchPair { i: (r * w + c).to_i32(), j: ((r + 1) * w + c1).to_i32() })
+                stretch_pairs.push(StretchPair { i: (r * w + c1).to_i32(), j: ((r + 1) * w + c).to_i32() })
+            }
+        }
+    }
+    let stretch = StretchSpec {
+        enabled: true,
+        cycles: 4,
+        percent: spec.extension,
+        allowance: 0.000035,
+        pairs: stretch_pairs
+    }
+
+    let has_self = spec.self_contact
+    let self_cfg = SelfConfig {}
+    if has_self {
+        // Compute approximate median axial edge length
+        let sum_l = 0.0f32
+        for k in 0u64..axial_count {
+            sum_l += v_len_exact(v_sub(rest[edges[k].j.to_u64()], rest[edges[k].i.to_u64()]))
+        }
+        let s = sum_l / hi(1.0, axial_count.to_f32())
+        self_cfg = SelfConfig { spacing: s * 1.33, margin: s * 0.6, mu: mat.friction, relax: 0.94 }
+    }
+
+    let flags = 128 | (if has_self { 64 } else { 0 })
+    let shape = Shape {
+        n: n.to_i32(),
+        ne: edges.len().to_i32(),
+        m: n.to_i32(),
+        extras: 0,
+        contacts: walls.len().to_i32(),
+        vents: 0,
+        slits: 0,
+        smooths: 0,
+        inner: spec.parent,
+        passes: spec.passes,
+        flags,
+        id: part_id,
+        max_acc: 95.0,
+        clearance: spec.clearance,
+        normal_scale: 1.0,
+        edge_scale: 1.0
+    }
+    let layer = DrfLayer {
+        shape, rest, props, edges, rim, planes, driver, supports,
+        bind, skin, walls, has_self, self_cfg, stretch
+    }
+
+    let tri = grid_triangles(h, w, spec.closed)
+    let smooth_tri: Vec<i32> = Vec.with_capacity(tri.len())
+    for ti in tri { smooth_tri.push(ti) }
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4)
+    let cr = clamp(mat.color_r * 255.0, 0.0, 255.0).to_u8()
+    let cg = clamp(mat.color_g * 255.0, 0.0, 255.0).to_u8()
+    let cb = clamp(mat.color_b * 255.0, 0.0, 255.0).to_u8()
+    let ca = clamp(mat.opacity * 255.0, 0.0, 255.0).to_u8()
+    for _ in 0u64..n { rgba.push(cr); rgba.push(cg); rgba.push(cb); rgba.push(ca) }
+    let uv: Vec<f32> = Vec.with_capacity(n * 2)
+    let u_div = if spec.closed { w.to_f32() } else { (w - 1).to_f32() }
+    let v_div = (h - 1).to_f32()
+    for r in 0u64..h {
+        for c in 0u64..w {
+            uv.push(c.to_f32() / u_div)
+            uv.push(r.to_f32() / v_div)
+        }
+    }
+    let patch = MeshPatch {
+        group: 1, part: part_id, n: n.to_i32(), uv_split: 0,
+        tri, smooth_tri, rgba, uv,
+        p: Vec.filled(n, v_zero()),
+        norm: Vec.filled(n, v3(0.0, 0.0, 1.0)),
+        mat_id: spec.mat_id
+    }
+    patch_bake(mut patch, layer.bind, false)
+    (move layer, move patch)
+}
+
+// 31x29 Hanging Fabric Swatch (exact match to adapter.py make_swatch)
+fn build_swatch_outfit(mat_id: u64, gathered: bool) -> (DrfProfile, DrawMesh) {
+    let h = 31u64; let w = 29u64
+    let mat = fabric_by_id(mat_id)
+    let xs = Vec.filled(w, 0.0f32)
+    let ys = Vec.filled(w, 0.0f32)
+    if gathered {
+        let dx = 0.92 / (w - 1).to_f32()
+        let arc: [f32; 8] = [0.0, 0.42, 0.58, 0.25, -0.25, -0.58, -0.42, 0.0]
+        let cx = 0.0f32; let cy = 0.0f32
+        let ymin = 0.0f32; let ymax = 0.0f32
+        for c in 1u64..w {
+            let seg = (c - 1) % 7
+            let ang = 0.5 * (arc[seg + 1] + arc[seg])
+            cx += dx * cosf(ang)
+            cy += dx * sinf(ang)
+            xs.items.set(c, cx); ys.items.set(c, cy)
+            ymin = lo(ymin, cy); ymax = hi(ymax, cy)
+        }
+        let xhalf = 0.5 * cx
+        let ymid = 0.5 * (ymin + ymax)
+        for c in 0u64..w {
+            xs.items.set(c, xs[c] - xhalf)
+            ys.items.set(c, ys[c] - ymid)
+        }
+    } else {
+        for c in 0u64..w {
+            xs.items.set(c, -0.46 + 0.92 * c.to_f32() / (w - 1).to_f32())
+            ys.items.set(c, 0.0)
+        }
+    }
+    let ctrl: Vec<V> = Vec.with_capacity(h * w)
+    let pin: Vec<f32> = Vec.with_capacity(h * w)
+    for r in 0u64..h {
+        let a = r.to_f32() / (h - 1).to_f32()
+        let z = 1.45 - 1.02 * a
+        let u = clamp(a * 4.0, 0.0, 1.0)
+        for c in 0u64..w {
+            ctrl.push(v3(xs[c], ys[c], z))
+            pin.push(u)
+        }
+    }
+    let spec = PanelBuild {
+        h, w, closed: false, mat_id, reach: 1.4, clearance: mat.free_gap_mm * 0.001,
+        extension: 0.047, exposure: 1.0, preload_mult: 1.0, restore_mult: 1.0,
+        passes: 10, self_contact: true, bias_guard: false, parent: -1,
+        control: ctrl, pin
+    }
+    let (layer, patch) = compile_panel_layer(move spec, 0, 0)
+    // Match adapter.py make_swatch preload & self-collision calibration
+    for r in 0u64..h {
+        let pl = (h.to_f32() - r.to_f32()) * mat.preload
+        for c in 0u64..w {
+            let idx = r * w + c
+            let pr = layer.props[idx]
+            pr.preload = pl
+            layer.props.items.set(idx, pr)
+        }
+    }
+    layer.self_cfg = SelfConfig { spacing: 0.039, margin: 0.017, mu: (0.13 * mat.friction / 0.16) * 0.85, relax: 0.94 }
+    let layers: Vec<DrfLayer> = []
+    layers.push(move layer)
+    let patches: Vec<MeshPatch> = []
+    patches.push(move patch)
+    (DrfProfile { layers }, DrawMesh { outputs: 1, layers_mask: 0xffffffff, yup: false, patches })
+}
+
+// 2-Layer Courier Cape + Silk Half-Mantle (exact match to scenes.py cape())
+fn build_courier_outfit(mat_id: u64) -> (DrfProfile, DrawMesh) {
+    let rows = 33u64; let cols = 25u64
+    let nf = (rows + 2) / 3 // 11
+    let main_ctrl: Vec<V> = Vec.with_capacity(rows * cols)
+    let main_pin: Vec<f32> = Vec.with_capacity(rows * cols)
+    for i in 0u64..rows {
+        let v = i.to_f32() / (rows - 1).to_f32()
+        let p = ramp(i.to_f32() * 0.5)
+        for j in 0u64..cols {
+            let u = j.to_f32() / (cols - 1).to_f32() * 2.0 - 1.0
+            let x = u * (0.216 + 0.193 * v)
+            let y = 0.175 + 0.157 * v - 0.076 * u * u + (0.012 + 0.017 * v) * cosf(4.0 * PI * u)
+            let z = 1.432 - 0.928 * v - 0.052 * u * u + 0.021 * cosf(PI * u) * v
+            main_ctrl.push(v3(x, y, z))
+            main_pin.push(p)
+        }
+    }
+    let top_ctrl: Vec<V> = Vec.with_capacity(nf * cols)
+    let top_pin: Vec<f32> = Vec.with_capacity(nf * cols)
+    let top_planes: Vec<Plane> = Vec.with_capacity(nf * cols)
+    let top_links: Vec<i32> = Vec.with_capacity(nf * cols)
+    for i in 0u64..nf {
+        let v = i.to_f32() / (rows - 1).to_f32()
+        for j in 0u64..cols {
+            let idx = i * cols + j
+            let base = main_ctrl[idx]
+            let off_y = 0.018 + 0.015 * v
+            top_ctrl.push(v3(base.x, base.y + off_y, base.z))
+            top_pin.push(main_pin[idx])
+            top_planes.push(Plane { normal: v3(0.0, 1.0, 0.0), gap: off_y - 0.006 })
+            top_links.push(idx.to_i32())
+        }
+    }
+    let s0 = PanelBuild {
+        h: rows, w: cols, mat_id, reach: 0.43, clearance: 0.005, extension: 0.034,
+        exposure: 0.84, passes: 8, parent: -1, control: main_ctrl, pin: main_pin
+    }
+    let s1 = PanelBuild {
+        h: nf, w: cols, mat_id: 1, reach: 0.22, clearance: 0.005, extension: 0.04,
+        exposure: 1.0, passes: 8, parent: 0, control: top_ctrl, pin: top_pin,
+        planes: top_planes, links: top_links
+    }
+    let (l0, p0) = compile_panel_layer(move s0, 0, 0)
+    let l0_m = l0.shape.m
+    let (l1, p1) = compile_panel_layer(move s1, 1, l0_m)
+    let layers: Vec<DrfLayer> = []
+    layers.push(move l0); layers.push(move l1)
+    let patches: Vec<MeshPatch> = []
+    patches.push(move p0); patches.push(move p1)
+    (DrfProfile { layers }, DrawMesh { outputs: 1, layers_mask: 0xffffffff, yup: false, patches })
+}
+
+// Exact Courier motion schedule at time t (scenes.py courier_pose(t))
+struct CourierInput {
+    rot: Mat3 = Mat3 {},
+    root_world: V = V {},
+    pivot: V = V { x: 0.0, y: 0.0, z: 0.91 },
+    capsules: Vec<Capsule> = [],
+    streams_world: Vec<WindSource> = []
+}
+
+fn courier_pose(t: f32) -> CourierInput {
+    let speed = 3.35 * ramp((t - 0.48) / 0.52) * (1.0 - ramp((t - 2.12) / 0.06))
+    let yaw = 1.63 * ramp((t - 3.03) / 0.43)
+    let rot = mat3_rot_z(yaw)
+    let stride = sinf(TAU * 1.68 * (t - 0.48)) * 0.165 * speed / 3.35
+    let caps: Vec<Capsule> = Vec.with_capacity(5)
+    caps.push(cap_make(0.0, 0.0, 0.84, 0.157, 0.0, 0.0, 1.32, 0.146))
+    let signs: [f32; 2] = [-1.0, 1.0]
+    for s in signs {
+        caps.push(cap_make(0.105 * s, 0.0, 0.90, 0.085, 0.12 * s, s * stride, 0.45, 0.071))
+        caps.push(cap_make(0.12 * s, s * stride, 0.45, 0.070, 0.12 * s, -s * stride, 0.117, 0.058))
+    }
+    let gain = ramp((t - 4.2) / 0.42) * (1.0 - ramp((t - 6.07) / 0.56))
+    let streams: Vec<WindSource> = Vec.with_capacity(2)
+    streams.push(wind_source(2.7 * gain, 4.1 * gain, 0.5 * gain, 0.0, 0.0, 0.0, 1.0))
+    streams.push(wind_source(1.8 * gain, -3.2 * gain, 0.4 * gain, 0.0, 0.0, 3.1, -3.08))
+    CourierInput {
+        rot,
+        root_world: mat3_mul_v(rot, v3(0.0, -speed, 0.0)),
+        pivot: v3(0.0, 0.0, 0.91),
+        capsules: caps,
+        streams_world: streams
+    }
+}
+
+// Bedding / Quilt over Mattress (exact match to scenes.py bedding() + bed_hand())
+fn build_bedding_outfit(mat_id: u64) -> (DrfProfile, DrawMesh) {
+    let half_w = 0.77f32; let half_l = 1.02f32; let height = 0.564f32; let drop = 0.285f32
+    let rows = 45u64; let cols = 47u64
+    let ctrl: Vec<V> = Vec.with_capacity(rows * cols)
+    let pin: Vec<f32> = Vec.with_capacity(rows * cols)
+    let planes: Vec<Plane> = Vec.with_capacity(rows * cols)
+    for i in 0u64..rows {
+        let y = 0.65 * half_l - (1.65 * half_l + drop) * i.to_f32() / (rows - 1).to_f32()
+        let sy = -y - half_l
+        for j in 0u64..cols {
+            let x = (2.0 * j.to_f32() / (cols - 1).to_f32() - 1.0) * (half_w + drop)
+            let sx = fabsf(x) - half_w
+            ctrl.push(v3(x, y, height + 0.026))
+            let pinned = i == 0 && fabsf(x) < 0.62 * half_w
+            pin.push(if pinned { 0.0 } else { 1.0 })
+            if hi(sx, sy) < 0.004 {
+                planes.push(Plane { normal: v3(0.0, 0.0, 1.0), gap: 0.016 })
+            } else if sx >= sy {
+                let sgn = if x >= 0.0 { 1.0 } else { -1.0 }
+                planes.push(Plane { normal: v3(sgn, 0.0, 0.0), gap: hi(0.0, sx - 0.004) })
+            } else {
+                planes.push(Plane { normal: v3(0.0, -1.0, 0.0), gap: hi(0.0, sy - 0.004) })
+            }
+        }
+    }
+    let spec = PanelBuild {
+        h: rows, w: cols, mat_id, reach: hi(0.63, drop + 0.3), clearance: 0.005, extension: 0.048,
+        exposure: 1.0, preload_mult: 0.0, restore_mult: 0.065, passes: 8,
+        control: ctrl, pin, planes
+    }
+    let (l0, p0) = compile_panel_layer(move spec, 0, 0)
+    let layers: Vec<DrfLayer> = []; layers.push(move l0)
+    let patches: Vec<MeshPatch> = []; patches.push(move p0)
+    (DrfProfile { layers }, DrawMesh { outputs: 1, layers_mask: 0xffffffff, yup: false, patches })
+}
+
+fn bed_hand_capsule(t: f32) -> Capsule {
+    let half_w = 0.77f32; let half_l = 1.02f32; let height = 0.564f32
+    let lift = ramp((t - 1.45) / 1.25)
+    let x = half_w + 0.12 - 0.077 * lift + 0.43 * ramp((t - 3.1) / 1.15)
+    let z = height - 0.43 + 0.647 * lift - 0.67 * ramp((t - 4.15) / 0.8)
+    cap_make(x, -0.72 * half_l, z, 0.066, x, -0.44 * half_l, z, 0.066)
+}
+
+// Portable 33x21 Hanging Panel + Stride-2/4 LOD Levels (exact match to portable_panel.py)
+fn build_portable_panel(mat_id: u64) -> (DrfProfile, DrawMesh) {
+    let rows = 33u64; let cols = 21u64
+    let ctrl: Vec<V> = Vec.with_capacity(rows * cols)
+    let pin: Vec<f32> = Vec.with_capacity(rows * cols)
+    for r in 0u64..rows {
+        let v = r.to_f32() / (rows - 1).to_f32()
+        for c in 0u64..cols {
+            let u = c.to_f32() / (cols - 1).to_f32() - 0.5
+            ctrl.push(v3(u * (0.38 + 0.27 * v), 0.12 + 0.18 * v + 0.02 * u * u, 1.48 - v * 0.86))
+            pin.push(if r == 0 { 0.0 } else { 1.0 })
+        }
+    }
+    let mat = fabric_by_id(mat_id)
+    let spec = PanelBuild {
+        h: rows, w: cols, mat_id, reach: 0.34, clearance: mat.free_gap_mm * 0.001,
+        extension: 0.047, passes: 8, control: ctrl, pin
+    }
+    let (l0, p0) = compile_panel_layer(move spec, 0, 0)
+    // Attach LOD1 (stride 2) and LOD2 (stride 4) reduced patches
+    let rs1: Vec<u64> = []; let r1 = 0u64
+    while r1 < rows { rs1.push(r1); r1 += 2 }
+    if rs1[rs1.len() - 1] != rows - 1 { rs1.push(rows - 1) }
+    let cs1: Vec<u64> = []; let c1 = 0u64
+    while c1 < cols { cs1.push(c1); c1 += 2 }
+    if cs1[cs1.len() - 1] != cols - 1 { cs1.push(cols - 1) }
+    let pick1: Vec<i32> = Vec.with_capacity(rs1.len() * cs1.len())
+    for rr in rs1 { for cc in cs1 { pick1.push((rr * cols + cc).to_i32()) } }
+    let tri1 = grid_triangles(rs1.len(), cs1.len(), false)
+    p0.lod1 = reduced_patch_init(pick1, tri1, l0.shape.m) ?? ReducedPatch {}
+
+    let rs2: Vec<u64> = []; let r2 = 0u64
+    while r2 < rows { rs2.push(r2); r2 += 4 }
+    if rs2[rs2.len() - 1] != rows - 1 { rs2.push(rows - 1) }
+    let cs2: Vec<u64> = []; let c2 = 0u64
+    while c2 < cols { cs2.push(c2); c2 += 4 }
+    if cs2[cs2.len() - 1] != cols - 1 { cs2.push(cols - 1) }
+    let pick2: Vec<i32> = Vec.with_capacity(rs2.len() * cs2.len())
+    for rr in rs2 { for cc in cs2 { pick2.push((rr * cols + cc).to_i32()) } }
+    let tri2 = grid_triangles(rs2.len(), cs2.len(), false)
+    p0.lod2 = reduced_patch_init(pick2, tri2, l0.shape.m) ?? ReducedPatch {}
+
+    let layers: Vec<DrfLayer> = []; layers.push(move l0)
+    let patches: Vec<MeshPatch> = []; patches.push(move p0)
+    (DrfProfile { layers }, DrawMesh { outputs: 1, layers_mask: 0xffffffff, yup: false, patches })
+}
+
+// 2-Layer Pleated Gown / Skirt Showcase (inner silk petticoat + outer pleated dress)
+fn build_layered_dress(outer_mat_id: u64) -> (DrfProfile, DrawMesh) {
+    let rows = 30u64; let cols = 48u64
+    let inner_ctrl: Vec<V> = Vec.with_capacity(rows * cols)
+    let inner_pin: Vec<f32> = Vec.with_capacity(rows * cols)
+    let outer_ctrl: Vec<V> = Vec.with_capacity(rows * cols)
+    let outer_pin: Vec<f32> = Vec.with_capacity(rows * cols)
+    let outer_planes: Vec<Plane> = Vec.with_capacity(rows * cols)
+    let outer_links: Vec<i32> = Vec.with_capacity(rows * cols)
+    for r in 0u64..rows {
+        let v = r.to_f32() / (rows - 1).to_f32()
+        let p = ramp(r.to_f32() * 0.45)
+        let z = 1.05 - 0.88 * v
+        let rad_in = 0.148 + 0.195 * v
+        let rad_out = 0.164 + 0.245 * v
+        for c in 0u64..cols {
+            let ang = TAU * c.to_f32() / cols.to_f32()
+            let ca = cosf(ang); let sa = sinf(ang)
+            let pleat = (0.008 + 0.022 * v) * sinf(ang * 12.0)
+            let ri = rad_in + 0.004 * v * sinf(ang * 8.0)
+            let ro = rad_out + pleat
+            inner_ctrl.push(v3(ca * ri, sa * ri, z))
+            inner_pin.push(p)
+            outer_ctrl.push(v3(ca * ro, sa * ro, z))
+            outer_pin.push(p)
+            outer_planes.push(Plane { normal: v3(ca, sa, 0.0), gap: hi(0.004, ro - ri - 0.006) })
+            outer_links.push((r * cols + c).to_i32())
+        }
+    }
+    let s0 = PanelBuild {
+        h: rows, w: cols, closed: true, mat_id: 1, reach: 0.38, clearance: 0.005,
+        extension: 0.04, exposure: 0.72, passes: 8, parent: -1,
+        control: inner_ctrl, pin: inner_pin
+    }
+    let s1 = PanelBuild {
+        h: rows, w: cols, closed: true, mat_id: outer_mat_id, reach: 0.42, clearance: 0.006,
+        extension: 0.045, exposure: 1.0, passes: 8, parent: 0,
+        control: outer_ctrl, pin: outer_pin, planes: outer_planes, links: outer_links
+    }
+    let (l0, p0) = compile_panel_layer(move s0, 0, 0)
+    let l0_m = l0.shape.m
+    let (l1, p1) = compile_panel_layer(move s1, 1, l0_m)
+    let layers: Vec<DrfLayer> = []; layers.push(move l0); layers.push(move l1)
+    let patches: Vec<MeshPatch> = []; patches.push(move p0); patches.push(move p1)
+    (DrfProfile { layers }, DrawMesh { outputs: 1, layers_mask: 0xffffffff, yup: false, patches })
+}

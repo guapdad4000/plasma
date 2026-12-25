@@ -1,0 +1,243 @@
+namespace plasma
+
+// An impact is tied to the contact part of the cyclic walk, including
+// actor phase and manual leg keys. Reconstruct the heel where it landed,
+// so the propagating waves stay put while the foot lifts off.
+@derive(Copy)
+struct Impact6 {origin:V,age:f32,scale:f32}
+fn impact6(a:Actor4,tick:u64,side:u64) -> Impact6 {
+    let at=192*side
+    let elapsed=(motion_tick6(a,tick)+384-at)%384
+    let strike=(at+384-(a.phase%32)*12)%384
+    let foot=if side==0 {16u64} else {8u64}
+    let pose=rig4_pose(a.rig,at.to_f32()/12.0,sample_angles5(a,strike))
+    let heel=pose[foot]
+    let s=if a.rig.kind==2 {1.0f32} else {length(sub(a.rig.rest[1].origin,a.rig.rest[0].origin))/0.925}
+    let p=add(heel.pos,basis_mul(heel.rotation,vec(0.0,0.071*s,-0.103*s)))
+    let origin=scene_world4(a,p)
+    origin.z=a.position.z
+    Impact6 {origin,age:elapsed.to_f32()/300.0,scale:s*a.size}
+}
+fn stepping6(a:Actor4) -> bool {
+    a.walk && a.rig.kind!=0 && a.rig.rest.len()>=22 && a.angles.len()>=22
+}
+
+// Evaluate both contact poses once per walking actor. The floor, the
+// reflected image and all heel spray use the same frame and same rig.
+// Only the poses are parallel. Compositing stays in stable object order.
+@derive(Copy)
+struct Footfalls7 {left:Impact6,right:Impact6}
+fn contacts7(w:World4,tick:u64) -> Vec<Footfalls7> needs {std.tasks.Tasks} {
+    if !w.director.water && !w.director.particles {return []}
+    std.tasks.for_n_bounded(w.objects.len(),12,{ i =>
+        let a=w.objects[i]
+        if a.visible && stepping6(a) {
+            Footfalls7 {left:impact6(a,tick,0),right:impact6(a,tick,1)}
+        } else {
+            let off=Impact6 {origin:V {},age:2.0,scale:0.0}
+            Footfalls7 {left:off,right:off}
+        }
+    })
+}
+
+// A radial wave train propagates from the impact. The three crests have
+// slightly different phase velocities. Invert the ground projection at
+// each sample and use the slope of a compact wave to reflect the studio
+// lights. Taper both the crest edges and the end of the cyclic lifetime.
+fn ripple6(mut p:Pad4,cam:View4,hit:Impact6,light:f32) {
+    let c=screen4(cam,hit.origin)
+    let scale_px=raster_scale(cam)*hit.scale
+    let pitch=absf(rad(cam.pitch).sin())
+    if scale_px<4.0 || pitch<0.005 || hit.age<=0.0 || hit.age>=1.27 {return}
+    let fade=(1.0-ease(0.30,1.27,hit.age))*ease(0.005,0.067,pitch)/(1.0+1.2*hit.age)
+    let glow=rad(light)
+    let lx=glow.sin()
+    let ly=glow.cos()
+    let jitter=0.023*(4.6*hit.age).sin()
+    let crest:[f32;3]=[0.0;3]
+    let gain:[f32;3]=[0.0;3]
+    for n in 0u64..3u64 {
+        let k=n.to_f32()
+        let t=hit.age-0.054*k
+        crest[n]=(0.032+(0.725-0.035*k)*t)*scale_px
+        gain[n]=ease(0.0,0.075,t)*fade/(1.0+0.51*k)
+    }
+    // Limit the projected width at edge-on views to soften pixel phase.
+    let width=hi(1.38/pitch,(0.029+0.009*hit.age)*scale_px)
+    let inv=1.0/width
+    let r=crest[0]*1.05+width
+    let inner=hi(0.0,crest[2]*0.96-width)
+    if r>2.0*(p.w+p.h).to_f32() || c.x+r<0.0 || c.x-r>p.w.to_f32() ||
+       c.y+r*pitch<0.0 || c.y-r*pitch>p.h.to_f32() {return}
+    let y0=hi(0.0,c.y-r*pitch).to_i32()
+    let y1=lo(p.h.to_f32(),c.y+r*pitch+1.0).to_i32()
+    for y in y0..y1 {
+        let dy=(y.to_f32()+0.5-c.y)/pitch
+        let outer_x=hi(0.0,r*r-dy*dy).sqrt()
+        let inner_x=hi(0.0,inner*inner-dy*dy).sqrt()
+        let x0=hi(0.0,c.x-outer_x).to_i32()
+        let x1=lo(p.w.to_f32(),c.x+outer_x+1.0).to_i32()
+        if x1<=x0 {continue}
+        for x in x0..x1 {
+            let dx=x.to_f32()+0.5-c.x
+            if absf(dx)<inner_x {continue}
+            let distance=hi(0.0001,(dx*dx+dy*dy).sqrt())
+            let ux=dx/distance
+            let uy=dy/distance
+            let wave=distance*(1.0+jitter*ux*uy+0.009*(2.0*ux*ux-1.0)*(4.0*uy*uy-1.0))
+            let slope=0.0f32
+            for n in 0u64..3u64 {
+                let q=(wave-crest[n])*inv
+                if absf(q)<1.0 {slope+=3.49*gain[n]*q*sq(1.0-q*q)}
+            }
+            if absf(slope)<0.002 {continue}
+            let spec=sat(absf(lx*ux+ly*uy))
+            let shine=sat(absf(slope)*(0.34+0.66*sq(spec)))
+            let amount=sat(shine*0.8)
+            let color=if slope<0.0 {mix4(0xbc002e,0xffacb9,(243.0*sq(spec)).to_u32())} else {0x0f0409u32}
+            dot4(mut p,x,y,color,(amount*247.0).to_u32())
+        }
+    }
+}
+fn water6(mut p:Pad4,cam:View4,w:World4,hits:[Footfalls7]) {
+    if !w.director.water {return}
+    for hit in hits {
+        if hit.left.scale<=0.0 {continue}
+        ripple6(mut p,cam,hit.left,w.light)
+        ripple6(mut p,cam,hit.right,w.light)
+    }
+}
+
+// Particle coverage tests the same Z buffer as the scene for every
+// fragment. It leaves both object picking and the underlying depth intact.
+fn ember6(mut p:Pad4,cam:View4,depth:[f32],pos:V,size:f32,level:f32) {
+    let v=screen4(cam,pos)
+    let r=within4(size*raster_scale(cam),0.55,3.8)
+    let reach=r*3.0
+    if level<=0.0 || v.x< -reach || v.x>p.w.to_f32()+reach || v.y< -reach || v.y>p.h.to_f32()+reach {return}
+    let x0=hi(0.0,v.x-reach).to_i32()
+    let x1=lo(p.w.to_f32(),v.x+reach+1.0).to_i32()
+    let y0=hi(0.0,v.y-reach).to_i32()
+    let y1=lo(p.h.to_f32(),v.y+reach+1.0).to_i32()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i=(x+y*p.w).to_u64()
+            if depth[i]>=v.z {continue}
+            let d=(sq(x.to_f32()+0.5-v.x)+sq(y.to_f32()+0.5-v.y))/sq(r)
+            if d>=9.0 {continue}
+            let color=mix4(0xef0038,0xffc4cb,(sat(1.0-2.1*d)*236.0).to_u32())
+            let alpha=sat(0.94*sat(1.14-d)+0.25*sq(1.0-d/9.0))
+            dot4(mut p,x,y,color,(255.0*level*alpha).to_u32())
+        }
+    }
+}
+fn particles6(mut p:Pad4,cam:View4,w:World4,tick:u64,depth:[f32],hits:[Footfalls7]) {
+    if !w.director.particles || hits.len()!=w.objects.len() || depth.len()!=p.w.to_u64()*p.h.to_u64() {return}
+    for index in 0u64..w.objects.len() {
+        let a=w.objects[index]
+        if !a.visible || a.rig.rest.len()==0 {continue}
+        let rng=Stream {state:hash32(8734+index.to_u32())}
+        let time=motion_tick6(a,tick).to_f32()/384.0
+        let size=a.size*a.height/1.85
+        // Buoyant motes with a low-frequency crosswind. Each particle fades
+        // in and out outside the visible portion of its cyclic lifetime.
+        for i in 0u64..66u64 {
+            let t=fract(time+rng.next())
+            let angle=TAU*rng.next()+t*1.4
+            let span=rng.between(0.25,0.87)
+            let wind=0.105*(6.1*t+angle).sin()
+            let h=t*rng.between(0.34,2.27)
+            let delta=vec(angle.cos()*span+wind,angle.sin()*span,h)
+            let v=add(a.position,scale(delta,size))
+            let bright=ease(0.0,0.15,t)*(1.0-ease(0.46,1.0,t))*rng.between(0.36,0.85)
+            ember6(mut p,cam,depth,v,rng.between(0.002,0.007)*size,bright)
+        }
+        if !stepping6(a) {continue}
+        // Short ballistic bursts at heel strikes. Gravity is 9.81 m/s² in
+        // rig space. Samples below the ground plane have already landed.
+        for side in 0u64..2u64 {
+            let hit=if side==0 {hits[index].left} else {hits[index].right}
+            if hit.age>=0.68 {continue}
+            let seed=Stream {state:hash32(492+index.to_u32()*2+side.to_u32())}
+            for i in 0u64..26u64 {
+                let age=hit.age-seed.between(0.0,0.065)
+                let angle=TAU*seed.next()
+                let speed=seed.between(0.24,1.32)
+                let kick=seed.between(0.74,2.47)
+                let radius=seed.between(0.002,0.008)
+                let h=age*(kick-4.905*age)
+                if h<=0.0 {continue}
+                let distance=0.052+age*speed
+                let local=vec(distance*angle.cos(),distance*angle.sin(),h)
+                let v=add(hit.origin,scale(local,hit.scale))
+                ember6(mut p,cam,depth,v,radius*hit.scale,ease(0.0,0.031,h))
+            }
+        }
+    }
+}
+
+// Screen-space reflection in the floor plane. Reconstruct world height
+// from camera Y and Z, then reflect it before projecting back. Restrict
+// work to the vicinity of each actor's feet. Blank depth is the only
+// destination, so no reflection can feed back into the source image.
+fn reflection6(mut p:Pad4,cam:View4,w:World4,tick:u64,depth:[f32],ids:[u32]) {
+    if !w.director.water || cam.pitch<=0.0 || cam.pitch>=53.0 || ids.len()!=depth.len() || depth.len()!=p.w.to_u64()*p.h.to_u64() {return}
+    let pitch=rad(cam.pitch)
+    let cp=pitch.cos()
+    let sp=pitch.sin()
+    let gain=ease(0.0,0.078,sp)*(1.0-ease(0.36,0.80,sp))
+    let density=raster_scale(cam)
+    let offset=raster_offset(cam).y
+    for index in 0u64..w.objects.len() {
+        let a=w.objects[index]
+        if !a.visible || a.rig.rest.len()==0 {continue}
+        let size=a.size*a.height/1.85
+        let unit_px=size*density
+        let c=screen4(cam,a.position)
+        let span=unit_px*0.66
+        if unit_px<4.0 || c.x+span<0.0 || c.x-span>p.w.to_f32() ||
+           c.y+span<0.0 || c.y-span*sp>p.h.to_f32() {continue}
+        let x0=hi(0.0,c.x-span).to_i32()
+        let x1=lo(p.w.to_f32(),c.x+span+1.0).to_i32()
+        let y0=hi(0.0,c.y-span*(0.8+sp)).to_i32()
+        let y1=lo(p.h.to_f32(),c.y+sp*span+1.0).to_i32()
+        let phase=motion_tick6(a,tick).to_f32()*(TAU/384.0)
+        for y in y0..y1 {
+            let base=(offset-y.to_f32()-0.5)*cp/density+cam.center.z-a.position.z
+            let lane=(c.y-y.to_f32())/unit_px
+            let wave=(52.0*lane-2.0*phase).sin()+0.62*(136.0*lane+3.0*phase).cos()
+            let weight=(0.79+0.17*wave)*gain
+            let shift=wave*lo(0.021*unit_px,15.0)
+            let base_i=(y*p.w).to_u64()
+            let owner=std.simd.u32x8.splat(index.to_u32()+1)
+            let col=x0
+            while col<x1 {
+                let x=col
+                let i=base_i+x.to_u64()
+                if x+8<=x1 && !std.simd.boolx8.any(std.simd.u32x8.load_slice(ids,i)==owner) {
+                    col+=8
+                    continue
+                }
+                col+=1
+                if ids[i]!=index.to_u32()+1 || depth[i]< -1.0e18 {continue}
+                let h=(base+depth[i]*sp)/size
+                if h<=0.0 || h>=0.53 {continue}
+                let dy=2.0*h*unit_px*cp
+                let target=y.to_f32()+dy
+                if target>=p.h.to_f32() {continue}
+                let u=x+((0.055+h)*shift).round().to_i32()
+                if u<0 || u>=p.w {continue}
+                let v=target.to_i32()
+                let amount=weight*(1.0-ease(0.01,0.53,h))
+                let tint=mix4(p.pixels[i],0x6f0727,54)
+                let frac=target-v.to_f32()
+                if depth[(v*p.w+u).to_u64()]< -1.0e18 {
+                    dot4(mut p,u,v,tint,((88.0-59.0*frac)*amount).to_u32())
+                }
+                if v+1<p.h && depth[((v+1)*p.w+u).to_u64()]< -1.0e18 {
+                    dot4(mut p,u,v+1,tint,((29.0+59.0*frac)*amount).to_u32())
+                }
+            }
+        }
+    }
+}

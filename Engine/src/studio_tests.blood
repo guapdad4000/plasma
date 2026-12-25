@@ -1,0 +1,125 @@
+namespace plasma
+
+fn near_optics(a: V, b: V) -> bool { length(sub(a,b)) < 1.0e-5 }
+
+fn optical_plane(mut m: Mesh, z: f32, kind: u32, flip: bool) {
+    let a = put(mut m,Vertex { p: vec(-2.0,-2.0,z) })
+    let b = put(mut m,Vertex { p: vec(2.0,-2.0,z) })
+    let c = put(mut m,Vertex { p: vec(0.0,2.0,z) })
+    if flip { mesh_face(mut m,a,c,b,kind) } else { mesh_face(mut m,a,b,c,kind) }
+}
+
+test "perspective focus and lens constraints" {
+    let eye = V { z: 2.0 }
+    let up = V { y: 1.0 }
+    let .Some(camera) = lens(eye,V {},90.0,0.2,up) else {
+        assert false
+        return
+    }
+    for i in 0u32..12u32 {
+        let ray = lens_ray(camera,0.75,0.25,Samples { pixel: 42, step: i })
+        assert near_optics(ray_at(ray,-ray.o.z/ray.d.z),vec(1.0,1.0,0.0))
+    }
+    assert lens(eye,V {},90.0,0.0,eye) is .None
+    assert lens(eye,V {},179.0,0.0,up) is .None
+    assert lens(eye,V {},90.0,-0.1,up) is .None
+    assert lens(eye,eye,90.0,0.0,up) is .None
+}
+
+test "overhead softbox and window" {
+    let p = V { y: 3.0 }
+    let .Some(top) = softbox(p,V {},splat(1.0),1.0,2.0,3.0,1.0,0.4) else {
+        assert false
+        return
+    }
+    assert absf(length(top.axis)-1.0) < 1.0e-5
+    assert absf(length(top.up)-1.0) < 1.0e-5
+    assert absf(dot(top.axis,top.up)) < 1.0e-5
+    assert near_optics(panel_sample(top,0.5,0.5),p)
+    assert silk(top,V {},neg(unit(p)),0.1) == 0.0
+    let clear = silk(top,V {},unit(p),0.1)
+    top.window = true
+    let obstructed = silk(top,V {},unit(p),0.1)
+    assert obstructed < clear && obstructed > 0.0
+    assert softbox(p,p,V {},1.0,1.0,1.0,1.0,0.0) is .None
+    assert softbox(p,V {},V {},1.0,0.0,1.0,1.0,0.0) is .None
+}
+
+test "dielectric reflection transmission and absorption" {
+    let n = V { z: 1.0 }
+    let head = dielectric(neg(n),n,1.0,1.5)
+    assert absf(head.reflection-0.04) < 1.0e-6 && near_optics(head.transmitted,neg(n))
+    let d = unit(vec(0.8,0.0,-0.6))
+    let entry = dielectric(d,n,1.0,1.5)
+    assert absf(entry.transmitted.x*1.5-d.x) < 1.0e-6
+    let back = dielectric(neg(entry.transmitted),neg(n),1.5,1.0)
+    assert near_optics(back.transmitted,neg(d)) && absf(entry.reflection-back.reflection) < 1.0e-6
+    let internal = dielectric(d,n,1.5,1.0)
+    assert internal.reflection == 1.0 && near_optics(internal.transmitted,V {})
+    assert dielectric(V { x: 1.0 },n,1.0,1.0).reflection == 0.0
+    let dye = Medium { ior: 1.36, absorption: vec(0.1,0.3,0.5) }
+    assert near_optics(transmit(dye,3.0),mul(transmit(dye,2.0),transmit(dye,1.0)))
+}
+
+test "normal incidence slab and bounded reflections" {
+    let m = mesh_new()
+    optical_plane(mut m,-1.0,CRYSTAL,true)
+    optical_plane(mut m,1.0,CRYSTAL,false)
+    assert build(mut m)
+    let r = Ray { o: V { z: 3.0 }, d: V { z: -1.0 } }
+    let glass = Medium { ior: 1.5, absorption: vec(0.0,0.5,1.0) }
+    let c = transport(m,r,{ _v,_k,_entering => boundary(glass,Medium {}) },
+                      { ray,_blur => if ray.d.z < 0.0 { splat(1.0) } else { V {} } },
+                      { _v,_n => V {} },4,0)
+    let expected = scale(vexp(vec(0.0,-1.0,-2.0)),sq(0.96))
+    assert length(sub(c,expected)) < 0.0001
+    let unresolved = transport(m,r,{ _v,_k,_entering => boundary(glass,Medium {}) },
+                               { _ray,_blur => splat(1.0) },{ _v,_n => V {} },1,0)
+    assert near_optics(unresolved,V {})
+    // Baselines from the C++ implementation with float contraction disabled.
+    let baseline = [vec(1.19807994,0.271258622,0.0374253616),
+                    vec(1.23651195,0.307250679,0.0496280044),
+                    vec(1.23842883,0.307309419,0.0496290997)]
+    for i in 0u32..3u32 {
+        let lit = transport(m,r,{ _v,_k,_entering => boundary(glass,Medium {}) },
+                           { ray,blur => vec(0.9-0.4*ray.d.z+blur,0.8+0.17*ray.d.y,0.3) },
+                           { _v,_n => vec(0.9,0.7,0.4) },12,i)
+        assert near_optics(lit,baseline[i.to_u64()])
+    }
+    let flat = transport(m,r,{ _v,_k,_entering =>
+                            Surface { albedo: vec(0.63,0.24,0.15), f0: vec(0.3,0.13,0.1), roughness: 0.2 }
+                         },{ ray,blur => vec(0.9-0.4*ray.d.z+blur,0.8+0.17*ray.d.y,0.3) },
+                         { _v,_n => vec(0.9,0.7,0.4) },4,2)
+    assert near_optics(flat,vec(0.606899977,0.250160009,0.0840000063))
+}
+
+test "gel with bubble under two panels matches C++" {
+    let m = mesh_new()
+    optical_plane(mut m,-1.0,GEL,true)
+    optical_plane(mut m,1.0,GEL,false)
+    optical_plane(mut m,0.67,AIR,false)
+    assert build(mut m)
+    let studio = studio_new()
+    let .Some(key) = softbox(V { z: 3.0 },V {},vec(1.0,0.4,0.3),3.0,2.0,1.8,1.2,0.2) else {
+        assert false
+        return
+    }
+    let .Some(back) = softbox(vec(2.0,0.0,-3.0),V {},vec(0.3,0.5,1.0),2.0,2.0,4.0,1.0,0.3) else {
+        assert false
+        return
+    }
+    key.window = true
+    studio.lights.push(move key)
+    studio.lights.push(move back)
+    studio.ambient = vec(0.17,0.21,0.15)
+    let r = Ray { o: V { z: 3.0 }, d: V { z: -1.0 } }
+    let h = trace(m,r,VISIBLE,1.0e15,false)
+    let s = Samples { pixel: 42, step: 3 }
+    let c = studio_trace(m,studio,r,h,s,V {},{ _v,_k =>
+        Finish { base: vec(0.72,0.5,0.13), bump: vec(0.025,0.0,0.012), tint: vec(0.75,0.53,0.41),
+                 rough: 0.23, gloss: 0.82, wrap: 0.28, gel: 0.79, diffuse_back: 0.31 }
+    })
+    assert near_optics(c,vec(0.260482639,0.108804762,0.0231626183))
+    let bg = vec(0.5,0.7,0.6)
+    assert near_optics(studio_trace(m,studio,r,Hit {},s,bg,{ _v,_k => Finish {} }),bg)
+}

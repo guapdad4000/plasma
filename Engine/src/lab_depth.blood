@@ -1,0 +1,154 @@
+namespace plasma
+
+// Lab01 sphere_depth.hpp. Camera looks down -Z. The viewport scale
+// follows height, so a rectangular image preserves the radius in pixels.
+@derive(Copy)
+struct LabSphere { x:f64,y:f64,z:f64,r2:f64 }
+
+fn lab_depth_bound(value:f64,limit:u64) -> u64 {
+    if !(value>0.0) {0} else if value>=limit.to_f64() {limit} else {value.to_u64()}
+}
+
+fn lab_sphere_depth(spheres:[LabSphere],mut depth:Vec<f64>,width:u64,height:u64,shift_pixels:f64)
+    fails {std.Malformed} {
+    if width==0 || height==0 || width>16384 || height>16384 || depth.len()!=width*height ||
+       !shift_pixels.is_finite() {fail std.Malformed {at:0}}
+    let scale_y=height.to_f64()*0.5
+    let center_x=width.to_f64()*0.5
+    // The horizontal sample positions do not depend on the row or the
+    // sphere. Hoist the exact division; reciprocal scaling changes bits.
+    let coords:Vec<f64> = Vec.with_capacity(width)
+    for i in 0u64..width {coords.push((i.to_f64()-center_x+shift_pixels)/scale_y)}
+    for b in spheres {
+        if b.r2<0.0 || !b.r2.is_finite() || !b.x.is_finite() || !b.y.is_finite() || !b.z.is_finite() {
+            fail std.Malformed {at:1}
+        }
+        let r=b.r2.sqrt()*scale_y
+        let cx=b.x*scale_y+center_x-shift_pixels
+        let cy=b.y*scale_y+scale_y
+        let left=lab_depth_bound(cx-r-1.0,width)
+        let right=lab_depth_bound(cx+r+2.0,width)
+        let bottom=lab_depth_bound(cy-r-1.0,height)
+        let top=lab_depth_bound(cy+r+2.0,height)
+        for j in bottom..top {
+            let dy=(j.to_f64()-scale_y)/scale_y-b.y
+            for i in left..right {
+                let dx=coords[i]-b.x
+                let d=b.r2-dx*dx-dy*dy
+                if d>=0.0 {
+                    let index=j*width+i
+                    let z=b.z+d.sqrt()
+                    if z>depth[index] {depth.items.set(index,z)}
+                }
+            }
+        }
+    }
+}
+
+fn lab_depth_balls() -> Vec<LabSphere> {
+    let balls:Vec<LabSphere> = Vec.with_capacity(89)
+    for i in 0i32..89i32 {
+        let r=(i%7+8).to_f64()*0.011
+        balls.push(LabSphere {x:((i*131)%97-48).to_f64()/71.0,
+                              y:((i*67)%89-44).to_f64()/55.0,
+                              z:((i*37)%53).to_f64()/71.0,r2:r*r})
+    }
+    balls
+}
+
+// Independent full scan. No projection bounds or early exits.
+priv fn lab_depth_brute(balls:[LabSphere],mut depth:Vec<f64>,w:u64,h:u64,shift:f64) {
+    let scale_y=h.to_f64()*0.5
+    let center_x=w.to_f64()*0.5
+    for j in 0u64..h {
+        let y=(j.to_f64()-scale_y)/scale_y
+        for i in 0u64..w {
+            let x=(i.to_f64()-center_x+shift)/scale_y
+            let best= -1.0f64
+            for p in balls {
+                let dx=x-p.x
+                let dy=y-p.y
+                let d=p.r2-dx*dx-dy*dy
+                if d>=0.0 {
+                    let z=p.z+d.sqrt()
+                    if z>best {best=z}
+                }
+            }
+            depth.items.set(j*w+i,best)
+        }
+    }
+}
+
+priv fn lab_depth_timed(balls:[LabSphere],mut depth:Vec<f64>,shift:f64,boxes:bool) -> u64
+    needs {std.sys.Clock} fails {std.Malformed} {
+    let start=std.sys.Clock.now()
+    if boxes {
+        for v in mut depth {v= -1.0}
+        lab_sphere_depth(balls,mut depth,384,384,shift)?
+    } else {lab_depth_brute(balls,mut depth,384,384,shift)}
+    std.sys.Clock.now()-start
+}
+
+fn lab_bad_viewport(balls:[LabSphere],mut depth:Vec<f64>,w:u64,h:u64,shift:f64) -> bool {
+    try {
+        lab_sphere_depth(balls,mut depth,w,h,shift)?
+        false
+    } catch {std.Malformed {..} => true}
+}
+
+// optimize.cpp alternates the timing order. Comparison and CSV formatting
+// run outside both measured intervals. Each row is frame, scan ms, boxes ms.
+fn depth_bench() needs {std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    let balls=lab_depth_balls()
+    let a=Vec.filled(384*384,0.0f64)
+    let b=Vec.filled(384*384,0.0f64)
+    for f in 0u64..84u64 {
+        let shift=f.to_f64()*0.125
+        let scan:u64=0
+        let boxes:u64=0
+        if f%2==1 {
+            scan=lab_depth_timed(balls,mut a,shift,false)?
+            boxes=lab_depth_timed(balls,mut b,shift,true)?
+        } else {
+            boxes=lab_depth_timed(balls,mut b,shift,true)?
+            scan=lab_depth_timed(balls,mut a,shift,false)?
+        }
+        for i in 0u64..a.len() {
+            if a[i].to_bits()!=b[i].to_bits() {fail std.Malformed {at:f*a.len()+i}}
+        }
+        let t1=std.text.fmt_f64_fixed(scan.to_f64()/1000000.0,8)
+        let t2=std.text.fmt_f64_fixed(boxes.to_f64()/1000000.0,8)
+        std.sys.Stdio.write_out("$f,$t1,$t2\n")?
+    }
+    if !lab_bad_viewport(balls,mut b,0,1,0.0) {fail std.Malformed {at:0}}
+}
+
+test "lab projected sphere bounds agree with every sample on a clipped rectangular viewport" {
+    let balls=lab_depth_balls()
+    assert balls.len()==89
+    let a=Vec.filled(49*37,0.0f64)
+    let b=Vec.filled(49*37,0.0f64)
+    for f in 0i32..84i32 {
+        let shift=(f-42).to_f64()*0.125
+        lab_depth_brute(balls,mut a,49,37,shift)
+        for v in mut b {v= -1.0}
+        lab_sphere_depth(balls,mut b,49,37,shift)?
+        for i in 0u64..a.len() {assert a[i].to_bits()==b[i].to_bits()}
+    }
+}
+
+test "lab sphere depth preserves nearer samples and rejects malformed inputs" {
+    let depth=Vec.filled(64,-1.0f64)
+    let sphere=LabSphere {x:0.0,y:0.0,z:0.5,r2:0.25}
+    depth.items.set(35,2.0)
+    lab_sphere_depth([sphere],mut depth,8,8,0.0)?
+    assert depth[35]==2.0 && depth[36]==1.0 && depth[38]==0.5 && depth[39]== -1.0
+    assert lab_bad_viewport([sphere],mut depth,0,0,0.0)
+    assert lab_bad_viewport([sphere],mut depth,8,9,0.0)
+    assert lab_bad_viewport([sphere],mut depth,8,8,std.f64.NAN)
+    sphere.r2= -0.01
+    assert lab_bad_viewport([sphere],mut depth,8,8,0.0)
+    sphere.r2=0.0
+    sphere.x=std.f64.INFINITY
+    assert lab_bad_viewport([sphere],mut depth,8,8,0.0)
+}

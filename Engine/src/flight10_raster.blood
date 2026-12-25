@@ -1,0 +1,584 @@
+namespace plasma
+
+// Fast pure-Blood 24-thread band rasterizer and Flight studio/disc shader for Plasma 1.0.
+// Uses 24 thread-matched face bins, 8-row fine load-balanced bands, single-pixel fast path,
+// and persistent zero-alloc buffers across all stages.
+
+const BAND10:u64=8
+const WORKERS10:u64=24
+
+@derive(Copy)
+struct Pixel10 {
+    r:f32=0.0,g:f32=0.0,b:f32=0.0,
+    z:f32=1.0e8,
+    vx:f32=0.0,vy:f32=0.0,
+    grp:u8=5
+}
+
+@derive(Copy)
+struct SkyCell10 {
+    r:f32=0.0,g:f32=0.0,b:f32=0.0,depth:f32=98.0,
+    mr:f32=0.0,mg:f32=0.0,mb:f32=0.0,mt:f32=1.0,
+    sr:f32=0.0,sg:f32=0.0,sb:f32=0.0,st:f32=1.0,sm:f32=0.0
+}
+
+@derive(Copy)
+struct SkyBg10 {r:f32=0.0,g:f32=0.0,b:f32=0.0,depth:f32=98.0}
+
+@derive(Copy)
+struct SkyFg10 {mr:f32=0.0,mg:f32=0.0,mb:f32=0.0,mt:f32=1.0}
+
+@derive(Copy)
+struct SkyStep10 {sr:f32=0.0,sg:f32=0.0,sb:f32=0.0,st:f32=1.0,sm:f32=0.0}
+
+@derive(Copy)
+struct TileVel10 {vx:f32=0.0,vy:f32=0.0,mag:f32=0.0}
+
+struct Film10 {
+    w:u64=0,
+    h:u64=0,
+    px:Vec<Pixel10> = [],
+    bins:Vec<Bin8> = [],
+    work:Vec<V> = [],
+    sky_cells:Vec<SkyCell10> = [],
+    sky_bg:Vec<SkyBg10> = [],
+    sky_fg:Vec<SkyFg10> = [],
+    sky_step:Vec<SkyStep10> = [],
+    sky_w:u64=0,
+    sky_h:u64=0,
+    bloom_a:Vec<V> = [],
+    bloom_b:Vec<V> = [],
+    bloom_c:Vec<V> = [],
+    bloom_w:u64=0,
+    bloom_h:u64=0,
+    aura_a:Vec<f32> = [],
+    aura_b:Vec<f32> = [],
+    aura_w:u64=0,
+    aura_h:u64=0,
+    tile_v:Vec<TileVel10> = [],
+    tile_d:Vec<TileVel10> = [],
+    tile_w:u64=0,
+    tile_h:u64=0,
+    pixels:Vec<u32> = []
+}
+
+fn ensure_film10(mut f:Film10,w:u64,h:u64) {
+    if f.w==w && f.h==h && f.px.len()==w*h {return}
+    f.w=w
+    f.h=h
+    let n=w*h
+    f.px=Vec.filled(n,Pixel10 {})
+    f.work=Vec.filled(n,V {})
+    f.pixels=Vec.filled(n,0u32)
+    // Persistent per-worker face bins (ZERO malloc/realloc/free during playback!)
+    let nb=(h+BAND10-1)/BAND10
+    f.bins.clear()
+    f.bins.reserve(WORKERS10)
+    for _ in 0u64..WORKERS10 {
+        let bin=Bin8 {}
+        bin.bands.reserve(nb)
+        for _ in 0u64..nb {bin.bands.push(Rows8 {})}
+        f.bins.push(move bin)
+    }
+    // High-res quincunx volumetric sky grid (480x270 at 1280x720, 720x405 at 1920x1080 — multiple of 16 -> 8-wide AVX2!)
+    let sw=((w*3/8+15)/16)*16
+    if sw<64 {sw=64}
+    if sw>720 {sw=720}
+    let sh=(h*sw+w-1)/w
+    f.sky_w=sw
+    f.sky_h=sh
+    f.sky_cells=Vec.filled(sw*sh,SkyCell10 {})
+    f.sky_bg=Vec.filled(sw*sh,SkyBg10 {})
+    f.sky_fg=Vec.filled(sw*sh,SkyFg10 {})
+    f.sky_step=Vec.filled(sw*sh,SkyStep10 {})
+    // Quarter-res bloom & aura (320x180 at 1280x720 -> zero alloc, ultra-fast!)
+    let bw=(w+3)/4
+    let bh=(h+3)/4
+    f.bloom_w=bw
+    f.bloom_h=bh
+    f.bloom_a=Vec.filled(bw*bh,V {})
+    f.bloom_b=Vec.filled(bw*bh,V {})
+    f.bloom_c=Vec.filled(bw*bh,V {})
+    f.aura_w=bw
+    f.aura_h=bh
+    f.aura_a=Vec.filled(bw*bh,0.0f32)
+    f.aura_b=Vec.filled(bw*bh,0.0f32)
+    let tw=(w+15)/16
+    let th=(h+15)/16
+    f.tile_w=tw
+    f.tile_h=th
+    f.tile_v=Vec.filled(tw*th,TileVel10 {})
+    f.tile_d=Vec.filled(tw*th,TileVel10 {})
+}
+
+// Precomputed normalized studio lighting vectors.
+const KEY10_X:f32=0.545312
+const KEY10_Y:f32=-0.450100
+const KEY10_Z:f32=0.709771
+const FILL10_X:f32=-0.599765
+const FILL10_Y:f32=-0.799686
+const FILL10_Z:f32=0.027989
+const BACK10_X:f32=-0.531390
+const BACK10_Y:f32=0.593385
+const BACK10_Z:f32=0.602242
+const HALF10_X:f32=0.320494
+const HALF10_Y:f32=-0.852291
+const HALF10_Z:f32=0.417150
+const RIM10_X:f32=0.728451
+const RIM10_Y:f32=0.385651
+const RIM10_Z:f32=0.567763
+
+@inline(always)
+fn disc_spectrum10(x:f32) -> V {
+    vec(1.34*fast_bell((x-0.74)/0.27)+0.46*fast_bell((x+0.89)/0.22),
+        0.82*fast_bell((x-0.04)/0.42)+0.33*fast_bell((x-0.51)/0.29),
+        1.29*fast_bell((x+0.52)/0.39))
+}
+
+@inline(always)
+fn disc10(n:V,attr:V,t:f32,spin:f32) -> V {
+    let u=attr.x
+    let w=attr.y
+    let r=(u*u+w*w).sqrt()
+    let grazing=1.0-absf(n.y)
+    let env= -2.0*n.y*n.z
+    let a=w.atan2(u)+spin+0.25*env+0.34*(t*2.12).sin()
+    let horizon=0.89*env+0.15*(a*2.0+0.1).sin()
+    let panel=0.21+0.33*ease(-0.5,0.3,horizon)+0.18*(2.0*a+0.3).sin()+0.13*(5.0*a+0.55).cos()
+    let silver=add(scale(vec(0.84,0.88,1.0),hi(0.048,panel)),scale(vec(0.06,0.073,0.1),grazing))
+    let key=scale(vec(1.18,1.04,0.83),0.88*fast_bell((a-0.98).sin()/0.26)+0.36*fast_bell((a+1.12).sin()/0.16))
+    let streak=scale(vec(1.48,1.55,1.79),0.59*fast_bell((a-0.76).sin()/0.055)+1.24*fast_bell((a-1.25).sin()/0.06))
+    let coat=add(add(silver,key),streak)
+    let bright=if r<0.129 || r>0.9963 {
+        add(scale(coat,1.47),vec(0.53,0.51,0.59))
+    } else if r<0.24 {
+        let rings=fast_bell((r-0.143)/0.009)+fast_bell((r-0.211)/0.004)+fast_bell((r-0.234)/0.003)
+        add(vec(0.05,0.055,0.072),scale(coat,0.41-0.31*fast_bell((r-0.207)/0.016)+1.1*rings))
+    } else if r<0.397 {
+        let rings=0.69*fast_bell((r-0.26)/0.008)+0.85*fast_bell((r-0.328)/0.004)+0.79*fast_bell((r-0.38)/0.007)
+        let c=add(scale(coat,0.34+0.65*ease(0.337,0.342,r)+rings),splat(0.013))
+        scale(c,0.87+0.09*(240.0*r).cos())
+    } else {
+        let tilt=sat(1.0-grazing).acos()
+        let h=(2.0*a-0.44+0.44*tilt+0.14*r).sin()
+        let fire=add(scale(disc_spectrum10(h*1.43),0.69+0.28*(2.0*a).cos()+0.22*r),
+            scale(disc_spectrum10((a-1.76+0.23*r).sin()*3.75),0.47))
+        let groove=1.0+0.013*(490.0*r).sin()+0.03*(134.0*r).cos()
+        let polished=scale(add(add(scale(silver,0.52),scale(key,0.66)),add(streak,fire)),groove)
+        let lacquer=0.42+1.65*fast_bell((r-0.403)/0.007)+1.5*fast_bell((r-0.986)/0.005)
+        mix(scale(coat,lacquer),polished,ease(0.407,0.42,r)*ease(0.981,0.97,r))
+    }
+    let contact=ease(9.15,9.36,t)
+    if contact<=0.0 {return bright}
+    let cs=spin.cos()
+    let sn=spin.sin()
+    let x=(cs*u-sn*w)*213.0
+    let y=(sn*u+cs*w)*213.0
+    let shade=0.14*fast_bell(x/112.0)*fast_bell((y-14.0)/95.0)
+    let yaw0=rad(28.0);let c0=yaw0.cos();let s0=yaw0.sin()
+    let u0=x+50.0;let w0=y+12.0
+    let a0=u0*c0-w0*s0;let b0=u0*s0+w0*c0+12.0
+    shade+=0.43*fast_bell(a0/40.0)*fast_bell(b0/65.0)+0.48*(1.0-ease(0.68,1.64,sq(a0/31.0)+sq(b0/48.0)))
+    let yaw1=rad(-4.0);let c1=yaw1.cos();let s1=yaw1.sin()
+    let u1=x-50.0;let w1=y-26.0
+    let a1=u1*c1-w1*s1;let b1=u1*s1+w1*c1+12.0
+    shade+=0.43*fast_bell(a1/40.0)*fast_bell(b1/65.0)+0.48*(1.0-ease(0.68,1.64,sq(a1/31.0)+sq(b1/48.0)))
+    mix(bright,vec(0.013,0.009,0.015),lo(0.975,shade)*contact)
+}
+
+@inline(always)
+fn studio10(p:V,col:V,attr:V,n:V,k:u32,l:V) -> V {
+    let skin=k<=1
+    let silk=k==9
+    let ink=k==2 || k==18
+    let rx= -2.0*n.y*n.x
+    let rz= -2.0*n.y*n.z
+    let c=col
+    if k==8 {
+        let pd=fract(attr.x+0.5)-0.5
+        let stripe=if pd> -0.27 && pd<0.27 {fast_bell(pd/0.083)} else {0.0f32}
+        c=add(mul(c,vec(0.8,0.79,0.75)),scale(vec(0.055,0.047,0.041),stripe))
+        let wx=lattice_index((attr.x*6.0).floor().to_i32()).wrapping_mul(73856093)
+        let wy=lattice_index((attr.y*367.0).floor().to_i32()).wrapping_mul(19349663)
+        c=scale(c,1.0+0.058*corner_hash10(wx.wrapping_add(wy)))
+    }
+    if k==3 {c=scale(c,0.75)}
+    if k==6 {return scale(c,2.2)}
+    let fres=sat(1.0+n.y)
+    fres=fres*fres*fres
+    let wrap=if skin {0.24f32} else {0.075f32}
+    let dk=n.x*KEY10_X+n.y*KEY10_Y+n.z*KEY10_Z
+    let face=sat((dk+wrap)/(1.0+wrap))
+    let fill=sat(n.x*FILL10_X+n.y*FILL10_Y+n.z*FILL10_Z)
+    let back=sat(n.x*BACK10_X+n.y*BACK10_Y+n.z*BACK10_Z)
+    let dh=sat(n.x*HALF10_X+n.y*HALF10_Y+n.z*HALF10_Z)
+    let glossy=if k==12 {fast_pow80(dh)} else if silk {fast_pow12(dh)} else {fast_pow34(dh)}
+    let sp=if skin {0.048f32} else if silk {0.121} else if k==11 {0.036} else if k==12 {0.26} else if k==3 {0.024} else {0.012}
+    if k==4 {return add(scale(c,(0.72+face*0.54)*l.y),scale(vec(1.0,0.91,0.72),0.11*glossy))}
+    if ink {sp=0.002;c=scale(c,0.72)}
+    if k==14 || k==15 {
+        let panel=add(vec(0.048,0.03,0.048),scale(vec(0.28,0.35,0.55),ease(-0.37,0.69,rz)))
+        panel=add(panel,scale(vec(1.0,0.74,0.51),fast_bell((rz+0.43)/0.22)+1.96*fast_bell((rx-0.65)/0.088)+2.6*fast_bell((rz-0.45)/0.09)))
+        panel=add(panel,scale(vec(1.0,0.89,0.71),1.98*fast_bell((rx+0.63)/0.19)))
+        return scale(mul(add(scale(c,0.92),splat(0.08)),panel),l.y*(0.48+0.52*l.x))
+    }
+    let sun=vec(1.67,1.27,0.891)
+    let lamp=add(vec(0.116,0.108,0.163),add(scale(vec(0.132,0.135,0.185),fill),scale(vec(0.228,0.139,0.101),sat(-n.z))))
+    lamp=add(lamp,scale(sun,face*(0.135+0.865*l.x)))
+    let flame=back*back*l.z*(0.51+0.49*back)
+    let accent=scale(vec(1.15,0.68,0.32),flame*(if skin {0.27} else if silk {0.55} else {0.167})+fres*(0.024+0.27*back+0.44*face*l.x))
+    if ink {accent=scale(accent,0.083)}
+    if k==12 || k==16 {accent=add(accent,scale(vec(0.16,0.158,0.19),(0.19+0.85*l.x)*fast_bell((rz-0.46)/0.121)))}
+    if k==0 {c=mul(c,vec(0.845,0.827,0.82))}
+    if silk {c=mul(c,vec(0.89,0.58,0.59))}
+    if k==3 {accent=scale(accent,0.45)}
+    if k==16 {
+        let lx=lattice_index((p.x*690.0).floor().to_i32()).wrapping_mul(73856093)
+        let ly=lattice_index((p.y*690.0).floor().to_i32()).wrapping_mul(19349663)
+        let lz=lattice_index((p.z*690.0).floor().to_i32()).wrapping_mul(83492791)
+        c=scale(c,1.0+0.11*corner_hash10(lx.wrapping_add(ly).wrapping_add(lz)))
+    }
+    let spec=scale(sun,sp*glossy*(0.22+0.78*l.x))
+    if silk {spec=add(mul(spec,vec(0.71,0.44,0.39)),scale(vec(0.204,0.093,0.071),fres))}
+    scale(add(mul(c,lamp),add(accent,spec)),l.y)
+}
+
+struct Lamp10 {
+    box:V=V {},hand:V=V {},gold:f32=0.0,palm_gain:f32=0.0,lift:f32=0.0,
+    key:V=V {},q0:f32=0.0,q11:f32=0.0,q78:f32=0.0,
+    tint_fg:V=V {},tint_mini:V=V {},
+    rim_fg:f32=0.0,rim_mini:f32=0.0
+}
+
+@inline(always)
+fn shade10(p:V,col:V,attr:V,vn:V,g:u32,l:V,lamp:Lamp10) -> V {
+    let n=if vn.y>0.0 {neg(vn)} else {vn}
+    let k=(attr.z+0.5).to_u32()
+    let c=if g==4 {disc10(vn,attr,lamp.q0,lamp.q78)} else {studio10(p,col,attr,n,k,l)}
+    let edge=sq(1.0+n.y)
+    if g==0 || g==3 {
+        let drim=sat(n.x*RIM10_X+n.y*RIM10_Y+n.z*RIM10_Z)
+        c=add(c,scale(vec(1.09,0.60,0.207),0.38*lamp.lift*edge*drim))
+        if g==3 {c=add(c,scale(add(scale(col,0.021),scale(vec(0.023,0.031,0.061),sq(hi(0.0,-n.z)))),lamp.lift))}
+        if g==0 && lamp.gold>0.0 {
+            let vp=scale(p,930.0)
+            let d=sub(lamp.box,vp)
+            let d2=dot(d,d)
+            let beam=lamp.gold/(1.0+d2*(1.0/253000.0))
+            let nd=if d2>1.0e-12 {sat(dot(d,n)/d2.sqrt())} else {0.0f32}
+            let a=sub(lamp.hand,vp)
+            let a2=dot(a,a)
+            let al=a2.sqrt()
+            let palm=lamp.palm_gain*fast_bell(al*(1.0/109.0))
+            let na=if al>1.0e-6 {sat(dot(n,a)/al)} else {0.0f32}
+            c=add(c,scale(vec(1.0,0.54,0.015),0.34*beam*(0.08+nd)+0.49*palm*(0.09+na)))
+        }
+    }
+    if g==1 {c=add(c,scale(vec(1.0,0.58,0.019),lamp.gold*(0.025+1.5*edge+(if k==14 {0.355} else {0.0}))))}
+    if lamp.q11>0.0 {
+        let tint=if g>=3 {lamp.tint_mini} else {lamp.tint_fg}
+        let rim_s=if g>=3 {lamp.rim_mini} else {lamp.rim_fg}
+        let b=mul(c,tint)
+        if g!=4 {b=add(b,scale(vec(1.35,0.815,0.345),edge*sat(dot(n,lamp.key)+0.18)*rim_s))}
+        if g==1 {
+            if k==16 {b=scale(b,0.33)}
+            b=add(b,scale(vec(0.91,0.455,0.016),0.009+0.245*edge))
+        }
+        c=if lamp.q11>=0.9999 {b} else {mix(c,b,lamp.q11)}
+    }
+    c
+}
+
+fn lamp10(hand_world:V,q:[f32],day:f32) -> Lamp10 {
+    let t=q[0]
+    let gold=q[10]*(0.96+0.038*(t*23.0).sin()+0.18*fast_bell((t-6.52)/0.15))
+    let b=axes9(q,16)
+    let sun=unit(vec(0.18,0.954,0.239))
+    let lo_c=vec(0.47,0.57,0.82);let hi_c=vec(1.10,0.99,0.93)
+    Lamp10 {
+        box:at9(q,7),hand:hand_world,gold,palm_gain:gold*ease(7.03,6.64,t),
+        lift:ease(2.55,4.44,t),key:vec(dot(b.x,sun),dot(b.y,sun),dot(b.z,sun)),
+        q0:t,q11:q[11],q78:q[78],
+        tint_fg:mix(lo_c,hi_c,0.72),tint_mini:mix(lo_c,hi_c,day),
+        rim_fg:0.27+1.04*0.72,rim_mini:0.27+1.04*day
+    }
+}
+
+// Refill persistent per-worker bin in-place (ZERO malloc/realloc/free during playback!).
+priv fn fill_bin10(mut bin:Bin8,w:u64,h:u64,time_sec:f32,faces:[Face],cull:[u8],q:[f32],xy:[V],begin:u64,last:u64) {
+    let nb=bin.bands.len()
+    for j in 0u64..nb {
+        bin.bands[j].ranges.clear()
+        bin.bands[j].x0=w
+        bin.bands[j].x1=0
+    }
+    let right=(w-1).to_f32()
+    let bottom=(h-1).to_f32()
+    let active:[bool;5]=[
+        !gone_at10(0,time_sec,q),!gone_at10(1,time_sec,q),
+        !gone_at10(2,time_sec,q),!gone_at10(3,time_sec,q),!gone_at10(4,time_sec,q)
+    ]
+    for k in begin..last {
+        let f=faces[k]
+        if !active[f.kind.to_u64()] {continue}
+        let a=xy[f.a.to_u64()]
+        let b=xy[f.b.to_u64()]
+        let d=xy[f.c.to_u64()]
+        let left=hi(0.0,lo(a.x,lo(b.x,d.x))-0.5).ceil()
+        let end=lo(right,hi(a.x,hi(b.x,d.x))-0.5)
+        if left>end {continue}
+        let top=hi(0.0,lo(a.y,lo(b.y,d.y))-0.5).ceil()
+        let stop=lo(bottom,hi(a.y,hi(b.y,d.y))-0.5)
+        if top>stop {continue}
+        let ux=b.x-a.x;let uy=b.y-a.y;let vx=d.x-a.x;let vy=d.y-a.y
+        let det=ux*vy-uy*vx
+        if absf(det)<1.0e-7 {continue}
+        if det>0.0 && cull[k]!=0 {continue}
+        let x0=left.to_u64()
+        let x1=end.to_u64()+1
+        let y0=top.to_u64()
+        let y1=stop.to_u64()+1
+        let row=Range8 {face:k.to_u32(),x0:x0.to_u16(),x1:x1.to_u16(),y0:y0.to_u16(),y1:y1.to_u16()}
+        for j in (y0/BAND10)..((y1-1)/BAND10+1) {
+            bin.bands[j].ranges.push(row)
+            if x0<bin.bands[j].x0 {bin.bands[j].x0=x0}
+            if x1>bin.bands[j].x1 {bin.bands[j].x1=x1}
+        }
+    }
+}
+
+// Zero-alloc 24-thread band rasterizer + shader + inline shutter velocity clamp into Film10.px!
+fn foreground10(mut film:Film10,lv:Level10,buf:PoseBuf10,time_sec:f32,q:[f32],day:f32,vel_scale:f32,shutter_strength:f32)
+    needs {std.tasks.Tasks} {
+    let w=film.w
+    let h=film.h
+    let active_any=!gone_at10(0,time_sec,q) || !gone_at10(1,time_sec,q) ||
+                   !gone_at10(2,time_sec,q) || !gone_at10(3,time_sec,q) || !gone_at10(4,time_sec,q)
+    if !active_any {
+        std.tasks.par_for_chunks_mut<Pixel10>(mut film.px,w*BAND10,|_:u64,mut part:[Pixel10]| {
+            let empty=Pixel10 {}
+            for elem in mut part {elem=empty}
+        })
+        return
+    }
+    let lamp=lamp10(buf.hand_world,q,day)
+    let faces=lv.faces.view_of()
+    let cull=lv.face_cull.view_of()
+    let nf=faces.len()
+    let n_bins=WORKERS10
+    let xy=buf.xy.view_of()
+    let old_xy=buf.old_xy.view_of()
+    let has_old=buf.has_old && old_xy.len()==xy.len()
+    let verts=buf.verts.view_of()
+    let norms=buf.norms.view_of()
+    let uvs=lv.rest_uv.view_of()
+    // Pass 1: Parallel zero-alloc bin refill!
+    std.tasks.par_for_chunks_mut<Bin8>(mut film.bins,1,|k:u64,mut span:[Bin8]| {
+        let b0=nf*k/n_bins
+        let b1=nf*(k+1)/n_bins
+        fill_bin10(mut span[0],w,h,time_sec,faces,cull,q,xy,b0,b1)
+    })
+    let bins_ro=film.bins.view_of()
+    let lens_on=time_sec>=377.0/24.0
+    let scale_z=q[15]/q[4]
+    let q8=q[8]
+    let do_vel=has_old && vel_scale!=0.0 && shutter_strength>0.0
+    let wf=w.to_f32();let hf=h.to_f32()
+    let gain=shutter_strength/0.54
+    let px_scale=wf/q[4]
+    let release=1.0+1.75*smooth(31.565,31.74,time_sec)
+    let angles:[f32;5]=[0.34*gain,0.46*gain,0.44*gain,0.26*gain,0.33*gain]
+    let caps:[f32;5]=[
+        hi(2.0,lo(0.018*wf,42.0*px_scale*q[37]))*release,
+        hi(2.0,lo(0.028*wf,39.0*px_scale*q[38]))*release,
+        hi(2.0,0.026*wf)*release,
+        hi(2.0,lo(0.018*wf,18.0*px_scale*q[39]))*release,
+        hi(2.0,lo(0.021*wf,29.0*px_scale*q[40]))*release
+    ]
+    let disc=sub(at9(q,31),at9(q,1))
+    let disc_cx=(0.5+(disc.x*q[5]+disc.z*q[6])/q[4])*wf
+    let disc_cy=(0.5+(disc.x*q[6]-disc.z*q[5])/(q[4]*0.5625))*hf
+    let disc_sin=rad(q[79]).sin();let disc_cos=rad(q[79]).cos()
+    let disc_inv_tilt=1.0/hi(0.16,absf(q[75]))
+    let disc_tilt=hi(0.16,absf(q[75]))
+    let disc_spin_on=time_sec<=15.54 && shutter_strength>0.0
+    let has_gold=lamp.gold>0.0
+    // Pass 2: Single-pass L2-resident visibility rasterization + deferred shading into Film10.px!
+    std.tasks.par_for_chunks_mut<Pixel10>(mut film.px,w*BAND10,|band:u64,mut part:[Pixel10]| {
+        let empty=Pixel10 {}
+        let left=w
+        let right=0u64
+        for bin in bins_ro {
+            let b=bin.bands[band]
+            if b.x0<left {left=b.x0}
+            if b.x1>right {right=b.x1}
+        }
+        if right<=left {
+            for elem in mut part {elem=empty}
+            return
+        }
+        let width=right-left
+        let start=band*BAND10
+        let rows=part.len()/w
+        let last=start+rows
+        let layer=Vec.filled(width*rows,Sample9 {})
+        for bin in bins_ro {
+            for span in bin.bands[band].ranges {
+                let f=faces[span.face.to_u64()]
+                let a=xy[f.a.to_u64()]
+                let b=xy[f.b.to_u64()]
+                let d=xy[f.c.to_u64()]
+                let ux=b.x-a.x
+                let uy=b.y-a.y
+                let vx=d.x-a.x
+                let vy=d.y-a.y
+                let det=ux*vy-uy*vx
+                if absf(det)<1.0e-10 {continue}
+                let inv=1.0/det
+                let lens=lens_on && f.kind==1
+                let top=if span.y0.to_u64()<start {start} else {span.y0.to_u64()}
+                let bottom=if span.y1.to_u64()>last {last} else {span.y1.to_u64()}
+                let x0=span.x0.to_u64()
+                let x1=span.x1.to_u64()
+                let ba_z=b.z-a.z
+                let da_z=d.z-a.z
+                if x1-x0==1 && bottom-top==1 && !lens {
+                    let tx=x0.to_f32()+0.5-a.x
+                    let ty=top.to_f32()+0.5-a.y
+                    let u=(tx*vy-ty*vx)*inv
+                    let v=(ux*ty-uy*tx)*inv
+                    if u>= -0.000005 && v>= -0.000005 && u+v<=1.000005 {
+                        let depth=a.z+u*ba_z+v*da_z
+                        let idx=(top-start)*width+(x0-left)
+                        if depth<layer[idx].z {
+                            layer.items.set(idx,Sample9 {face:span.face,z:depth,u,v})
+                        }
+                    }
+                    continue
+                }
+                let du_dx=vy*inv
+                let dv_dx= -uy*inv
+                let dw_dx= -(du_dx+dv_dx)
+                let has_du=absf(du_dx)>1.0e-12
+                let has_dv=absf(dv_dx)>1.0e-12
+                let has_dw=absf(dw_dx)>1.0e-12
+                let inv_du=if has_du {1.0/du_dx} else {0.0f32}
+                let inv_dv=if has_dv {1.0/dv_dx} else {0.0f32}
+                let inv_dw=if has_dw {1.0/dw_dx} else {0.0f32}
+                let zx=if lens {1.0/(1.0+scale_z*(a.z-q8))} else {0.0f32}
+                let zy=if lens {1.0/(1.0+scale_z*(b.z-q8))} else {0.0f32}
+                let zz=if lens {1.0/(1.0+scale_z*(d.z-q8))} else {0.0f32}
+                let tx0=x0.to_f32()+0.5-a.x
+                let span_w=(x1-x0).to_f32()-1.0
+                for y in top..bottom {
+                    let ty=y.to_f32()+0.5-a.y
+                    let u0=(tx0*vy-ty*vx)*inv
+                    let v0=(ux*ty-uy*tx0)*inv
+                    let w0=1.000005-u0-v0
+                    let t_lo=0.0f32
+                    let t_hi=span_w
+                    let cu=u0+0.000005
+                    if has_du {
+                        let root= -cu*inv_du
+                        if du_dx>0.0 {if root>t_lo {t_lo=root.ceil()}}
+                        else {if root<t_hi {t_hi=root.floor()}}
+                    } else if cu<0.0 {continue}
+                    let cv=v0+0.000005
+                    if has_dv {
+                        let root= -cv*inv_dv
+                        if dv_dx>0.0 {if root>t_lo {t_lo=root.ceil()}}
+                        else {if root<t_hi {t_hi=root.floor()}}
+                    } else if cv<0.0 {continue}
+                    if has_dw {
+                        let root= -w0*inv_dw
+                        if dw_dx>0.0 {if root>t_lo {t_lo=root.ceil()}}
+                        else {if root<t_hi {t_hi=root.floor()}}
+                    } else if w0<0.0 {continue}
+                    if t_lo>t_hi {continue}
+                    let s0=t_lo.to_u64()
+                    let s1=t_hi.to_u64()+1
+                    let u=u0+t_lo*du_dx
+                    let v=v0+t_lo*dv_dx
+                    let row=(y-start)*width
+                    if !lens {
+                        let depth=a.z+u*ba_z+v*da_z
+                        let dz_dx=du_dx*ba_z+dv_dx*da_z
+                        for x in (x0+s0)..(x0+s1) {
+                            let idx=row+(x-left)
+                            if depth<layer[idx].z {
+                                layer.items.set(idx,Sample9 {face:span.face,z:depth,u,v})
+                            }
+                            u+=du_dx
+                            v+=dv_dx
+                            depth+=dz_dx
+                        }
+                    } else {
+                        for x in (x0+s0)..(x0+s1) {
+                            let k=1.0/((1.0-u-v)*zx+u*zy+v*zz)
+                            let su=u*zy*k;let sv=v*zz*k
+                            let depth=a.z+su*ba_z+sv*da_z
+                            let idx=row+(x-left)
+                            if depth<layer[idx].z {
+                                layer.items.set(idx,Sample9 {face:span.face,z:depth,u:su,v:sv})
+                            }
+                            u+=du_dx
+                            v+=dv_dx
+                        }
+                    }
+                }
+            }
+        }
+        // Shade L2-hot winning pixels & clear sky pixels in a single pass!
+        for j in 0u64..rows {
+            let lrow=j*width
+            let prow=j*w
+            let py_f=(start+j).to_f32()
+            for x in 0u64..left {part[prow+x]=empty}
+            for x in left..right {
+                let s=layer[lrow+(x-left)]
+                if s.z>=1.0e8 {part[prow+x]=empty;continue}
+                let f=faces[s.face.to_u64()]
+                let g=f.kind.to_u64()
+                let ia=f.a.to_u64()
+                let ib=f.b.to_u64()
+                let ic=f.c.to_u64()
+                let va=verts[ia];let vb=verts[ib];let vc=verts[ic]
+                let attr=split9(uvs[ia],uvs[ib],uvs[ic],s)
+                let mat_k=(attr.z+0.5).to_u32()
+                let p=if (f.kind==0 && has_gold) || mat_k==16 {split9(va.p,vb.p,vc.p,s)} else {V {}}
+                let col=split9(va.c,vb.c,vc.c,s)
+                let li=split9(va.l,vb.l,vc.l,s)
+                let nraw=split9(norms[ia],norms[ib],norms[ic],s)
+                let n2=nraw.x*nraw.x+nraw.y*nraw.y+nraw.z*nraw.z
+                let nr=if n2>1.0e-12 {let inv_n=1.0/n2.sqrt();vec(nraw.x*inv_n,nraw.y*inv_n,nraw.z*inv_n)} else {V {}}
+                let rgb=shade10(p,col,attr,nr,f.kind,li,lamp)
+                let vx=0.0f32
+                let vy=0.0f32
+                if do_vel || (g==4 && disc_spin_on) {
+                    if do_vel {
+                        let da=sub(xy[ia],old_xy[ia])
+                        let db=sub(xy[ib],old_xy[ib])
+                        let dc=sub(xy[ic],old_xy[ic])
+                        let mv=split9(da,db,dc,s)
+                        vx=mv.x*vel_scale
+                        vy=mv.y*vel_scale
+                    }
+                    if g==4 && disc_spin_on {
+                        let px_f=x.to_f32()
+                        let a=(disc_sin*(px_f-disc_cx)+disc_cos*(py_f-disc_cy))*disc_inv_tilt
+                        let b=(disc_sin*(py_f-disc_cy)-disc_cos*(px_f-disc_cx))*disc_tilt
+                        vx-=(disc_cos*a+disc_sin*b)*(7.5/24.0)
+                        vy-=(disc_cos*b-disc_sin*a)*(7.5/24.0)
+                    }
+                    let ag=angles[g]
+                    vx*=ag;vy*=ag
+                    let cap=caps[g]
+                    let k=cap/(vx*vx+vy*vy+cap*cap).sqrt()
+                    vx*=k;vy*=k
+                }
+                part[prow+x]=Pixel10 {r:rgb.x,g:rgb.y,b:rgb.z,z:s.z,vx,vy,grp:f.kind.to_u8()}
+            }
+            for x in right..w {part[prow+x]=empty}
+        }
+    })
+}

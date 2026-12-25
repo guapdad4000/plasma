@@ -1,0 +1,63 @@
+namespace plasma
+
+// Secondary ray for the studio renderer. Use the same Fresnel boundary
+// solver as the offline optics pass, with a bounded number of exits and
+// internal reflections for the actor's editable surface. Open meshes
+// receive an environment fallback if there is no matching back face.
+fn glass_trace6(scene:Studio4,f:Face,v:Vertex,n:V,mat:Finish4,l:V,s:Samples) -> V {
+    let gel=mat.kind==4
+    let ior=if gel {1.455f32} else {1.51f32}
+    let index=coat_index6(scene,f)
+    let section=if scene.coats[index].paint.atelier6 {part6(scene.m.points[f.a.to_u64()])} else {0u64}
+    let split=dielectric(neg(scene.axes.z),n,1.0,ior)
+    let outside=reflect(neg(scene.axes.z),n)
+    let reflected=studio_radiance5(raster_dot(scene.axes,outside))
+    if split.reflection>=1.0 {return reflected}
+    let weight=splat(1.0-split.reflection)
+    let accumulated=scale(reflected,split.reflection)
+    let absorb=vec(1.0-sat(mat.color.x),1.0-sat(mat.color.y),1.0-sat(mat.color.z))
+    let medium=Medium {ior,absorption:scale(absorb,if gel {5.8} else {1.8})}
+    let inside=true
+    let d=split.transmitted
+    let origin=v.p
+    for _ in 0u64..8u64 {
+        let ray=Ray {o:add(origin,scale(d,0.00012)),d}
+        let hit=trace(scene.m,ray,VISIBLE,scene.reach*2.0,false)
+        if hit.id<0 {
+            let dir=raster_dot(scene.axes,d)
+            let wall=sweep4(scene,ray,l,dir.x*0.5,dir.y*0.5,s)
+            let c=mix(wall,studio_radiance5(dir),0.34)
+            return add(accumulated,mul(weight,c))
+        }
+        let other=scene.m.faces[hit.id.to_u64()]
+        let owner=coat_index6(scene,other)
+        let a=scene.m.points[other.a.to_u64()]
+        let same=owner==index && (!scene.coats[owner].paint.atelier6 || part6(a)==section)
+        let p=sample(scene.m,hit)
+        let normal=if dot(p.n,d)>0.0 {neg(p.n)} else {p.n}
+        if inside {weight=mul(weight,transmit(medium,hit.t))}
+        if !same {
+            // Shade a transmitted hit once. Nested transparent objects
+            // use their local color and do not recursively branch.
+            let b=scene.m.points[other.b.to_u64()]
+            let c=scene.m.points[other.c.to_u64()]
+            let next=raster_finish4(scene.coats[owner].paint,other,a,b,c,hit.u,hit.v)
+            let color=mul(next.color,scene.coats[owner].paint.tint)
+            let value=scale(color,0.27+0.87*sat(dot(normal,l)))
+            return add(accumulated,mul(weight,value))
+        }
+        let transition=if inside {dielectric(d,normal,ior,1.0)} else {dielectric(d,normal,1.0,ior)}
+        origin=p.p
+        if transition.reflection>=1.0 {
+            d=reflect(d,normal)
+        } else {
+            let reflected_dir=raster_dot(scene.axes,reflect(d,normal))
+            let edge=scale(studio_radiance5(reflected_dir),transition.reflection)
+            accumulated=add(accumulated,mul(weight,edge))
+            weight=scale(weight,1.0-transition.reflection)
+            d=transition.transmitted
+            inside= !inside
+        }
+    }
+    accumulated
+}

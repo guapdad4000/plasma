@@ -1,0 +1,24 @@
+namespace plasma
+
+test "skin8 single actor parallel skinning keeps bind data and serial pose bits across chunks" {
+    provide {std.tasks.PoolTasks} {
+        let a=stage_pin6()
+        assert a.rest.len()>65536 && a.rig.rest.len()>20
+        actor_key4(mut a,5,8,vec(12.0,-22.0,0.0))
+        actor_key4(mut a,20,11,vec(-17.5,0.0,37.0))
+        a.sway=true
+        a.face=Expression8 {alive:true,smile:0.63,blink:true,gaze: -0.44}
+        sample_actor5(mut a,97)
+        let baseline=a.mesh.points.clone()
+        sample_solo8(mut a,124)
+        assert a.cache==124
+        sample_solo8(mut a,97)
+        assert a.cache==97
+        for i in 0u64..a.rest.len() {
+            let p=baseline[i]
+            let q=a.mesh.points[i]
+            assert skin_bits7(q.p,p.p) && skin_bits7(q.n,p.n)
+            assert skin_bits7(q.local,p.local) && skin_bits7(q.attr,p.attr)
+        }
+    }
+}

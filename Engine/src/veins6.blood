@@ -1,0 +1,109 @@
+namespace plasma
+
+// The branches live in the interface, behind the actual scene. Parameter
+// t is shared by the specular highlight, taper and travelling flecks.
+fn tendril6(mut p:Pad4,a:V,b:V,c:V,d:V,width:f32,phase:f32) {
+    let prev=a
+    for j in 1u64..51u64 {
+        let t=j.to_f32()/50.0
+        let s=1.0-t
+        let v=add(add(scale(a,s*s*s),scale(b,3.0*t*s*s)),add(scale(c,3.0*s*t*t),scale(d,t*t*t)))
+        let f=absf(t-phase)
+        let g=sat(1.0-lo(f,1.0-f)*7.0)
+        let w=width*(0.52+0.88*s*s+0.18*(t*18.0).sin()+0.8*g*g)
+        line4(mut p,prev.x,prev.y,v.x,v.y,w+6.0,0x920129,23)
+        line4(mut p,prev.x,prev.y,v.x,v.y,w+1.4,0x800529,192)
+        line4(mut p,prev.x,prev.y,v.x,v.y,w,mix4(0xb0002d,0xee1545,(g*240.0).to_u32()),232)
+        line4(mut p,prev.x,prev.y-0.3*w,v.x,v.y-0.3*w,0.84,0xff8089,80)
+        if g>0.93 {disc4(mut p,v.x,v.y,1.2,0xffb7aa,182)}
+        prev=v
+    }
+    disc4(mut p,d.x,d.y,width+1.0,0x700a24,227)
+    disc4(mut p,d.x,d.y,width*0.8,0xc60638,255)
+    disc4(mut p,d.x-0.6,d.y-0.8,1.1,0xff708f,202)
+}
+fn pearl6(mut p:Pad4,cx:f32,cy:f32,r:f32,clock:f32) {
+    let n=r.ceil().to_i32()+1
+    for y in (-n)..(n+1) {
+        for x in (-n)..(n+1) {
+            let u=x.to_f32()/r
+            let v=y.to_f32()/r
+            let d=u*u+v*v
+            if d>1.0 {continue}
+            let rim=sq(sq(d))
+            let inner=sat(0.5+v*0.7-u*0.4)
+            let h=sat(1.0-sq(u-0.26)*7.0-sq(v+0.84)*85.0)
+            let spot=sq(sat(1.0-sq(u-0.35)*9.0-sq(v+0.54)*12.0))
+            let base=mix4(0x260a16,0x980124,(inner*122.0+rim*121.0).to_u32())
+            let col=mix4(base,0xff2758,(sat(rim*rim*0.53+0.27*spot)*256.0).to_u32())
+            dot4(mut p,cx.to_i32()+x,cy.to_i32()+y,mix4(col,0xffb1b7,(h*105.0).to_u32()),239)
+        }
+    }
+    for j in 0u64..44u64 {
+        let i=j.to_f32()
+        let a=i*2.4+clock*TAU
+        let t=(0.17+0.79*(i/44.0))*r
+        let x=cx+a.cos()*t
+        let y=cy+a.sin()*t
+        let z=0.65+0.47*(i*0.9).cos()
+        disc4(mut p,x,y,z+0.5,0xf3244b,166)
+        disc4(mut p,x,y-0.3,z*0.52,0xff8a80,176)
+    }
+}
+fn veins6(mut p:Pad4,ui:Deck4) {
+    if p.w<965 {return}
+    let u=if ui.smooth {(ui.clock%7800000000).to_f32()/7800000000.0} else {0.0f32}
+    let y=0.47*p.h.to_f32()
+    let e=if p.w>1210 {22.0f32} else {0.0f32}
+    let a=vec(200.0,y+8.0,0.0)
+    let high=vec(288.0+e,40.0,0.0)
+    let low=vec(258.0+e,p.h.to_f32()-128.0,0.0)
+    tendril6(mut p,a,vec(302.0+e,y+61.0,0.0),vec(230.0,46.0,0.0),high,6.0,u)
+    tendril6(mut p,a,vec(237.0,y-11.0,0.0),vec(228.0,191.0,0.0),vec(240.0,175.0,0.0),2.3,(u+0.32).rem_euclid(1.0))
+    tendril6(mut p,vec(196.0,y+36.0,0.0),vec(247.0,y+62.0,0.0),vec(195.0,low.y-39.0,0.0),low,5.1,(u+0.57).rem_euclid(1.0))
+    tendril6(mut p,vec(181.0,y-36.0,0.0),vec(207.0,y-37.0,0.0),vec(222.0,y-63.0,0.0),vec(242.0,y-52.0,0.0),3.1,u)
+    pearl6(mut p,171.0,y,67.0+1.35*(u*TAU*2.0).sin(),u)
+}
+fn drop6(mut p:Pad4,x:i32,y:i32) {
+    for j in 0i32..21i32 {
+        let q=j.to_f32()
+        let r=if j<11 {q*0.68+0.5} else {hi(0.0,64.0-sq(q-12.0)).sqrt()}
+        let span=r.round().to_i32()
+        for i in (-span)..(span+1) {
+            let t=sat((i.to_f32()+8.0)*0.054+q*0.014)
+            dot4(mut p,x+i,y+j,mix4(0xff2748,0x98042c,(t*256.0).to_u32()),255)
+        }
+    }
+    line4(mut p,x.to_f32()-4.0,y.to_f32()+10.0,x.to_f32()-2.0,y.to_f32()+6.0,1.4,0xff9f99,232)
+}
+fn icon6(mut p:Pad4,x:i32,y:i32,id:u32,c:u32) {
+    let u=x.to_f32()
+    let v=y.to_f32()
+    if id==0 {
+        for i in 0i32..2i32 {
+            let b=y+i*5
+            stroke4(mut p,x-7,b,x,b+4,c)
+            stroke4(mut p,x,b+4,x+7,b,c)
+        }
+        stroke4(mut p,x-7,y,x,y-4,c)
+        stroke4(mut p,x,y-4,x+7,y,c)
+    } else if id==1 || id==4 {
+        for k in 0i32..2i32 {
+            let b=if k==0 {x-6} else {x+6}
+            let h=if id==1 {y+5} else {y-4}
+            stroke4(mut p,b,h,x,y,c)
+            disc4(mut p,b.to_f32(),h.to_f32(),2.4,c,256)
+        }
+        stroke4(mut p,x,y,x,y+(if id==1 {-6} else {7}),c)
+        disc4(mut p,u,v,2.1,c,256)
+        disc4(mut p,u,v+(if id==1 {-6.0} else {7.0}),2.4,c,256)
+    } else if id==2 {
+        disc4(mut p,u,v,7.0,c,256)
+        disc4(mut p,u,v,5.4,PANEL4,256)
+        disc4(mut p,u-1.8,v-1.9,2.3,c,256)
+    } else {
+        disc4(mut p,u,v-3.0,4.6,c,256)
+        disc4(mut p,u,v-3.0,3.1,PANEL4,256)
+        for i in -6i32..7i32 {dot4(mut p,x+i,y+3+(i*i/11),c,255);dot4(mut p,x+i,y+4+(i*i/11),c,184)}
+    }
+}

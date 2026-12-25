@@ -1,0 +1,195 @@
+namespace plasma
+
+// The lab's water benchmark stops at positions. Plasma reconstructs a
+// continuous surface from the same compact kernel, including free droplets.
+// Positions and rays in this pass use units of one kernel radius.
+const LAB_RADIUS:f32=0.074
+const LAB_ISO:f32=0.73
+const LAB_GRID:u64=56
+const LAB_TILE:u64=192
+
+@derive(Copy)
+struct LabInterval { front:f32= -100.0, back:f32=100.0 }
+struct LabVolume {
+    cells:Vec<Vec<V>>, depth:Vec<LabInterval>, span:f32, tint:V, light:Basis, absorption:V
+}
+
+// Conservative adaptation of lab01 sphere_depth.hpp. Expand every sphere
+// by the tile half-diagonal to cover every jittered subpixel sample.
+fn lab_depth(mut depth:Vec<LabInterval>,p:V,span:f32) {
+    let step=span/LAB_TILE.to_f32()
+    let radius=1.0+0.708*step
+    let x=p.x/step+LAB_TILE.to_f32()*0.5
+    let y=LAB_TILE.to_f32()*0.5-p.y/step
+    let r=radius/step+1.0
+    for j in lab_bound(y-r,LAB_TILE)..lab_bound(y+r,LAB_TILE) {
+        let dy=(j.to_f32()+0.5-y)*step
+        for i in lab_bound(x-r,LAB_TILE)..lab_bound(x+r,LAB_TILE) {
+            let dx=(i.to_f32()+0.5-x)*step
+            let d=sq(radius)-sq(dx)-sq(dy)
+            if d<0.0 {continue}
+            let k=i+j*LAB_TILE
+            let prior=depth[k]
+            let dz=d.sqrt()
+            depth.items.set(k,LabInterval {front:hi(prior.front,p.z+dz),back:lo(prior.back,p.z-dz)})
+        }
+    }
+}
+
+fn lab_volume(points:[V],ctl:Controls) -> LabVolume {
+    let cells:Vec<Vec<V>> = Vec.with_capacity(LAB_GRID*LAB_GRID*LAB_GRID)
+    for _ in 0u64..LAB_GRID*LAB_GRID*LAB_GRID {cells.push([])}
+    let depth=Vec.filled(LAB_TILE*LAB_TILE,LabInterval {})
+    let angle= -0.22+1.15*ease(9.0,19.0,ctl.time)
+    let camera=euler(-0.16,angle+rad(ctl.yaw),0.19)
+    let span=(2.02+0.69*ease(6.0,12.0,ctl.time)+0.69*ease(11.0,19.0,ctl.time))/(ctl.scale*LAB_RADIUS)
+    let half=LAB_GRID.to_f32()*0.5
+    for p in points {
+        let q=over(basis_mul(camera,p),LAB_RADIUS)
+        lab_depth(mut depth,q,span)
+        let x=(q.x+half).to_u64()-1
+        let y=(q.y+half).to_u64()-1
+        let z=(q.z+half).to_u64()-1
+        let base_cell=x+LAB_GRID*(y+LAB_GRID*z)
+        for k in 0u64..3u64 {
+            for j in 0u64..3u64 {
+                for i in 0u64..3u64 {
+                    cells[base_cell+i+LAB_GRID*(j+LAB_GRID*k)].push(q)
+                }
+            }
+        }
+    }
+    LabVolume {cells:move cells,depth:move depth,span,tint:vec(ctl.red,ctl.green,ctl.blue),
+               light:euler(0.0,-rad(ctl.light),0.0),absorption:scale(vec(4.9,1.8,0.85),ctl.density)}
+}
+
+fn lab_field(vol:LabVolume,p:V) -> Field {
+    let half=LAB_GRID.to_f32()*0.5
+    if hi(absf(p.x),hi(absf(p.y),absf(p.z)))>=half-1.0 {return Field {value:0.0,grad:V {}}}
+    let index=(p.x+half).to_u64()+LAB_GRID*((p.y+half).to_u64()+LAB_GRID*(p.z+half).to_u64())
+    let value:f32=0.0
+    let out=V {}
+    for center in vol.cells[index] {
+        let d=sub(p,center)
+        let q=1.0-dot(d,d)
+        if q>0.0 {
+            value+=q*q*q
+            out=add(out,scale(d,q*q))
+        }
+    }
+    // Outward (negative) derivative, omitting its constant factor of six.
+    Field {value,grad:out}
+}
+
+// March until the first sign change, then refine along the same ray.
+// Always report a normal facing the incident medium.
+fn lab_surface(vol:LabVolume,ray:Ray,limit:f32,inside:bool) -> Field {
+    let start:f32=0.0
+    let step=if inside {0.36f32} else {0.19f32}
+    while start<limit {
+        let end=lo(limit,start+step)
+        let sample=lab_field(vol,ray_at(ray,end))
+        if (sample.value>=LAB_ISO)!=inside {
+            for _ in 0u32..7u32 {
+                let t=0.5*(start+end)
+                if (lab_field(vol,ray_at(ray,t)).value>=LAB_ISO)==inside {start=t} else {end=t}
+            }
+            let dist=0.5*(start+end)
+            let n=unit(lab_field(vol,ray_at(ray,dist)).grad)
+            return Field {value:dist,grad:if inside {neg(n)} else {n}}
+        }
+        start=end
+    }
+    Field {value: -1.0,grad:V {}}
+}
+
+fn lab_backdrop(x:f32,y:f32) -> V {
+    let glow=bell(1.7*x)*bell(1.9*(y-0.18))
+    add(vec(0.001,0.002,0.006),scale(vec(0.004,0.016,0.039),glow))
+}
+fn lab_studio(vol:LabVolume,p:V,d:V) -> V {
+    let v=basis_mul(vol.light,unit(add(d,scale(p,0.017))))
+    let rim=ease(0.2,0.05,absf(v.x-0.68))*ease(0.92,0.33,absf(v.y))
+    let key=ease(0.23,0.14,absf(v.y-0.76+0.36*v.x))*ease(-0.5,-0.1,v.z)
+    let low=ease(0.22,0.08,absf(v.y+0.84-0.21*v.x))
+    let slash=ease(0.085,0.022,absf(v.x+0.62+0.21*v.y))*ease(0.84,0.52,absf(v.y))
+    let env=mix(vec(0.008,0.014,0.043),vec(0.5,0.82,1.2),ease(-0.06,0.97,v.y))
+    env=add(env,scale(vec(6.9,9.3,12.4),key))
+    env=add(env,scale(vec(1.4,4.8,7.9),rim))
+    env=add(env,scale(vec(6.2,2.5,0.94),slash))
+    add(env,scale(vec(0.35,1.3,1.85),low))
+}
+
+fn lab_refract(vol:LabVolume,p:V,d:V) -> V {
+    let ray=Ray {o:p,d}
+    let throughput=splat(1.0)
+    let color=V {}
+    let water=Medium {ior:1.333,absorption:vol.absorption}
+    for _ in 0u32..4u32 {
+        let exit=lab_surface(vol,ray,52.0,true)
+        if exit.value<=0.0 {break}
+        let q=ray_at(ray,exit.value)
+        let loss=transmit(water,exit.value*LAB_RADIUS)
+        let scatter=mul(sub(splat(1.0),loss),vec(0.005,0.073,0.14))
+        color=add(color,mul(throughput,scatter))
+        throughput=mul(throughput,loss)
+        let split=dielectric(ray.d,exit.grad,water.ior,1.0)
+        if split.reflection<1.0 {
+            let env=lab_studio(vol,q,split.transmitted)
+            color=add(color,scale(mul(throughput,env),1.0-split.reflection))
+            if split.reflection<0.1 {break}
+        }
+        throughput=scale(throughput,split.reflection)
+        ray=Ray {o:q,d:reflect(ray.d,exit.grad)}
+    }
+    color
+}
+impl Shader for LabVolume {
+    fn shade(vol:LabVolume,i:u64,j:u64,size:u64,s:Samples) -> V {
+        let u=(i.to_f32()+at(s,0))/size.to_f32()
+        let v=(j.to_f32()+at(s,1))/size.to_f32()
+        let x=u-0.5
+        let y=0.5-v
+        let tile=LAB_TILE.to_f32()
+        let a=lab_bound(u*tile,LAB_TILE-1)
+        let b=lab_bound(v*tile,LAB_TILE-1)
+        let z=vol.depth[a+LAB_TILE*b]
+        if z.front<=z.back {return lab_backdrop(x,y)}
+        let ray=Ray {o:vec(x*vol.span,y*vol.span,z.front),d:V {z: -1.0}}
+        let hit=lab_surface(vol,ray,z.front-z.back,false)
+        if hit.value<=0.0 {return lab_backdrop(x,y)}
+        let p=ray_at(ray,hit.value)
+        let split=dielectric(ray.d,hit.grad,1.0,1.333)
+        let reflected=lab_studio(vol,p,reflect(ray.d,hit.grad))
+        let interior=lab_refract(vol,p,split.transmitted)
+        mul(vol.tint,mix(interior,reflected,split.reflection))
+    }
+}
+
+fn lab_check(opt:RenderOptions,ctl:Controls) fails {std.Malformed} {
+    if opt.size==0 || opt.size>4096 || opt.spp==0 || opt.spp>4096 ||
+       opt.workers==0 || opt.workers>128 || !(opt.tolerance>=0.0 && opt.tolerance<=1.0) ||
+       !(ctl.scale>=0.05 && ctl.scale<=16.0 && ctl.density>=0.0 && ctl.density<=4.0) ||
+       !(ctl.time+ctl.yaw+ctl.light+ctl.red+ctl.green+ctl.blue).is_finite() {
+        fail std.Malformed {at:0}
+    }
+}
+
+fn lab_water_frame(mut state:LabWater,opt:RenderOptions,ctl:Controls) -> Encoded
+    needs {std.tasks.Tasks} fails {std.Malformed} {
+    lab_check(opt,ctl)?
+    lab_seek(mut state,ctl.time)?
+    let volume=lab_volume(state.fluid.pos,ctl)
+    integrate_ppm(volume,opt)?
+}
+
+fn lab_frame(name:str,opt:RenderOptions,ctl:Controls) -> Encoded
+    needs {std.tasks.Tasks} fails {std.Malformed} {
+    if name=="water" {
+        let state=LabWater {}
+        return lab_water_frame(mut state,opt,ctl)?
+    }
+    if name!="mist" && name!="flow" {fail std.Malformed {at:0}}
+    lab_check(opt,ctl)?
+    lab_mist(name,opt.size,ctl)?
+}

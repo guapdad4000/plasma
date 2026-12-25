@@ -1,0 +1,1 @@
+{"mode":"flight_trial10","width":1280,"height":720,"triangles":328280,"cloth":1,"fx":1,"frames":2010,"elapsed_ns":33499751904,"fps":60.000443,"mean_ns":14728893,"p50_ns":14729157,"p95_ns":16651360,"p99_ns":17623532,"max_ns":21545739,"present_mean_ms":1.372622,"work_over_16ms67":98,"slots_skipped":0,"repeated_slots":0,"bytes_per_frame":3686788}

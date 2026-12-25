@@ -1,0 +1,183 @@
+namespace plasma_clouds
+
+// =============================================================================
+// Comprehensive Pure-Blood Unit Tests for Plasma Neural Cloud Shader v6:
+//   1. 8-wide AVX2 SIMD activations (LeakyReLU, SiLU, Softplus) & 16->16->16->4 MLP parity
+//   2. Analytical log-space MSE backprop vs central finite differences (ScatterNet)
+//   3. 3D periodic HashDensityNet trilinear scatter backprop vs finite differences
+//   4. 6-level 3D CloudMipPyramid + unbiased Woodcock 3D Volumetric Path Tracer sanity
+//   5. End-to-end training on real PT data, PNC2 CRC32 round-trip & all 3 modes + airship
+// =============================================================================
+
+test "SIMD activations and 16x16 LeakyReLU ScatterNet AVX2 match scalar forward pass" {
+    let xs: [f32; 8] = [-3.5, -1.2, -0.3, 0.0, 0.4, 1.1, 2.7, 5.2]
+    let xv = std.simd.f32x8.from_array(xs)
+    let lr = std.simd.f32x8.to_array(lrelu_x8(xv))
+    let sp = std.simd.f32x8.to_array(softplus_x8(xv))
+    for i in 0u64..8u64 {
+        assert absf(lr[i] - lrelu(xs[i])) < 0.0001
+        assert absf(sp[i] - softplus(xs[i])) < 0.001
+    }
+
+    let net = scatter_net_init(777)
+    let rng = Rng { state: 12345u32 }
+    let cols: [[f32; 8]; 16] = [[0.0; 8]; 16]
+    let samples: [[f32; 16]; 8] = [[0.0; 16]; 8]
+    for l in 0u64..8u64 {
+        for f in 0u64..16u64 {
+            let v = rng_between(mut rng, -0.5, 1.0)
+            samples[l][f] = v
+            cols[f][l] = v
+        }
+    }
+    let inp: [simd<f32, 8>; 16] = [
+        std.simd.f32x8.from_array(cols[0]),  std.simd.f32x8.from_array(cols[1]),
+        std.simd.f32x8.from_array(cols[2]),  std.simd.f32x8.from_array(cols[3]),
+        std.simd.f32x8.from_array(cols[4]),  std.simd.f32x8.from_array(cols[5]),
+        std.simd.f32x8.from_array(cols[6]),  std.simd.f32x8.from_array(cols[7]),
+        std.simd.f32x8.from_array(cols[8]),  std.simd.f32x8.from_array(cols[9]),
+        std.simd.f32x8.from_array(cols[10]), std.simd.f32x8.from_array(cols[11]),
+        std.simd.f32x8.from_array(cols[12]), std.simd.f32x8.from_array(cols[13]),
+        std.simd.f32x8.from_array(cols[14]), std.simd.f32x8.from_array(cols[15])
+    ]
+    let out8 = scatter_net_eval_x8(net, inp)
+    let a0 = std.simd.f32x8.to_array(out8.sun_dir)
+    let a1 = std.simd.f32x8.to_array(out8.sun_deep)
+    let a2 = std.simd.f32x8.to_array(out8.sky)
+    let a3 = std.simd.f32x8.to_array(out8.ground)
+    for l in 0u64..8u64 {
+        let sc = scatter_net_eval_scalar(net, samples[l])
+        assert absf(a0[l] - sc[0]) < 0.002
+        assert absf(a1[l] - sc[1]) < 0.002
+        assert absf(a2[l] - sc[2]) < 0.002
+        assert absf(a3[l] - sc[3]) < 0.002
+    }
+}
+
+test "ScatterNet log-space backprop matches central finite differences" {
+    let net = scatter_net_init(42)
+    let x: [f32; 16] = [0.62, 0.55, 0.48, 0.40, 0.31, 0.22, 0.52, 0.61, 0.70, 0.65, 0.50, 0.35, 0.28, 0.44, 0.51, 0.72]
+    let y: [f32; 4] = [1.45, 0.88, 0.62, 0.31]
+    let gw1 = Vec.filled(SCAT_W1, 0.0f32); let gb1 = Vec.filled(SCAT_B1, 0.0f32)
+    let gw2 = Vec.filled(SCAT_W2, 0.0f32); let gb2 = Vec.filled(SCAT_B2, 0.0f32)
+    let gw3 = Vec.filled(SCAT_W3, 0.0f32); let gb3 = Vec.filled(SCAT_B3, 0.0f32)
+    let _ = scatter_net_backprop_sample(net, x, y, 1.0, mut gw1, mut gb1, mut gw2, mut gb2, mut gw3, mut gb3)
+
+    let eps = 0.001f32
+    for idx in [0u64, 17u64, 125u64, 255u64] {
+        let orig = net.w1[idx]
+        net.w1.items.set(idx, orig + eps)
+        let l_hi = scatter_log_loss(scatter_net_eval_scalar(net, x), y)
+        net.w1.items.set(idx, orig - eps)
+        let l_lo = scatter_log_loss(scatter_net_eval_scalar(net, x), y)
+        net.w1.items.set(idx, orig)
+        let num = (l_hi - l_lo) / (2.0 * eps)
+        assert absf(gw1[idx] - num) < 0.0025
+    }
+    for idx in [0u64, 49u64, 199u64, 255u64] {
+        let orig = net.w2[idx]
+        net.w2.items.set(idx, orig + eps)
+        let l_hi = scatter_log_loss(scatter_net_eval_scalar(net, x), y)
+        net.w2.items.set(idx, orig - eps)
+        let l_lo = scatter_log_loss(scatter_net_eval_scalar(net, x), y)
+        net.w2.items.set(idx, orig)
+        let num = (l_hi - l_lo) / (2.0 * eps)
+        assert absf(gw2[idx] - num) < 0.0025
+    }
+    for idx in [0u64, 19u64, 41u64, 63u64] {
+        let orig = net.w3[idx]
+        net.w3.items.set(idx, orig + eps)
+        let l_hi = scatter_log_loss(scatter_net_eval_scalar(net, x), y)
+        net.w3.items.set(idx, orig - eps)
+        let l_lo = scatter_log_loss(scatter_net_eval_scalar(net, x), y)
+        net.w3.items.set(idx, orig)
+        let num = (l_hi - l_lo) / (2.0 * eps)
+        assert absf(gw3[idx] - num) < 0.0025
+    }
+}
+
+test "HashDensityNet 3D trilinear hash-grid backprop matches finite differences" {
+    let net = hash_density_net_init(99)
+    let u = vec(0.23, 0.14, 0.37)
+    let (p0, c0) = hash_density_eval(net, u)
+    let (p1, c1) = hash_density_eval(net, vec(u.x + 1.0, u.y - 2.0, u.z + 3.0))
+    assert absf(p0 - p1) < 0.0001
+    assert absf(c0 - c1) < 0.0001
+    let td = 0.78f32; let tc = 0.64f32
+    let gg = Vec.filled(HASH_TOTAL, 0.0f32)
+    let gw1 = Vec.filled(DENS_W1, 0.0f32); let gb1 = Vec.filled(DENS_B1, 0.0f32)
+    let gw2 = Vec.filled(DENS_W2, 0.0f32); let gb2 = Vec.filled(DENS_B2, 0.0f32)
+    let _ = hash_density_backprop_sample(net, u, td, tc, 1.0, mut gg, mut gw1, mut gb1, mut gw2, mut gb2)
+
+    let eps = 0.001f32
+    let checked = 0u64
+    for idx in 0u64..HASH_TOTAL {
+        if absf(gg[idx]) > 0.0002 {
+            let orig = net.grid[idx]
+            net.grid.items.set(idx, orig + eps)
+            let (d_hi, c_hi) = hash_density_eval(net, u)
+            net.grid.items.set(idx, orig - eps)
+            let (d_lo, c_lo) = hash_density_eval(net, u)
+            net.grid.items.set(idx, orig)
+            let l_hi = sq(d_hi - td) + 0.35 * sq(c_hi - tc)
+            let l_lo = sq(d_lo - td) + 0.35 * sq(c_lo - tc)
+            let num = (l_hi - l_lo) / (2.0 * eps)
+            assert absf(gg[idx] - num) < 0.0015
+            checked += 1
+            if checked >= 8 { break }
+        }
+    }
+    assert checked >= 4
+}
+
+test "3D MipPyramid and Unbiased Woodcock Volumetric Path Tracer conserve physical energy" {
+    provide { std.tasks.PoolTasks } {
+        let model = neural_cloud_model_init(2026)
+        let pyr = cloud_mip_new()
+        let preset = cloud_preset_by_name("canyon")
+        cloud_mip_bake(mut pyr, model.density, preset, 0.0)
+        assert pyr.max_density > 0.2
+        // Sample inside left cumulonimbus canyon wall
+        let p = vec(-8.2, 5.5, 16.5)
+        let sun = sun_direction(preset)
+        let rd = unit(vec(-0.25, 0.10, 0.96))
+        let fx = mip_extract_features(pyr, p, sun, dot(rd, sun), 0.5)
+        for v in fx { assert v.is_finite() }
+        let pt = pt_trace_cloud_point(pyr, p, rd, sun, 64, 4242u32)
+        for v in pt { assert v.is_finite() && v >= 0.0 }
+        // Must have non-zero multi-bounce + sky scatter inside a real cloud!
+        assert pt[0] + pt[1] + pt[2] + pt[3] > 0.15
+    }
+}
+
+test "End-to-end PT training converges, round-trips PNC2, and renders all 3 modes + airship" {
+    provide { std.tasks.PoolTasks } {
+        let model = neural_cloud_model_init(2026)
+        let rep = train_neural_cloud_core(mut model, 4, 16, 1536, 512, 128, 16)
+        assert rep.density_loss_end < rep.density_loss_start
+        assert rep.scatter_loss_end < rep.scatter_loss_start
+
+        let enc = encode_pnc(model)
+        let dec = decode_pnc(enc.view_of())?
+        assert dec.trained_epochs == 20
+        assert absf(dec.scatter.w1[0] - model.scatter.w1[0]) < 1.0e-7
+        assert absf(dec.density.grid[123] - model.density.grid[123]) < 1.0e-7
+
+        let preset = cloud_preset_by_name("canyon")
+        let pyr = cloud_mip_new()
+        let frame = CloudFrame {}
+        for m in [MODE_TEXTURED, MODE_CLASSIC, MODE_NEURAL] {
+            let cfg = RenderConfig { w: 64, h: 36, time_sec: 0.0, steps: 32, render_mode: m, show_airship: true }
+            render_clouds_frame(dec, mut pyr, preset, cfg, mut frame)
+            assert frame.pixels.len() == 64 * 36
+            if m == MODE_NEURAL { assert frame.neural_evals > 0 }
+            let min_lum = 255u32; let max_lum = 0u32
+            for p in frame.pixels {
+                let l = (((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255)) / 3
+                if l < min_lum { min_lum = l }
+                if l > max_lum { max_lum = l }
+            }
+            assert max_lum - min_lum > 55
+        }
+    }
+}

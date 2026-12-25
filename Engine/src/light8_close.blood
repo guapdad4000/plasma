@@ -1,0 +1,141 @@
+namespace plasma
+
+// A close-up can generate millions of samples from a few broad triangles.
+// Keep the projected points and ranges instead, then perform coverage,
+// depth and material lookup within one screen band. A triangle that spans
+// rows in adjacent bands is still evaluated in the same order in each.
+const ROWS8:u64=16
+@derive(Copy)
+struct Range8 {face:u32,x0:u16,x1:u16,y0:u16,y1:u16}
+struct Rows8 {ranges:Vec<Range8> = [],x0:u64=16384,x1:u64=0}
+struct Bin8 {points:Vec<V> = [],bands:Vec<Rows8> = [],base:u64=0,overflow:bool=false}
+
+fn close_bin8(pass:RasterPass,cam:View4,m:Mesh,k0:u64,k1:u64) -> Bin8 {
+    let base=m.points.len()
+    let end_v=0u64
+    for k in k0..k1 {
+        let f=m.faces[k]
+        if f.a.to_u64()<base {base=f.a.to_u64()}
+        if f.b.to_u64()<base {base=f.b.to_u64()}
+        if f.c.to_u64()<base {base=f.c.to_u64()}
+        if f.a.to_u64()>end_v {end_v=f.a.to_u64()}
+        if f.b.to_u64()>end_v {end_v=f.b.to_u64()}
+        if f.c.to_u64()>end_v {end_v=f.c.to_u64()}
+    }
+    if end_v-base>16384 {return Bin8 {overflow:true}}
+    let out=Bin8 {base}
+    out.points.reserve(end_v-base+1)
+    for i in base..(end_v+1) {
+        out.points.push(add(raster_dot(pass.projected,m.points[i].p),pass.origin))
+    }
+    let right=cam.width.to_f32()-1.0
+    let bottom=cam.height.to_f32()-1.0
+    let bands=(cam.height+ROWS8-1)/ROWS8
+    out.bands.reserve(bands)
+    for i in 0u64..bands {out.bands.push(Rows8 {})}
+    let ranges=0u64
+    for k in k0..k1 {
+        let f=m.faces[k]
+        let a=out.points[f.a.to_u64()-base]
+        let b=out.points[f.b.to_u64()-base]
+        let c=out.points[f.c.to_u64()-base]
+        let left=hi(0.0,lo(a.x,lo(b.x,c.x))-0.5).ceil()
+        let end=lo(right,hi(a.x,hi(b.x,c.x))-0.5)
+        if left>end {continue}
+        let top=hi(0.0,lo(a.y,lo(b.y,c.y))-0.5).ceil()
+        let stop=lo(bottom,hi(a.y,hi(b.y,c.y))-0.5)
+        if top>stop {continue}
+        let x0=left.to_u64()
+        let x1=end.to_u64()+1
+        let y0=top.to_u64()
+        let y1=stop.to_u64()+1
+        let row=Range8 {face:k.to_u32(),x0:x0.to_u16(),x1:x1.to_u16(),y0:y0.to_u16(),y1:y1.to_u16()}
+        for i in (y0/ROWS8)..((y1-1)/ROWS8+1) {
+            if x0<out.bands[i].x0 {out.bands[i].x0=x0}
+            if x1>out.bands[i].x1 {out.bands[i].x1=x1}
+            out.bands[i].ranges.push(row)
+            ranges+=1
+            if ranges>BATCH5*4 {return Bin8 {overflow:true}}
+        }
+    }
+    out
+}
+
+@derive(Copy)
+struct Hit8 {face:u32=0,z:f32= -3.4e38,u:f32=0.0,v:f32=0.0,edge:f32=2.0}
+fn close_band8(m:Mesh,pass:RasterPass,bins:[Bin8],band:u64,rest:[Vertex]) -> Vec<Color5> {
+    let first=16384u64
+    let stop=0u64
+    for bin in bins {
+        if bin.bands[band].x0<first {first=bin.bands[band].x0}
+        if bin.bands[band].x1>stop {stop=bin.bands[band].x1}
+    }
+    if stop<=first {return []}
+    let width=stop-first
+    let start=band*ROWS8
+    let layer=Vec.filled(width*ROWS8,Hit8 {})
+    for bin in bins {
+        for span in bin.bands[band].ranges {
+            let f=m.faces[span.face.to_u64()]
+            let a=bin.points[f.a.to_u64()-bin.base]
+            let b=bin.points[f.b.to_u64()-bin.base]
+            let c=bin.points[f.c.to_u64()-bin.base]
+            let dx=b.x-a.x
+            let dy=b.y-a.y
+            let ex=c.x-a.x
+            let ey=c.y-a.y
+            let area=dx*ey-ex*dy
+            if absf(area)<0.0000001 {continue}
+            let inv=1.0/area
+            let du=ey*inv
+            let dv= -dy*inv
+            let x=span.x0.to_f32()+0.5-a.x
+            let y0=if span.y0.to_u64()>start {span.y0.to_u64()} else {start}
+            let y1=if span.y1.to_u64()<start+ROWS8 {span.y1.to_u64()} else {start+ROWS8}
+            for j in y0..y1 {
+                let y=j.to_f32()+0.5-a.y
+                let u=(ey*x-ex*y)*inv
+                let v=(dx*y-dy*x)*inv
+                let row=(j-start)*width
+                for i in span.x0.to_u64()..span.x1.to_u64() {
+                    if u>= -0.000002 && v>= -0.000002 && u+v<=1.000002 {
+                        let k=row+(i-first)
+                        let z=a.z+(b.z-a.z)*u+(c.z-a.z)*v
+                        if z>layer[k].z {
+                            let edge:f32=2.0
+                            if pass.paint.wire {
+                                let q=lo(u,v)*absf(area)
+                                let r=(1.0-u-v)*absf(area)
+                                edge=lo(q/hi(0.01,hi(absf(dx)+absf(dy),absf(ex)+absf(ey))),
+                                        r/hi(0.01,absf(dx-ex)+absf(dy-ey)))
+                            }
+                            layer.items.set(k,Hit8 {face:span.face+1,z,u,v,edge})
+                        }
+                    }
+                    u+=du
+                    v+=dv
+                }
+            }
+        }
+    }
+    let out:Vec<Color5> = Vec.with_capacity(width*ROWS8)
+    for y in 0u64..ROWS8 {
+        for x in first..stop {
+            let h=layer[y*width+(x-first)]
+            if h.face==0 {continue}
+            let rgb=raster_shader(pass,m,m.faces[h.face.to_u64()-1],h.u,h.v,h.edge,rest)
+            out.push(Color5 {x:x.to_u16(),y:(start+y).to_u16(),rgb,z:h.z})
+        }
+    }
+    out
+}
+
+fn close8(pass:RasterPass,cam:View4,m:Mesh,rest:[Vertex],pieces:u64) -> Vec<Vec<Color5>> needs {std.tasks.Tasks} {
+    let bins=std.tasks.for_n_bounded(pieces,TEAM5,{ i =>
+        let stop=(i+1)*BATCH5
+        close_bin8(pass,cam,m,i*BATCH5,if stop<m.faces.len() {stop} else {m.faces.len()})
+    })
+    for bin in bins {if bin.overflow {return []}}
+    let bands=(cam.height+ROWS8-1)/ROWS8
+    std.tasks.for_n_bounded(bands,TEAM5,{ j => close_band8(m,pass,bins,j,rest) })
+}

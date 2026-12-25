@@ -1,0 +1,331 @@
+namespace plasma_clouds
+
+// =============================================================================
+// Plasma Neural Cloud Shader v6 — CLI Entrypoint
+//
+// Commands:
+//   plasma-clouds train [weights.pnc] [--density-epochs 24] [--scatter-epochs 140]
+//                       [--pt-samples 12288] [--pt-paths 48]
+//   plasma-clouds render out.png [W H] [--preset canyon|golden|shinkai|sunset|storm|dawn]
+//                       [--mode textured|classic|neural] [--airship] [--compare] [--split3]
+//                       [--weights model.pnc] [--steps 96] [--time 0] [--yaw 0] [--pitch 0]
+//   plasma-clouds audit [--weights model.pnc] [--samples 64] [--w 640] [--h 360] [--steps 56]
+//   plasma-clouds live [W H] [--preset canyon] [--mode neural] [--airship] [--weights model.pnc]
+//   plasma-clouds bench [W H] [--mode neural|classic|textured] [--frames 12] [--steps 56]
+//   plasma-clouds movie W H FRAMES FPS [--preset canyon] [--mode neural] [--airship]
+// =============================================================================
+
+priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Plasma Neural Cloud Shader v6 (100% Pure Blood | 3D Woodcock Path-Traced MLP | 6-Level MipPyramid | Textured / Classic / Neural)\n  plasma-clouds train [weights.pnc] [--density-epochs 24] [--scatter-epochs 140] [--pt-samples 12288] [--pt-paths 48]\n  plasma-clouds render out.png [W H] [--preset canyon|golden|shinkai|sunset|storm|dawn] [--mode textured|classic|neural] [--airship] [--compare] [--split3] [--weights model.pnc] [--steps 96] [--time 0] [--yaw 0] [--pitch 0]\n  plasma-clouds audit [--weights model.pnc] [--samples 64] [--w 640] [--h 360] [--steps 56]\n  plasma-clouds live [W H] [--preset canyon] [--mode neural] [--airship] [--weights model.pnc]\n  plasma-clouds bench [W H] [--mode textured|classic|neural] [--frames 12] [--steps 56] [--preset canyon] [--airship] [--weights model.pnc]\n  plasma-clouds movie W H FRAMES FPS [--preset canyon] [--mode neural] [--airship] [--weights model.pnc] [--steps 64]  (RGB24 stdout)\n")?
+}
+
+priv fn load_or_train(weights_path: str) -> NeuralCloudModel
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    if weights_path != "" && std.sys.Fs.exists(weights_path)? {
+        return load_pnc(weights_path)?
+    }
+    std.sys.Stdio.write_err_bytes(b"No PNC2 checkpoint provided/found; training path-traced Neural Cloud Shader v6 in pure Blood...\n")?
+    let model = neural_cloud_model_init(20261225)
+    let rep = train_neural_cloud_shader(mut model, 24, 140, 12288, 48, true)?
+    let d_psnr = rep.density_psnr_db; let s_psnr = rep.scatter_psnr_db; let ms = rep.train_ms
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(
+        "Trained Neural Cloud Shader v6 in ${ms}ms | HashDensityNet=${d_psnr}dB | PathTraced ScatterNet16=${s_psnr}dB\n"
+    ))?
+    if weights_path != "" { save_pnc(model, weights_path)? }
+    move model
+}
+
+pub fn main()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+        usage()?
+        return
+    }
+    let cmd = args[0]
+
+    if cmd == "train" {
+        let out_path = "neural_clouds_v6.pnc"
+        let d_ep = 24u64
+        let s_ep = 140u64
+        let pt_samples = 12288u64
+        let pt_paths = 48u64
+        let i = 1u64
+        if i < args.len() && !std.text.starts_with(args[i], "--") {
+            out_path = args[i].clone(); i += 1
+        }
+        while i < args.len() {
+            if args[i] == "--density-epochs" && i + 1 < args.len() {
+                d_ep = std.num.parse_u64(args[i + 1])?; i += 1
+            } else if args[i] == "--scatter-epochs" && i + 1 < args.len() {
+                s_ep = std.num.parse_u64(args[i + 1])?; i += 1
+            } else if args[i] == "--pt-samples" && i + 1 < args.len() {
+                pt_samples = std.num.parse_u64(args[i + 1])?; i += 1
+            } else if args[i] == "--pt-paths" && i + 1 < args.len() {
+                pt_paths = std.num.parse_u64(args[i + 1])?; i += 1
+            } else {
+                fail std.Malformed { at: i }
+            }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            let model = neural_cloud_model_init(20261225)
+            let rep = train_neural_cloud_shader(mut model, d_ep, s_ep, pt_samples, pt_paths, true)?
+            save_pnc(model, out_path)?
+            let dl0 = rep.density_loss_start; let dl1 = rep.density_loss_end; let dp = rep.density_psnr_db
+            let sl0 = rep.scatter_loss_start; let sl1 = rep.scatter_loss_end; let sp = rep.scatter_psnr_db
+            let ptms = rep.pt_ms; let pts = rep.pt_samples; let tms = rep.train_ms
+            std.sys.Stdio.write_out("{\"mode\":\"train\",\"version\":6,\"weights\":\"$out_path\",\"density_epochs\":$d_ep,\"scatter_epochs\":$s_ep,\"pt_samples\":$pts,\"pt_paths\":$pt_paths,\"pt_ms\":$ptms,\"density_mse_start\":$dl0,\"density_mse_end\":$dl1,\"density_psnr_db\":$dp,\"scatter_log_mse_start\":$sl0,\"scatter_log_mse_end\":$sl1,\"scatter_psnr_db\":$sp,\"train_ms\":$tms,\"scatter_params\":$SCAT_PARAMS,\"params_total\":$TOTAL_PARAMS}\n")?
+        }
+        return
+    }
+
+    if cmd == "audit" {
+        let weights_path = ""
+        let samples = 64u64
+        let bw = 640u64; let bh = 360u64
+        let steps = 56u64
+        let i = 1u64
+        while i < args.len() {
+            if args[i] == "--weights" && i + 1 < args.len() { weights_path = args[i + 1]; i += 1 }
+            else if args[i] == "--samples" && i + 1 < args.len() { samples = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if args[i] == "--w" && i + 1 < args.len() { bw = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if args[i] == "--h" && i + 1 < args.len() { bh = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if args[i] == "--steps" && i + 1 < args.len() { steps = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            let model = load_or_train(weights_path)?
+            let preset = cloud_preset_by_name("canyon")
+            let pyr = cloud_mip_new()
+            let t_b0 = std.sys.Clock.now()
+            cloud_mip_bake(mut pyr, model.density, preset, 0.0)
+            let bake_ms = (std.sys.Clock.now() - t_b0).to_f32() / 1000000.0
+
+            // 1. Angle-by-angle accuracy audit vs 128-path unbiased Woodcock PT
+            let rows = audit_scatter_vs_pathtracer(model, pyr, samples)
+
+            // 2. 3-Mode real-time speed benchmark (Textured vs Classic vs Neural)
+            let frame = CloudFrame {}
+            let tex_cfg = RenderConfig { w: bw, h: bh, steps, render_mode: MODE_TEXTURED, show_airship: true }
+            let cls_cfg = RenderConfig { w: bw, h: bh, steps, render_mode: MODE_CLASSIC, show_airship: true }
+            let neu_cfg = RenderConfig { w: bw, h: bh, steps, render_mode: MODE_NEURAL, show_airship: true }
+
+            // Warmup + timed runs
+            render_clouds_frame(model, mut pyr, preset, tex_cfg, mut frame)
+            let t0 = std.sys.Clock.now()
+            for _ in 0u64..8u64 { render_clouds_frame(model, mut pyr, preset, tex_cfg, mut frame) }
+            let tex_ms = (std.sys.Clock.now() - t0).to_f32() / (1000000.0 * 8.0)
+
+            render_clouds_frame(model, mut pyr, preset, cls_cfg, mut frame)
+            let t1 = std.sys.Clock.now()
+            for _ in 0u64..6u64 { render_clouds_frame(model, mut pyr, preset, cls_cfg, mut frame) }
+            let cls_ms = (std.sys.Clock.now() - t1).to_f32() / (1000000.0 * 6.0)
+
+            render_clouds_frame(model, mut pyr, preset, neu_cfg, mut frame)
+            let t2 = std.sys.Clock.now()
+            let evals_sum = 0u64
+            for _ in 0u64..6u64 {
+                render_clouds_frame(model, mut pyr, preset, neu_cfg, mut frame)
+                evals_sum += frame.neural_evals
+            }
+            let neu_ms = (std.sys.Clock.now() - t2).to_f32() / (1000000.0 * 6.0)
+            let speedup = cls_ms / hi(neu_ms, 0.001)
+            let mevals_s = (evals_sum.to_f32() / (neu_ms * 6.0 / 1000.0)) / 1000000.0
+
+            std.sys.Stdio.write_out("{\"mode\":\"audit\",\"mip_bake_ms\":$bake_ms,\"mip_kb\":4681,\"scatter_params\":$SCAT_PARAMS,\"bench_w\":$bw,\"bench_h\":$bh,\"steps\":$steps,\"textured_ms\":$tex_ms,\"classic_ms\":$cls_ms,\"neural_ms\":$neu_ms,\"neural_vs_classic_speedup\":$speedup,\"million_neural_evals_per_sec\":$mevals_s,\"angles\":[")?
+            for ri in 0u64..rows.len() {
+                let row = rows[ri]
+                let comma = if ri + 1 < rows.len() { "," } else { "" }
+                let ad = row.angle_deg; let pm = row.pt_mean
+                let cr = row.classic_ratio; let nr = row.neural_ratio
+                let ce = row.classic_rmse; let ne = row.neural_rmse
+                std.sys.Stdio.write_out("{\"angle_deg\":$ad,\"pt_mean\":$pm,\"classic_rel\":$cr,\"neural_rel\":$nr,\"classic_rmse\":$ce,\"neural_rmse\":$ne}$comma")?
+            }
+            std.sys.Stdio.write_out("]}\n")?
+        }
+        return
+    }
+
+    if cmd == "render" {
+        if args.len() < 2 { usage()?; fail std.Malformed { at: 1 } }
+        let out_path = args[1]
+        let w = 1280u64; let h = 720u64
+        let preset_name = "canyon"
+        let mode_id = MODE_NEURAL
+        let weights_path = ""
+        let steps = 96u64
+        let time_sec = 0.0f32
+        let yaw_off = 0.0f32
+        let pitch_off = 0.0f32
+        let compare = false
+        let split3 = false
+        let airship = false
+        let i = 2u64
+        if i < args.len() && !std.text.starts_with(args[i], "--") { w = std.num.parse_u64(args[i])?; i += 1 }
+        if i < args.len() && !std.text.starts_with(args[i], "--") { h = std.num.parse_u64(args[i])?; i += 1 }
+        while i < args.len() {
+            let a = args[i]
+            if a == "--preset" && i + 1 < args.len() { preset_name = args[i + 1]; i += 1 }
+            else if a == "--mode" && i + 1 < args.len() { mode_id = render_mode_by_name(args[i + 1]); i += 1 }
+            else if a == "--weights" && i + 1 < args.len() { weights_path = args[i + 1]; i += 1 }
+            else if a == "--steps" && i + 1 < args.len() { steps = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if a == "--time" && i + 1 < args.len() { time_sec = std.num.parse_f32(args[i + 1])?; i += 1 }
+            else if a == "--yaw" && i + 1 < args.len() { yaw_off = std.num.parse_f32(args[i + 1])?; i += 1 }
+            else if a == "--pitch" && i + 1 < args.len() { pitch_off = std.num.parse_f32(args[i + 1])?; i += 1 }
+            else if a == "--compare" { compare = true }
+            else if a == "--split3" { split3 = true }
+            else if a == "--airship" { airship = true }
+            else if a == "--no-neural" { mode_id = MODE_CLASSIC }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            let model = load_or_train(weights_path)?
+            let preset = cloud_preset_by_name(preset_name)
+            let pyr = cloud_mip_new()
+            let cfg = RenderConfig {
+                w, h, time_sec, steps, render_mode: mode_id,
+                split_compare: compare, split_three: split3, show_airship: airship,
+                cam_yaw_off: yaw_off, cam_pitch_off: pitch_off, fov_scale: 1.0
+            }
+            let frame = CloudFrame {}
+            let tb0 = std.sys.Clock.now()
+            if mode_id == MODE_NEURAL || compare || split3 {
+                cloud_mip_bake(mut pyr, model.density, preset, time_sec)
+            }
+            let mb = (std.sys.Clock.now() - tb0).to_f32() / 1000000.0
+            let t0 = std.sys.Clock.now()
+            render_clouds_frame(model, mut pyr, preset, cfg, mut frame)
+            let render_ms = (std.sys.Clock.now() - t0).to_f32() / 1000000.0
+            let rgb = rgb32_to_rgb24(frame.pixels)
+            write_png(out_path, rgb, w, h)?
+            let ne = frame.neural_evals
+            let mname = if split3 { "split3" } else if compare { "compare" } else { render_mode_name(mode_id) }
+            std.sys.Stdio.write_out("{\"mode\":\"render\",\"render_mode\":\"$mname\",\"preset\":\"$preset_name\",\"airship\":$airship,\"width\":$w,\"height\":$h,\"steps\":$steps,\"mip_bake_ms\":$mb,\"render_ms\":$render_ms,\"neural_evals\":$ne,\"output\":\"$out_path\"}\n")?
+        }
+        return
+    }
+
+    if cmd == "live" {
+        let w = 1280u64; let h = 720u64
+        let preset_name = "canyon"
+        let mode_id = MODE_NEURAL
+        let airship = true
+        let weights_path = ""
+        let i = 1u64
+        if i < args.len() && !std.text.starts_with(args[i], "--") { w = std.num.parse_u64(args[i])?; i += 1 }
+        if i < args.len() && !std.text.starts_with(args[i], "--") { h = std.num.parse_u64(args[i])?; i += 1 }
+        while i < args.len() {
+            if args[i] == "--preset" && i + 1 < args.len() { preset_name = args[i + 1]; i += 1 }
+            else if args[i] == "--mode" && i + 1 < args.len() { mode_id = render_mode_by_name(args[i + 1]); i += 1 }
+            else if args[i] == "--weights" && i + 1 < args.len() { weights_path = args[i + 1]; i += 1 }
+            else if args[i] == "--airship" { airship = true }
+            else if args[i] == "--no-airship" { airship = false }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            let model = load_or_train(weights_path)?
+            let preset = cloud_preset_by_name(preset_name)
+            run_live_x11(model, preset, mode_id, airship, w, h)?
+        }
+        return
+    }
+
+    if cmd == "bench" {
+        let w = 640u64; let h = 360u64
+        let frames = 12u64
+        let steps = 56u64
+        let weights_path = ""
+        let preset_name = "canyon"
+        let mode_id = MODE_NEURAL
+        let airship = true
+        let i = 1u64
+        if i < args.len() && !std.text.starts_with(args[i], "--") { w = std.num.parse_u64(args[i])?; i += 1 }
+        if i < args.len() && !std.text.starts_with(args[i], "--") { h = std.num.parse_u64(args[i])?; i += 1 }
+        while i < args.len() {
+            if args[i] == "--frames" && i + 1 < args.len() { frames = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if args[i] == "--steps" && i + 1 < args.len() { steps = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if args[i] == "--weights" && i + 1 < args.len() { weights_path = args[i + 1]; i += 1 }
+            else if args[i] == "--preset" && i + 1 < args.len() { preset_name = args[i + 1]; i += 1 }
+            else if args[i] == "--mode" && i + 1 < args.len() { mode_id = render_mode_by_name(args[i + 1]); i += 1 }
+            else if args[i] == "--airship" { airship = true }
+            else if args[i] == "--no-airship" { airship = false }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            let model = load_or_train(weights_path)?
+            let preset = cloud_preset_by_name(preset_name)
+            let pyr = cloud_mip_new()
+            let frame = CloudFrame {}
+            let warm = RenderConfig { w, h, time_sec: 0.0, steps, render_mode: mode_id, show_airship: airship }
+            render_clouds_frame(model, mut pyr, preset, warm, mut frame)
+            let t0 = std.sys.Clock.now()
+            let total_evals = 0u64
+            for f in 0u64..frames {
+                let cfg = RenderConfig { w, h, time_sec: f.to_f32() / 30.0, steps, render_mode: mode_id, show_airship: airship }
+                render_clouds_frame(model, mut pyr, preset, cfg, mut frame)
+                total_evals += frame.neural_evals
+            }
+            let elapsed_ms = (std.sys.Clock.now() - t0).to_f32() / 1000000.0
+            let mean_ms = elapsed_ms / hi(frames.to_f32(), 1.0)
+            let fps = 1000.0 / hi(mean_ms, 0.001)
+            let evals_per_sec = (total_evals.to_f32() / (elapsed_ms / 1000.0)) / 1000000.0
+            let mname = render_mode_name(mode_id)
+            std.sys.Stdio.write_out("{\"mode\":\"bench\",\"render_mode\":\"$mname\",\"width\":$w,\"height\":$h,\"steps\":$steps,\"frames\":$frames,\"mean_ms\":$mean_ms,\"fps\":$fps,\"million_neural_evals_per_sec\":$evals_per_sec}\n")?
+        }
+        return
+    }
+
+    if cmd == "movie" {
+        if args.len() < 5 { usage()?; fail std.Malformed { at: 1 } }
+        let w = std.num.parse_u64(args[1])?
+        let h = std.num.parse_u64(args[2])?
+        let frames = std.num.parse_u64(args[3])?
+        let fps = std.num.parse_u64(args[4])?
+        let preset_name = "canyon"
+        let mode_id = MODE_NEURAL
+        let airship = true
+        let weights_path = ""
+        let steps = 72u64
+        let i = 5u64
+        while i < args.len() {
+            if args[i] == "--preset" && i + 1 < args.len() { preset_name = args[i + 1]; i += 1 }
+            else if args[i] == "--mode" && i + 1 < args.len() { mode_id = render_mode_by_name(args[i + 1]); i += 1 }
+            else if args[i] == "--weights" && i + 1 < args.len() { weights_path = args[i + 1]; i += 1 }
+            else if args[i] == "--steps" && i + 1 < args.len() { steps = std.num.parse_u64(args[i + 1])?; i += 1 }
+            else if args[i] == "--no-airship" { airship = false }
+            else if args[i] == "--airship" { airship = true }
+            else { fail std.Malformed { at: i } }
+            i += 1
+        }
+        provide { std.tasks.PoolTasks } {
+            let model = load_or_train(weights_path)?
+            let preset = cloud_preset_by_name(preset_name)
+            let pyr = cloud_mip_new()
+            let frame = CloudFrame {}
+            for f in 0u64..frames {
+                let t = f.to_f32() / hi(fps.to_f32(), 1.0)
+                let cfg = RenderConfig {
+                    w, h, time_sec: t * 1.4, steps, render_mode: mode_id,
+                    show_airship: airship, cam_yaw_off: (t * 0.25).sin() * 4.5
+                }
+                let tf0 = std.sys.Clock.now()
+                render_clouds_frame(model, mut pyr, preset, cfg, mut frame)
+                let mm = (std.sys.Clock.now() - tf0).to_f32() / 1000000.0
+                let rgb = rgb32_to_rgb24(frame.pixels)
+                std.sys.Stdio.write_out_or_broken_pipe(rgb.view_of())?
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("frame $f/$frames render=${mm}ms\n"))?
+            }
+        }
+        return
+    }
+
+    usage()?
+    fail std.Malformed { at: 0 }
+}

@@ -1,0 +1,53 @@
+namespace plasma
+
+// Prisma MacroView measures focus and film offsets in model units. A model
+// unit corresponds to 12.5 mm. The benchmark uses 0.024 for the aperture.
+@derive(Copy)
+struct NectarLens {
+    sine:f32, cosine:f32, dx:f32, dy:f32, focus:f32, aperture:f32,
+    span:f32, film_scale:f32
+}
+fn nectar_lens(ctl:Controls) -> NectarLens fails {std.Malformed} {
+    if !(absf(ctl.elevation)<=82.0 && absf(ctl.offset_x)<=1.1 && absf(ctl.offset_y)<=1.1 &&
+         absf(ctl.focus)<=1.2 && ctl.aperture>=0.0 && ctl.aperture<=0.5 &&
+         ctl.scale>0.0 && ctl.scale.is_finite()) {fail std.Malformed {at:0}}
+    let a=ctl.elevation.to_f64()*(NECTAR_TAU/360.0)
+    let aperture:f32=if ctl.pinhole {0.0} else if ctl.aperture>0.0 {ctl.aperture} else {0.024}
+    let span:f32=if ctl.macro_view {1.12} else {2.42}
+    // Keep zoom in percent until division to match MacroView rounding.
+    NectarLens {sine:a.sin().to_f32(),cosine:a.cos().to_f32(),dx:ctl.offset_x,dy:ctl.offset_y,
+                focus:ctl.focus,aperture,span,film_scale:100.0/(ctl.scale*100.0)}
+}
+
+fn nectar_world(lens:NectarLens,v:V) -> V {
+    let pitch:f32=0.017
+    let roll:f32=0.011
+    let x=v.x*roll.cos()+v.y*roll.sin()
+    let y=v.y*roll.cos()-v.x*roll.sin()
+    let c=y*pitch.cos()+v.z*pitch.sin()
+    let d=v.z*pitch.cos()-y*pitch.sin()
+    vec(x,c*lens.cosine+d*lens.sine,d*lens.cosine-c*lens.sine)
+}
+
+fn nectar_primary(lens:NectarLens,i:u64,j:u64,size:u64,s:Samples) -> Ray {
+    let step=lens.span/size.to_f32()
+    let u=(i.to_f32()+at(s,0)-size.to_f32()*0.5)*step
+    let v=(size.to_f32()*0.5-j.to_f32()-at(s,1))*step
+    let x=u*lens.film_scale+lens.dx+0.014
+    let y=v*lens.film_scale+lens.dy+0.017
+    let r=lens.aperture*at(s,2).sqrt()
+    let phi=TAU*at(s,3)
+    let origin=vec(r*phi.cos(),r*phi.sin(),9.0)
+    let point=vec(x*(9.0-lens.focus)/9.0,y*(9.0-lens.focus)/9.0,lens.focus)
+    Ray {o:nectar_world(lens,origin),d:nectar_world(lens,unit(sub(point,origin)))}
+}
+
+// Undo only the elevation to keep the sweep behind the subject even
+// at the steepest camera angles. The subtle pitch and roll remain.
+fn nectar_unpitch(lens:NectarLens,p:V) -> V {
+    vec(p.x,p.y*lens.cosine-p.z*lens.sine,p.z*lens.cosine+p.y*lens.sine)
+}
+fn nectar_backdrop(lens:NectarLens,r:Ray) -> f32 {
+    let q=Ray {o:nectar_unpitch(lens,r.o),d:nectar_unpitch(lens,r.d)}
+    ray_at(q,-q.o.z/q.d.z).y
+}

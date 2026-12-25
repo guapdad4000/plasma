@@ -1,0 +1,74 @@
+namespace plasma
+
+test "camera follows projected pan and preserves the wheel anchor throughout settling" {
+    let app=editor4(World4 {},"Untitled.p4")?
+    let t:u64=1000000000
+    camera_tick5(mut app,t)
+    let p=vec(670.0,482.0,0.0)
+    let anchor=world4(live_cam5(app,true),p)
+    camera_wheel5(mut app,670,482,1.25)
+    for j in 1u64..55u64 {
+        camera_tick5(mut app,t+j*16666667)
+        let c=live_cam5(app,true)
+        assert length(sub(screen4(c,anchor),p))<0.001
+        if j==1 {assert moving5(app) && c.zoom<camera4(app.world,app.width,app.height,true).zoom}
+    }
+    assert !moving5(app) && app.world.zoom==1.25
+    app.camera.smooth=false
+    camera_wheel5(mut app,670,482,1.25)
+    camera_tick5(mut app,t+950000000)
+    assert app.world.zoom==1.5625 && !moving5(app)
+    assert length(sub(screen4(live_cam5(app,true),anchor),p))<0.001
+}
+test "camera follow takes the shortest arc and settles at equivalent wall time" {
+    let app=editor4(World4 {yaw:179.0},"Untitled.p4")?
+    let t:u64=1000000000
+    camera_tick5(mut app,t)
+    app.world.yaw= -179.0
+    camera_tick5(mut app,t+16666667)
+    assert app.camera.view.yaw>179.0 && app.camera.view.yaw<180.0
+    let a=live_cam5(app,true)
+    let b=camera4(app.world,app.width,app.height,true)
+    let half=1.0f32-(-8.0f32/78.0).exp()
+    let whole=1.0f32-(-16.0f32/78.0).exp()
+    let v=camera_follow5(camera_follow5(a,b,half),b,half)
+    let w=camera_follow5(a,b,whole)
+    assert absf(v.yaw-w.yaw)<0.0001
+    for j in 2u64..52u64 {camera_tick5(mut app,t+j*16666667)}
+    assert app.camera.view.yaw== -179.0 && !moving5(app)
+}
+test "turntable completes exactly one revolution while hand orbit cancels it" {
+    let app=editor4(World4 {yaw:12.0},"Untitled.p4")?
+    app.now=3000000000
+    turntable5(mut app)
+    camera_tick5(mut app,6000000000)
+    assert absf(app.world.yaw-102.0)<0.0001 && moving5(app)
+    camera_tick5(mut app,15000000000)
+    assert app.world.yaw==12.0 && live_cam5(app,true).yaw==12.0
+    camera_orbit5(mut app,20.0,1000.0)
+    assert !app.camera.spin && app.world.yaw>12.0 && app.world.pitch==89.0
+    app.width=800
+    app.height=600
+    assert live_cam5(app,true).width==800
+}
+test "lens presets keep scaled translated Pinstripe and rig pivots centered" {
+    let w=World4 {joint:20,frame:12}
+    world_add4(mut w,pin_actor4())?
+    w.objects[0].position=vec(-0.5,0.23,0.4)
+    w.objects[0].size=0.75
+    w.objects[0].rotation=V {z: -17.0}
+    w.joint=20
+    prep4(mut w)
+    let app=editor4(move w,"Untitled.p4")?
+    for i in 1u32..7u32 {
+        camera_preset5(mut app,i)
+        let c=live_cam5(app,false)
+        assert app.world.zoom>0.0 && app.world.zoom<=80.0
+        assert length(sub(screen4(c,app.world.center),raster_offset(c)))<0.0001
+        if i==4 {
+            let q=scene_world4(app.world.objects[0],app.world.objects[0].joints[20].pos)
+            assert length(sub(q,app.world.center))<0.0001
+        }
+        if i==5 {assert absf(c.zoom-2.35/(0.75*0.271))<0.0001}
+    }
+}

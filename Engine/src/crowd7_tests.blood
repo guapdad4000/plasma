@@ -1,0 +1,79 @@
+namespace plasma
+
+test "Crowd samples map to authored vertices and retain all source materials and influences" {
+    let model=pinstripe()
+    let a=crowd_pin7()
+    assert a.crowd && a.stage && a.source=="pinstripe"
+    let count=a.rest.len()
+    let triangles=a.mesh.faces.len()
+    assert count==a.mesh.points.len() && count==a.rig.weights.len() && count<=18432
+    assert triangles>=15000 && triangles<=28000
+    assert a.rig.rest.len()==59 && a.rig.names.len()==59
+    for i in 0u64..36u64 {assert length(sub(a.rig.anchors[i],model.anchors[i]))==0.0}
+    let offset=0u64
+    let seen=[false;19]
+    let bound=[false;59]
+    for part in model.parts {
+        if crowd_fiber7(part.mat,part.nu,part.nv) {continue}
+        let g=crowd_grid7(part.mat,part.nu,part.nv)
+        assert g.cols>0 && g.cols<=part.nu && g.rows>0 && g.rows<=part.nv
+        if part.looped {assert g.cols>=3}
+        let before=offset
+        for k in 0u64..((part.nu+1)*(part.nv+1)) {
+            if !stage_keep6(mut g) {continue}
+            let v=a.rest[offset]
+            let src=model.points[part.start+k]
+            assert v.attr.z==part.mat.to_f32()
+            assert v.attr.x==src.attr.x && v.attr.y==src.attr.y && valid_v(v.n)
+            assert length(sub(v.p,src.p))==0.0 && length(sub(v.local,src.local))==0.0
+            for slot in 0u64..4u64 {
+                let b=a.rig.weights[offset]
+                let w=model.binds[part.start+k]
+                assert b.ids[slot]==w.ids[slot] && b.weights[slot]==w.weights[slot]
+                if b.weights[slot]>0.0 {bound[b.ids[slot].to_u64()]=true}
+            }
+            offset+=1
+        }
+        assert offset==before+(g.cols+1)*(g.rows+1)
+    }
+    assert count==offset
+    for f in a.mesh.faces {
+        assert f.a.to_u64()<count && f.b.to_u64()<count && f.c.to_u64()<count
+        seen[a.rest[f.a.to_u64()].attr.z.to_u64()]=true
+    }
+    for part in model.parts {assert seen[part.mat.to_u64()]}
+    for w in model.binds {
+        for slot in 0u64..4u64 {
+            if w.weights[slot]>0.0 {assert bound[w.ids[slot].to_u64()]}
+        }
+    }
+}
+
+test "Crowd alternate cuts, dyes, accessories and phased cloth motion survive rig sampling" {
+    for cut in [0u32,1u32,2u32] {
+        let a=crowd_pin7()
+        a.look=Look6 {head:1.11,build:1.17,braids:1.34,stripes:0.0,tie_on:false,case_on:false,cut}
+        a.look.parts[5]=Coat6 {kind:3,rgb:0x9933cc,amount:1.0}
+        a.phase=12
+        a.sway=true
+        shape6(mut a)
+        assert a.rest.len()==a.rig.weights.len() && a.rest.len()==a.mesh.points.len()
+        let scalp=false
+        for f in a.mesh.faces {
+            let i=f.a.to_u64()
+            let m=a.rest[i].attr.z
+            let id=a.rig.weights[i].ids[0].to_u32()
+            assert m!=11.0 && m!=8.0 && id!=CASE
+            if m==3.0 && a.rest[i].p.z>1.8 {scalp=true}
+            if cut!=0 {assert id<23}
+        }
+        assert scalp
+        sample_actor5(mut a,7)
+        let hand=a.joints[13].pos
+        sample_actor5(mut a,100)
+        assert length(sub(a.joints[13].pos,hand))>0.001
+        sample_actor5(mut a,391)
+        assert a.joints.len()==59 && length(sub(a.joints[13].pos,hand))==0.0
+        for v in a.mesh.points {assert valid_v(v.p) && valid_v(v.n)}
+    }
+}

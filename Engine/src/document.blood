@@ -1,0 +1,443 @@
+namespace plasma
+
+// Asset names and transforms are persisted. Mesh data, acceleration and
+// playback caches never enter the undo stack or the on-disk project.
+@derive(Copy)
+struct Key4 {id:u64,at:u64,degrees:V}
+struct Actor4 {
+    face:Expression8=Expression8 {},facial:FaceCache8=FaceCache8 {},
+    hem:Vec<u32> = [],look:Look6=Look6 {},crowd:bool=false,stage:bool=false,sway:bool=false,phase:u64=0,
+    source:str,path:str="",mesh:Mesh,rest:Vec<Vertex> = [],rig:Rig4,
+    joints:Vec<Joint> = [],angles:Vec<V> = [],keys:Vec<Key4> = [],
+    position:V=V {},rotation:V=V {},size:f32=1.0,tint:V=V {x:1.0,y:1.0,z:1.0},
+    visible:bool=true,walk:bool=false,cache:i32= -2,custom:bool=false,
+    height:f32=1.8,radius:f32=0.36
+}
+struct World4 {
+    live8:bool=false,auto8:bool=false,shadow8:u32=0,
+    film:Film7=Film7 {},
+    director:Director6=Director6 {},
+    objects:Vec<Actor4> = [],selected:u64=0,joint:u64=0,frame:u64=0,light:f32= -15.0,
+    center:V=V {z:0.93},yaw:f32= -22.0,pitch:f32=7.0,zoom:f32=1.0,
+    grid:bool=true,bones:bool=false,wire:bool=false,hdr:bool=false
+}
+fn scene_bounds4(points:[Vertex]) -> Box {
+    let b=box_empty()
+    for p in points {b=box_point(b,p.p)}
+    b
+}
+fn scene_world4(a:Actor4,p:V) -> V {
+    let r=a.rotation
+    add(a.position,scale(basis_mul(rot(r.x,r.y,r.z),p),a.size))
+}
+fn scene_local4(a:Actor4,p:V) -> V {
+    let r=a.rotation
+    glb_inverse(rot(r.x,r.y,r.z),over(sub(p,a.position),a.size))
+}
+fn actor_setup4(mut a:Actor4) {
+    let b=scene_bounds4(a.mesh.points)
+    a.height=hi(0.02,b.hi.z-b.lo.z)
+    a.radius=lo(1.2,hi(0.16,(b.hi.x-b.lo.x+b.hi.y-b.lo.y)*0.27))
+    if a.rig.rest.len()>0 {
+        if a.rest.len()==0 {a.rest.append_copy(a.mesh.points)}
+        a.angles=Vec.filled(a.rig.rest.len(),V {})
+        a.walk=a.rig.kind!=0
+    }
+    a.cache= -2
+}
+fn pin_actor4() -> Actor4 {
+    let model=pinstripe()
+    let m=mesh_new()
+    std.mem.swap(mut m.points,mut model.points)
+    mesh_surface(mut m,model.parts)
+    let anchors=model.anchors
+    let weights=std.mem.replace(mut model.binds,[])
+    let a=Actor4 {source:"pinstripe",mesh:move m,rig:rig4_pin(move weights,anchors)}
+    actor_setup4(mut a)
+    a
+}
+
+fn actor4(name:str,path:str) -> Actor4 needs {std.sys.Fs} fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    if name=="pinstripe" {return pin_actor4()}
+    let obj=name=="obj" || name=="auto"
+    let dummy=name=="mannequin"
+    if !obj && !dummy && !(presets().contains(name) && can_mesh(name)) {fail std.Malformed {at:1}}
+    let mesh=if obj {load_wavefront(path)?} else if dummy {rig4_dummy()} else {scene_mesh(name)?}
+    if !dummy {
+        for p in mut mesh.points {
+            p.p=vec(p.p.x,-p.p.z,p.p.y)
+            p.n=vec(p.n.x,-p.n.z,p.n.y)
+        }
+    }
+    if !dummy && !obj {
+        let bounds3=scene_bounds4(mesh.points)
+        let mid=scale(add(bounds3.lo,bounds3.hi),0.5)
+        mid.z=bounds3.lo.z
+        let d=sub(bounds3.hi,bounds3.lo)
+        let s=1.35/hi(d.x,hi(d.y,d.z))
+        for p in mut mesh.points {p.p=scale(sub(p.p,mid),s)}
+    }
+    let rig=if dummy || name=="auto" {rig4_auto(mesh)?} else {rig4_empty()}
+    let a=Actor4 {source:name.clone(),path:path.clone(),mesh:move mesh,rig:move rig}
+    actor_setup4(mut a)
+    if obj {
+        let box=scene_bounds4(a.mesh.points)
+        let sz=sub(box.hi,box.lo)
+        let high=hi(sz.x,hi(sz.y,sz.z))
+        if high<0.00001 {fail std.Malformed {at:0}}
+        a.size=1.85/high
+        a.position=scale(vec((box.lo.x+box.hi.x)*0.5,(box.lo.y+box.hi.y)*0.5,box.lo.z),-a.size)
+    }
+    a
+}
+fn world_add4(mut w:World4,move a:Actor4) fails {std.Malformed} {
+    if w.objects.len()>=96 {fail std.Malformed {at:96}}
+    let total=a.mesh.points.len()
+    for other in w.objects {total+=other.mesh.points.len()}
+    if total>3000000 {fail std.Malformed {at:total}}
+    w.selected=w.objects.len()
+    w.joint=if a.rig.rest.len()>5 {5} else {0}
+    w.objects.push(move a)
+}
+fn actor_bind4(mut a:Actor4,definition:str) fails {std.Malformed} {
+    // Rebinding is a bind-space operation. Restore rest geometry even if
+    // the viewport currently shows a deformed frame.
+    let mesh=mesh_new()
+    if a.rest.len()>0 {mesh.points.append_copy(a.rest)} else {mesh.points.append_copy(a.mesh.points)}
+    let rig=if definition=="" {rig4_auto(mesh)?} else {rig4_custom(mesh,definition)?}
+    a.rig=move rig
+    a.keys.clear()
+    a.custom=definition!=""
+    if !a.custom {a.source="auto"}
+    std.mem.swap(mut a.mesh.points,mut mesh.points)
+    actor_setup4(mut a)
+}
+fn actor_time4(a:Actor4,frame:u64) -> f32 {actor_time6(a,(frame%32)*12)}
+
+// Per-bone tracks wrap at 32 frames. One key holds the value for the
+// whole cycle. More keys use shortest-arc interpolation in local axes.
+fn arc4(start:f32,end:f32) -> f32 {(end-start+180.0).rem_euclid(360.0)-180.0}
+fn actor_angles4(a:Actor4,frame:u64) -> Vec<V> {
+    sample_angles5(a,(frame%32)*12)
+}
+// The 300 Hz integer timebase is exact for both the 25 Hz authoring
+// grid and 60 Hz display samples, including keys crossing the loop seam.
+fn sample_angles5(a:Actor4,tick:u64) -> Vec<V> {
+    let t=tick%384
+    let angles:Vec<V> = []
+    angles.append_copy(a.angles)
+    if a.keys.len()==0 {return angles}
+    let prior:[u64;128]=[385;128]
+    let next:[u64;128]=[385;128]
+    let from:[V;128]=[V {};128]
+    let to:[V;128]=[V {};128]
+    for k in a.keys {
+        let back=(t+384-12*k.at)%384
+        let ahead=(12*k.at+384-t)%384
+        if back<prior[k.id] {prior[k.id]=back; from[k.id]=k.degrees}
+        if ahead<next[k.id] {next[k.id]=ahead; to[k.id]=k.degrees}
+    }
+    for i in 0u64..angles.len() {
+        if prior[i]==385 {continue}
+        let x=from[i]
+        let y=to[i]
+        let v=if prior[i]==0 {x} else {
+            let f=prior[i].to_f32()/(prior[i]+next[i]).to_f32()
+            add(x,scale(vec(arc4(x.x,y.x),arc4(x.y,y.y),arc4(x.z,y.z)),ease(0.0,1.0,f)))
+        }
+        angles.items.set(i,v)
+    }
+    angles
+}
+fn actor_key4(mut a:Actor4,id:u64,frame:u64,v:V) {
+    a.cache= -2
+    for k in mut a.keys {
+        if k.at==frame && k.id==id {k.degrees=v;return}
+    }
+    a.keys.push(Key4 {id,at:frame,degrees:v})
+}
+fn has_key4(a:Actor4,id:u64,t:u64) -> bool {
+    for k in a.keys {if k.at==t && k.id==id {return true}}
+    false
+}
+fn actor_angle4(mut a:Actor4,id:u64,t:u64,v:V) {
+    let keyed=for k in a.keys {if k.id==id {break true}} else {false}
+    if keyed {actor_key4(mut a,id,t,v)} else {a.angles.items.set(id,v)}
+    a.cache= -2
+}
+fn actor_refresh4(mut a:Actor4,t:u64) {
+    sample_actor5(mut a,(t%32)*12)
+}
+fn sample_pose5(a:Actor4,tick:u64) -> Vec<Joint> {
+    motion_pose6(a,tick)
+}
+// -1 is a static pose, -2 means no sampling is needed on this tick.
+fn prepare_pose8(mut a:Actor4,tick:u64) -> i32 {
+    if a.rig.rest.len()==0 {return -2}
+    let now=if a.walk || a.sway || a.face.blink || a.face.alive || a.keys.len()>0 {(tick%384).to_i32()} else {-1i32}
+    if a.cache==now {return -2}
+    a.joints=sample_pose5(a,tick)
+    now
+}
+fn finish_pose8(mut a:Actor4,tick:u64,now:i32) {
+    if a.sway {cloth6(mut a,tick)}
+    perform_face8(mut a,tick)
+    a.cache=now
+}
+fn sample_actor5(mut a:Actor4,tick:u64) {
+    let now=prepare_pose8(mut a,tick)
+    if now== -2 {return}
+    rig4_skin(a.rig,a.joints,a.rest,mut a.mesh.points)
+    finish_pose8(mut a,tick,now)
+}
+fn fmt4(x:f32) -> str {let s="";std.text.push_f32_shortest(mut s,x);s}
+fn triple4(v:V) -> str {
+    let a=fmt4(v.x)
+    let b=fmt4(v.y)
+    let c=fmt4(v.z)
+    "$a $b $c"
+}
+fn flag4(b:bool) -> u64 {if b {1} else {0}}
+fn document4(w:World4) -> str {document_base4(w,"")}
+fn document_base4(w:World4,base:str) -> str {
+    let index=w.selected
+    let j=w.joint
+    let time=w.frame
+    let c=triple4(w.center)
+    let view=triple4(vec(w.yaw,w.pitch,w.zoom))
+    let l=fmt4(w.light)
+    let g=flag4(w.grid)
+    let b=flag4(w.bones)
+    let wire=flag4(w.wire)
+    let track=director_text6(w.director)
+    let modern=track!="" || (for it in w.objects {if it.stage || it.sway || it.phase!=0 || look_text6(it.look)!="" {break true}} else {false})
+    let hdr=flag4(w.hdr)
+    let lens=film_text7(w.film)
+    let modern8=w.live8 || w.auto8 || w.shadow8!=0 || (for a in w.objects {if expressive8(a.face) {break true}} else {false})
+    let lit=flag4(w.live8)
+    let detail=flag4(w.auto8)
+    let shadow=w.shadow8
+    let live=if modern8 {"live $lit $shadow $detail\n"} else {""}
+    let revision=if modern8 {5u32} else if lens!="" || w.objects.len()>12 || (for a in w.objects {if a.crowd {break true}} else {false}) {4u32} else {3u32}
+    let s=if modern || revision>=4 {"PLASMA4 $revision\nview $c $view $l $g $b $wire $hdr\n$live$lens$track"} else if w.hdr {"PLASMA4 2\nview $c $view $l $g $b $wire 1\n"} else {"PLASMA4 1\nview $c $view $l $g $b $wire\n"}
+    for a in w.objects {
+        let name=a.source
+        let path=if base!="" && a.path!="" {std.path.relative(base,a.path)} else {a.path.clone()}
+        std.text.push(mut s,"item $name\n")
+        if path!="" {std.text.push(mut s,"asset $path\n")}
+        if a.custom {
+            let bones=rig4_text(a.rig)
+            for row in std.text.lines(bones) {
+                let r=std.text.trim(row)
+                if r!="" && !std.text.starts_with(r,"#") {std.text.push(mut s,"bone $r\n")}
+            }
+        }
+        if a.crowd {std.text.push(mut s,"stage 2\n")} else if a.stage {std.text.push(mut s,"stage 1\n")}
+        if a.phase!=0 || a.sway {
+            let shift=a.phase
+            let sway=flag4(a.sway)
+            std.text.push(mut s,"motion $shift $sway\n")
+        }
+        if expressive8(a.face) {
+            let pose=triple4(vec(a.face.smile,a.face.brow,a.face.gaze))
+            let blink=flag4(a.face.blink)
+            let alive=flag4(a.face.alive)
+            std.text.push(mut s,"face $pose $blink $alive\n")
+        }
+        std.text.push(mut s,look_text6(a.look))
+        let p=triple4(a.position)
+        let r=triple4(a.rotation)
+        let size=fmt4(a.size)
+        let tint=triple4(a.tint)
+        let show=flag4(a.visible)
+        let walk=flag4(a.walk)
+        std.text.push(mut s,"transform $p $r $size $tint $show $walk\n")
+        for i in 0u64..a.angles.len() {
+            let v=a.angles[i]
+            if dot(v,v)>0.0 {
+                let value=triple4(v)
+                std.text.push(mut s,"angle $i $value\n")
+            }
+        }
+        for key in a.keys {
+            let id=key.id
+            let at=key.at
+            let v=triple4(key.degrees)
+            std.text.push(mut s,"key $id $at $v\n")
+        }
+    }
+    std.text.push(mut s,"select $index $j $time\n")
+    s
+}
+
+fn docvec4(words:[str],i:u64,low:f32,high:f32) -> V fails {std.Malformed} {
+    if words.len()<i+3 {fail std.Malformed {at:i}}
+    vec(within(words[i],low,high)?,within(words[i+1],low,high)?,within(words[i+2],low,high)?)
+}
+fn docflag4(s:str) -> bool fails {std.Malformed} {
+    if s=="1" {return true}
+    if s=="0" {return false}
+    fail std.Malformed {at:0}
+}
+fn folder4(path:str) -> str {
+    let dir=try {std.path.parent(path)?} catch {std.NotFound {} => "."}
+    if dir=="" {"."} else {dir}
+}
+fn leaf4(path:str) -> str {
+    try {std.path.file_name(path)?} catch {std.NotFound {} => "Untitled"}
+}
+fn read4(path:str,limit:u64) -> str needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let b=std.sys.Fs.read_regular_bounded(path,limit)?
+    std.text.from_utf8_slice(b.view_of())?
+}
+fn parse4(text:str,folder:str) -> World4 needs {std.sys.Fs}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if text.len()>2097152 {fail std.Malformed {at:0}}
+    let w=World4 {}
+    let source=""
+    let path=""
+    let bones=""
+    let stage:u32=0
+    let extended=false
+    let lens=false
+    let rev4=false
+    let rev5=false
+    let live=false
+    let face=Expression8 {}
+    let crowd=false
+    let modern=false
+    let lite=false
+    let shift:u64=0
+    let sway=false
+    let seen:u32=0
+    let look=Look6 {}
+    let row:u64=0
+    for line in std.text.lines(text) {
+        row+=1
+        let s=std.text.trim(line)
+        if s=="" || std.text.starts_with(s,"#") {continue}
+        if s.len()>8192 {fail std.Malformed {at:row}}
+        let words=std.text.split_whitespace(s)
+        if words.len()==0 {continue}
+        let cmd=words[0]
+        let n=words.len()
+        if stage==0 && s=="PLASMA4 1" {stage=1;continue}
+        if stage==0 && s=="PLASMA4 5" {stage=1;extended=true;modern=true;rev4=true;rev5=true;continue}
+        if stage==0 && s=="PLASMA4 4" {stage=1;extended=true;modern=true;rev4=true;continue}
+        if stage==0 && s=="PLASMA4 3" {stage=1;extended=true;modern=true;continue}
+        if stage==0 && s=="PLASMA4 2" {stage=1;extended=true;continue}
+        if stage==1 && cmd=="view" && n==(if extended {12u64} else {11u64}) {
+            if extended {w.hdr=docflag4(words[11])?}
+            w.center=docvec4(words,1,-10000.0,10000.0)?
+            w.yaw=within(words[4],-36000.0,36000.0)?
+            w.pitch=within(words[5],-89.0,89.0)?
+            w.zoom=within(words[6],0.05,80.0)?
+            w.light=within(words[7],-36000.0,36000.0)?
+            w.grid=docflag4(words[8])?
+            w.bones=docflag4(words[9])?
+            w.wire=docflag4(words[10])?
+            stage=2
+        } else if stage==2 && rev5 && !live && cmd=="live" && n==4 {
+            live=true
+            w.live8=docflag4(words[1])?
+            w.shadow8=whole(words[2],0,2)?.to_u32()
+            w.auto8=docflag4(words[3])?
+        } else if stage==2 && rev4 && !lens && cmd=="lens" && n==4 {
+            lens=true
+            w.film=Film7 {aperture:within(words[1],0.0,100.0)?,focus:within(words[2],-10000.0,10000.0)?,aspect:whole(words[3],0,3)?.to_u32()}
+        } else if stage==2 && modern && (cmd=="shot" || cmd=="effects") {
+            director_read6(mut w.director,words)?
+        } else if ((stage==1 && !extended) || stage==2 || stage==4) && cmd=="item" && n==2 {
+            source=words[1].clone()
+            path=""
+            bones=""
+            stage=3
+            crowd=false
+            lite=false
+            sway=false
+            shift=0
+            look=Look6 {}
+            face=Expression8 {}
+            seen=0
+        } else if stage==3 && rev5 && source=="pinstripe" && cmd=="face" && n==6 && (seen&4096)==0 {
+            let v=docvec4(words,1,-1.0,1.0)?
+            face=Expression8 {smile:v.x,brow:v.y,gaze:v.z,blink:docflag4(words[4])?,alive:docflag4(words[5])?}
+            seen=seen|4096
+        } else if stage==3 && modern && cmd=="stage" && n==2 && source=="pinstripe" && (seen&1)==0 {
+            crowd=rev4 && words[1]=="2"
+            lite=if crowd {true} else {docflag4(words[1])?}
+            seen=seen|1
+        } else if stage==3 && modern && cmd=="motion" && n==3 && (seen&2)==0 {
+            shift=whole(words[1],0,31)?
+            sway=docflag4(words[2])?
+            if sway && source!="pinstripe" {fail std.Malformed {at:row}}
+            seen=seen|2
+        } else if stage==3 && modern && (cmd=="tailor" || cmd=="coat") && n>=2 {
+            let mask=if cmd=="tailor" {4u32} else {8u32<<whole(words[1],0,7)?.to_u32()}
+            if (seen&mask)!=0 || (source!="pinstripe" && mask!=8) {fail std.Malformed {at:row}}
+            seen=seen|mask
+            parse_look6(mut look,words)?
+        } else if stage==3 && cmd=="asset" && n>=2 && path=="" && (source=="obj" || source=="auto") {
+            let parts=std.text.splitn(s," ",2)
+            if parts.len()!=2 || !std.text.ends_with(s,".obj") {fail std.Malformed {at:row}}
+            let file=std.text.trim(parts[1])
+            let fullname=if std.text.starts_with(file,"/") {file.clone()} else {std.path.join(folder,file)}
+            path=std.sys.Fs.resolve(fullname)?
+            if std.text.contains(path,"\n") || std.text.contains(path,"\r") {fail std.Malformed {at:row}}
+        } else if stage==3 && cmd=="bone" && n==6 && bones.len()<32000 {
+            let parts=std.text.splitn(s," ",2)
+            if parts.len()!=2 {fail std.Malformed {at:row}}
+            std.text.push(mut bones,parts[1])
+            std.text.push(mut bones,"\n")
+        } else if stage==3 && cmd=="transform" && n==13 {
+            if (source=="obj" || source=="auto") && path=="" {fail std.Malformed {at:row}}
+            let a=if crowd {crowd_pin7()} else if lite {stage_pin6()} else {actor4(source,path)?}
+            a.stage=lite
+            a.crowd=crowd
+            a.face=face
+            a.phase=shift
+            a.sway=sway
+            a.look=copy_look6(look)
+            if (seen&4)!=0 {shape6(mut a)}
+            if bones!="" {actor_bind4(mut a,bones)?}
+            a.position=docvec4(words,1,-10000.0,10000.0)?
+            a.rotation=docvec4(words,4,-36000.0,36000.0)?
+            a.size=within(words[7],0.0000001,200000.0)?
+            a.tint=docvec4(words,8,0.0,8.0)?
+            a.visible=docflag4(words[11])?
+            a.walk=docflag4(words[12])?
+            if a.walk && a.rig.kind==0 {fail std.Malformed {at:row}}
+            world_add4(mut w,move a)?
+            stage=4
+        } else if stage==4 && ((cmd=="key" && n==6) || (cmd=="angle" && n==5)) {
+            let k=w.selected
+            let id=whole(words[1],0,127)?
+            if id>=w.objects[k].angles.len() {fail std.Malformed {at:row}}
+            let v=docvec4(words,n-3,-36000.0,36000.0)?
+            if cmd=="angle" {w.objects[k].angles.items.set(id,v)}
+            else {
+                let t=whole(words[2],0,31)?
+                if has_key4(w.objects[k],id,t) {fail std.Malformed {at:row}}
+                actor_key4(mut w.objects[k],id,t,v)
+            }
+        } else if stage==4 && cmd=="select" && n==4 {
+            w.selected=whole(words[1],0,w.objects.len()-1)?
+            let count=w.objects[w.selected].rig.rest.len()
+            w.joint=whole(words[2],0,if count==0 {0} else {count-1})?
+            w.frame=whole(words[3],0,31)?
+            stage=5
+        } else {fail std.Malformed {at:row}}
+    }
+    if stage!=5 && stage!=4 {fail std.Malformed {at:row}}
+    w
+}
+fn open4(path:str) -> World4 needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    parse4(read4(path,2097152)?,folder4(path))?
+}
+fn save4(w:World4,path:str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if !std.text.ends_with(path,".p4") {fail std.Malformed {at:0}}
+    let folder=std.sys.Fs.resolve(folder4(path))?
+    let bytes=std.bytes.of_str(document_base4(w,folder))
+    if bytes.len()>2097152 {fail std.Malformed {at:0}}
+    std.sys.Fs.write_atomic(path,bytes)?
+}

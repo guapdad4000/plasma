@@ -1,0 +1,140 @@
+namespace armmaker
+
+// Industrial pick-and-place arm. Design coordinates are Z up, in metres.
+// OBJ uses Y up. Each shell has separate edge loops for its planar caps.
+@derive(Copy)
+struct V { x:f32=0.0,y:f32=0.0,z:f32=0.0 }
+struct Body { data:str="# Plasma claw | Y up\n",count:u64=0 }
+fn v(x:f32,y:f32,z:f32) -> V {V {x,y,z}}
+fn add(a:V,b:V) -> V {v(a.x+b.x,a.y+b.y,a.z+b.z)}
+fn mul(a:V,s:f32) -> V {v(a.x*s,a.y*s,a.z*s)}
+fn delta(a:V,b:V) -> V {add(b,mul(a,-1.0))}
+fn unit(a:V) -> V {mul(a,1.0/(a.x*a.x+a.y*a.y+a.z*a.z).sqrt())}
+fn cross(a:V,b:V) -> V {v(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)}
+fn angle(i:u64,n:u64) -> f32 {6.28318531*i.to_f32()/n.to_f32()}
+fn put(mut m:Body,p:V) {
+    std.text.push(mut m.data,"v ")
+    std.text.push_f32_shortest(mut m.data,p.x)
+    std.text.push(mut m.data," ")
+    std.text.push_f32_shortest(mut m.data,p.z)
+    std.text.push(mut m.data," ")
+    std.text.push_f32_shortest(mut m.data,-p.y)
+    std.text.push(mut m.data,"\n")
+    m.count+=1
+}
+fn tri(mut m:Body,a:u64,b:u64,c:u64) {std.text.push(mut m.data,"f $a $b $c\n")}
+fn shell(mut m:Body,a:V,b:V,ra:f32,rb:f32,n:u64) {
+    let axis=unit(delta(a,b))
+    let u=unit(cross(axis,if axis.z.abs()>0.95 {V {x:1.0}} else {V {z:1.0}}))
+    let w=cross(axis,u)
+    let base=m.count+1
+    put(mut m,a)
+    put(mut m,b)
+    for i in 0u64..n {
+        let t=angle(i,n)
+        let p=add(mul(u,t.cos()),mul(w,t.sin()))
+        let low=add(a,mul(p,ra))
+        let high=add(b,mul(p,rb))
+        put(mut m,low)
+        put(mut m,high)
+        put(mut m,low)
+        put(mut m,high)
+    }
+    for i in 0u64..n {
+        let j=base+2+4*i
+        let k=base+2+4*((i+1)%n)
+        tri(mut m,j,k,k+1)
+        tri(mut m,j,k+1,j+1)
+        tri(mut m,base,k+2,j+2)
+        tri(mut m,base+1,j+3,k+3)
+    }
+}
+fn tube(mut m:Body,a:V,b:V,r:f32) {shell(mut m,a,b,r,r,20)}
+fn hinge(mut m:Body,p:V,r:f32) {
+    let y=v(0.0,r,0.0)
+    shell(mut m,add(p,mul(y,-1.1)),add(p,mul(y,1.1)),r,r,40)
+    for side in [-1.0f32,1.0f32] {
+        let d=mul(y,side)
+        let face=add(p,mul(d,1.1))
+        let rim=add(face,mul(d,0.09))
+        shell(mut m,face,rim,r,0.9*r,40)
+        shell(mut m,rim,add(rim,mul(d,0.06)),0.56*r,0.55*r,32)
+        shell(mut m,add(rim,mul(d,0.06)),add(rim,mul(d,0.16)),0.39*r,0.345*r,6)
+        for i in 0u64..8u64 {
+            let t=angle(i,8)
+            let pos=add(rim,v(r*0.74*t.cos(),0.0,r*0.74*t.sin()))
+            shell(mut m,pos,add(pos,mul(d,0.09)),0.089*r,0.08*r,6)
+        }
+    }
+}
+fn link(mut m:Body,a:V,b:V,r:f32) {
+    let d=delta(a,b)
+    let start=add(a,mul(d,0.095))
+    let stop=add(a,mul(d,0.925))
+    shell(mut m,start,stop,r,0.67*r,12)
+    let rail=mul(unit(cross(d,V {y:1.0})),1.15*r)
+    for side in [-1.0f32,1.0f32] {
+        let off=mul(rail,side)
+        let p=add(add(a,mul(d,0.12)),off)
+        let end=add(add(a,mul(d,0.86)),mul(off,0.78))
+        // Bearing blocks seat each hydraulic rail inside the tapered link.
+        let bearing=add(a,mul(d,0.12))
+        let socket=add(a,mul(d,0.86))
+        shell(mut m,bearing,add(p,mul(off,0.07)),0.29*r,0.265*r,10)
+        shell(mut m,socket,add(end,mul(off,0.045)),0.245*r,0.193*r,10)
+        tube(mut m,p,end,0.16*r)
+        tube(mut m,p,add(p,mul(delta(p,end),0.58)),0.25*r)
+    }
+    for t in [0.17f32,0.22f32,0.69f32,0.74f32,0.79f32,0.84f32] {
+        let edge=add(a,mul(d,t))
+        tube(mut m,edge,add(edge,mul(d,0.028)),(1.16-0.41*t)*r)
+    }
+}
+fn claw() -> Body {
+    let m=Body {}
+    let a=v(-0.21,0.0,0.395)
+    let b=v(-0.52,0.0,1.215)
+    let c=v(0.47,0.0,1.535)
+    let palm=v(0.47,0.0,1.235)
+    shell(mut m,v(a.x,0.0,0.122),v(a.x,0.0,0.178),0.261,0.231,48)
+    shell(mut m,v(a.x,0.0,0.178),a,0.18,0.135,32)
+    tube(mut m,v(a.x,0.0,0.208),v(a.x,0.0,0.229),0.19)
+    hinge(mut m,a,0.172)
+    link(mut m,a,b,0.137)
+    hinge(mut m,b,0.151)
+    link(mut m,b,c,0.121)
+    hinge(mut m,c,0.112)
+    tube(mut m,c,palm,0.067)
+    tube(mut m,v(c.x,0.0,1.37),v(c.x,0.0,1.285),0.088)
+    shell(mut m,v(c.x,0.0,1.277),v(c.x,0.0,1.188),0.112,0.126,12)
+    for s in [-1.0f32,1.0f32] {
+        let jaw=add(palm,V {x:s*0.112})
+        let knuckle=add(jaw,v(0.102*s,0.0,-0.169))
+        let tip=add(knuckle,v(-0.099*s,0.0,-0.151))
+        hinge(mut m,jaw,0.061)
+        shell(mut m,jaw,knuckle,0.048,0.038,8)
+        hinge(mut m,knuckle,0.043)
+        shell(mut m,knuckle,tip,0.038,0.021,8)
+        shell(mut m,tip,add(tip,v(-0.038*s,0.0,0.019)),0.026,0.012,8)
+    }
+    m
+}
+fn stand() -> Body {
+    let m=Body {}
+    let p=v(-0.21,0.0,0.0)
+    shell(mut m,p,add(p,V {z:0.05}),0.354,0.348,64)
+    shell(mut m,add(p,V {z:0.05}),add(p,V {z:0.082}),0.348,0.323,64)
+    shell(mut m,add(p,V {z:0.082}),add(p,V {z:0.122}),0.27,0.27,64)
+    for i in 0u64..12u64 {
+        let t=angle(i,12)
+        let bolt=add(p,v(0.296*t.cos(),0.296*t.sin(),0.082))
+        shell(mut m,bolt,add(bolt,V {z:0.016}),0.015,0.014,6)
+    }
+    m
+}
+pub fn main() needs {std.sys.Fs} fails {std.sys.IoError} {
+    let arm=claw()
+    let base=stand()
+    std.sys.Fs.write("claw.obj",std.bytes.of_str(arm.data))?
+    std.sys.Fs.write("pedestal.obj",std.bytes.of_str(base.data))?
+}

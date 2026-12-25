@@ -1,0 +1,208 @@
+namespace plasma
+
+// Input meshes are already skinned. Bake each visible actor once and
+// keep point order stable so the BVH may freely partition the faces.
+fn merged4(w:World4) -> Mesh fails {std.Malformed} {
+    let points:u64=0
+    let faces:u64=0
+    for a in w.objects {
+        if !a.visible {continue}
+        if !(a.size>0.0 && a.size.is_finite()) || a.mesh.faces.len()==0 {fail std.Malformed {at:points}}
+        points+=a.mesh.points.len()
+        faces+=a.mesh.faces.len()
+    }
+    if faces==0 || faces>6000000 || points>3000000 {fail std.Malformed {at:0}}
+    let m=mesh_new()
+    m.points.reserve(points)
+    m.faces.reserve(faces)
+    let fill=false
+    for a in w.objects {
+        if !a.visible {continue}
+        let offset=m.points.len().to_u32()
+        let r=a.rotation
+        let basis=rot(r.x,r.y,r.z)
+        for p in a.mesh.points {
+            let v=p
+            v.p=add(a.position,scale(basis_mul(basis,v.p),a.size))
+            v.n=basis_mul(basis,v.n)
+            if !valid_v(v.p) || !valid_v(v.n) {fail std.Malformed {at:m.points.len()}}
+            if dot(v.n,v.n)<1.0e-8 {fill=true}
+            m.points.push(v)
+        }
+        let count=a.mesh.points.len().to_u32()
+        for f in a.mesh.faces {
+            if f.a>=count || f.b>=count || f.c>=count || f.kind>=32 {fail std.Malformed {at:m.faces.len()}}
+            m.faces.push(Face {a:f.a+offset,b:f.b+offset,c:f.c+offset,kind:f.kind})
+        }
+    }
+    // OBJ's all-or-nothing normal stream must survive a prop without vn.
+    // Area-weight only missing normals, preserving authored seams.
+    if fill {
+        let sums=Vec.filled(points,V {})
+        for f in m.faces {
+            let p=m.points[f.a.to_u64()].p
+            let n=cross(sub(m.points[f.b.to_u64()].p,p),sub(m.points[f.c.to_u64()].p,p))
+            for i in [f.a.to_u64(),f.b.to_u64(),f.c.to_u64()] {
+                let t=add(sums[i],n)
+                sums.items.set(i,t)
+            }
+        }
+        for i in 0u64..points {
+            let v=m.points[i]
+            if dot(v.n,v.n)<1.0e-8 {
+                v.n=if dot(sums[i],sums[i])>1.0e-22 {unit(sums[i])} else {V {z:1.0}}
+                m.points.items.set(i,v)
+            }
+        }
+    }
+    m
+}
+
+struct Coating4 {end:u64,paint:Paint4}
+struct Studio4 {
+    m:Mesh,coats:Vec<Coating4>,eye:V,axes:Basis,span:f32,light:Basis,reach:f32
+}
+fn trace4(w:World4,opt:RenderOptions) -> Encoded needs {std.tasks.Tasks} fails {std.Malformed} {
+    let scene=studio4_for_trace(w,opt)?
+    integrate_ppm(scene,opt)?
+}
+fn studio4_for_trace(w:World4,opt:RenderOptions) -> Studio4 fails {std.Malformed} {
+    if !(w.zoom>0.0 && w.zoom.is_finite()) || !valid_v(w.center) ||
+       !(w.yaw+w.pitch+w.light).is_finite() {fail std.Malformed {at:1}}
+    let m=merged4(w)?
+    let coats:Vec<Coating4> = []
+    let end:u64=0
+    for a in w.objects {
+        if !a.visible {continue}
+        end+=a.mesh.points.len()
+        let paint=paint_actor4(a,coats.len(),w.light,false)
+        paint.hdr=w.hdr
+        coats.push(Coating4 {end,paint:move paint})
+    }
+    if !build(mut m) {fail std.Malformed {at:0}}
+    let c=View4 {width:opt.size,height:opt.size,center:w.center,yaw:w.yaw,pitch:w.pitch,zoom:w.zoom}
+    let axes=raster_axes(c)
+    let b=bounds(m)
+    let radius=length(sub(b.hi,b.lo))
+    let distance=dot(axes.z,sub(scale(add(b.hi,b.lo),0.5),w.center))+0.5*radius+1.0
+    let a=rad(w.light)
+    let light=Basis {x:basis_mul(axes,turn(V {x:1.0},a)),y:axes.y,z:basis_mul(axes,turn(V {z:1.0},a))}
+    Studio4 {m:move m,coats:move coats,eye:add(w.center,scale(axes.z,distance)),axes,
+                       span:opt.size.to_f32()/raster_scale(c),light,reach:radius+0.1}
+}
+
+// Cosine-weighted visibility at the surface, independent of the key light.
+fn cover4(scene:Studio4,p:V,n:V,s:Samples,range:f32) -> f32 {
+    let phi=TAU*at(s,4)
+    let d=at(s,5)
+    let b=perp(n)
+    let plane=add(scale(b,phi.cos()),scale(cross(n,b),phi.sin()))
+    let scatter=add(scale(n,(1.0-d).sqrt()),scale(plane,d.sqrt()))
+    let hit=trace(scene.m,Ray {o:p,d:scatter},VISIBLE,range,false)
+    if hit.id<0 {0.0} else {1.0/(1.0+hit.t*3.4/range)}
+}
+
+// The floor receives shadows without clipping geometry below Z=0.
+// Near horizontal views fade it to the infinite sweep at the horizon.
+fn sweep4(scene:Studio4,ray:Ray,l:V,x:f32,y:f32,s:Samples) -> V {
+    let pool=bell((x+0.09)/0.56)*bell((y+0.07)/0.51)
+    let wall=mix(vec(0.022,0.030,0.057),vec(0.144,0.187,0.245),pool)
+    let c=add(wall,scale(vec(0.036,0.039,0.052),ease(0.22,0.47,-y)))
+    if ray.d.z>= -0.0001 || l.z<=0.0 {return c}
+    let p=ray_at(ray,-ray.o.z/ray.d.z)
+    let box=bounds(scene.m)
+    let radius=hi(0.45,box.hi.z)
+    if p.x<box.lo.x-radius*3.0 || p.x>box.hi.x+radius*3.0 ||
+       p.y<box.lo.y-radius*3.0 || p.y>box.hi.y+radius*3.0 {return c}
+    p.z=0.00019
+    let shadow=trace(scene.m,Ray {o:p,d:l},VISIBLE,radius*4.0,false)
+    let shade=if shadow.id<0 {0.0} else {0.66/(1.0+shadow.t*1.8)}
+    let occ=cover4(scene,p,V {z:1.0},s,0.38)
+    scale(c,(1.0-shade)*(1.0-0.86*occ))
+}
+
+fn light4(scene:Studio4,h:Hit,l:V,s:Samples) -> V {
+    let f=scene.m.faces[h.id.to_u64()]
+    let index=coat_index6(scene,f)
+    light_hit6(scene,h,l,s,scene.coats[index].paint)
+}
+fn coat_index6(scene:Studio4,f:Face) -> u64 {
+    for i in 0u64..scene.coats.len() {
+        if f.a.to_u64()<scene.coats[i].end {return i}
+    }
+    0
+}
+fn light_hit6(scene:Studio4,h:Hit,l:V,s:Samples,style:Paint4) -> V {
+    let f=scene.m.faces[h.id.to_u64()]
+    let a=scene.m.points[f.a.to_u64()]
+    let b=scene.m.points[f.b.to_u64()]
+    let c=scene.m.points[f.c.to_u64()]
+    let mat=raster_finish4(style,f,a,b,c,h.u,h.v)
+    let v=sample(scene.m,h)
+    let eye=scene.axes.z
+    let n=if dot(v.n,eye)<0.0 {neg(v.n)} else {v.n}
+    let origin=add(v.p,scale(n,0.00019))
+    let nl=dot(l,n)
+    let trans:f32=if nl>0.0 && trace(scene.m,Ray {o:origin,d:l},VISIBLE,scene.reach,true).id<0 {1.0} else {0.21}
+    let occ=cover4(scene,origin,n,s,0.13)
+    let q=raster_dot(scene.axes,n)
+    if mat.kind>0 {
+        let key=raster_dot(scene.axes,l)
+        let half=unit(add(key,V {z:1.0}))
+        let local=surface6(mat,q,key,half,trans)
+        if mat.kind>=4 {
+            let optical=glass_trace6(scene,f,v,n,mat,l,s)
+            let mix_factor=window_transmission6(mat.kind,mat.rough,q)
+            local=mix(local,optical,mix_factor)
+        }
+        if style.hdr {local=studio_light5(local,q,mat.color)}
+        return scale(mul(style.tint,local),1.0-0.46*occ)
+    }
+    if mat.metal {
+        let metal=raster_metal(q,mat.color)
+        if style.hdr {metal=studio_light5(metal,q,mat.color)}
+        return scale(mul(style.tint,metal),(1.0-0.51*occ)*(0.69+0.31*trans))
+    }
+    let power:f32=if mat.gloss>0.1 {72.0} else {32.0}
+    if style.pin {
+        let k=(a.attr.z+0.5).to_i32()
+        if k==GLINT {return scale(mul(style.tint,mat.color),5.0)}
+        if k==STRIPE {
+            let u=v.attr.x
+            let t=v.attr.y*72.0
+            mat.color=scale(mat.color,1.0+0.04*(TAU*9.0*(u+t)).sin()+0.084*noise(vec(u*6.0,t*6.0,3.0)))
+        } else if k==CASE_MAT {
+            let u=v.attr.x
+            let t=v.attr.y
+            mat.color=scale(mat.color,1.0+0.17*noise(vec(u*425.0,t*425.0,4.0))+0.059*noise(vec(u*62.0,t*62.0,9.0)))
+        } else if k==INK || k==TATTOO {mat.gloss=0.002; mat.rim=0.044; mat.shine=0.004}
+        else if k==EYE || k==IRIS {mat.color=scale(mat.color,1.39); mat.wrap=0.39}
+        else if k==SATIN || k==TIE {power=15.0}
+    }
+    let fill=sat(0.57*q.x+0.71*q.y+0.42*q.z)
+    let base=add(vec(0.238,0.212,0.215),scale(vec(0.21,0.249,0.318),fill))
+    let ambient=add(base,scale(vec(0.085,0.056,0.043),sat(-n.z)))
+    let direct=sat((nl+mat.wrap)/(1.0+mat.wrap))
+    let key=scale(vec(1.18,1.08,1.03),direct*trans)
+    let spec=sat(dot(n,unit(add(l,eye))))
+    let gloss=scale(vec(1.0,0.936,0.866),mat.gloss*spec.pow(power)*trans)
+    let rim=mat.rim*sq(sq(sat(0.82*q.x+0.50*q.y-0.23*q.z)))
+    let sheen=add(scale(vec(1.0,0.832,0.628),rim),scale(vec(0.785,0.86,1.0),mat.shine*sq(1.0-q.z)))
+    let color=add(mul(mat.color,add(ambient,key)),add(gloss,sheen))
+    if style.hdr {color=studio_light5(color,q,mat.color)}
+    scale(mul(style.tint,color),1.0-0.59*occ)
+}
+
+impl Shader for Studio4 {
+    fn shade(scene:Studio4,i:u64,j:u64,size:u64,s:Samples) -> V {
+        let x=(i.to_f32()+at(s,0))/size.to_f32()-0.5
+        let y=0.5-(j.to_f32()+at(s,1))/size.to_f32()
+        let offset=add(scale(scene.axes.x,x),scale(scene.axes.y,y))
+        let ray=Ray {o:add(scene.eye,scale(offset,scene.span)),d:neg(scene.axes.z)}
+        let dir=vec(-0.9+0.59*(at(s,2)-0.5),1.01+0.71*(at(s,3)-0.5),0.81)
+        let l=unit(basis_mul(scene.light,dir))
+        let hit=trace(scene.m,ray,VISIBLE,1.0e15,false)
+        if hit.id<0 {return sweep4(scene,ray,l,x,y,s)}
+        light4(scene,hit,l,s)
+    }
+}

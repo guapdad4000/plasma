@@ -1,0 +1,55 @@
+namespace plasma
+
+// Geometry-only OBJ. The camera and shader stay in the shot. Suppress
+// normals as a group if the source mesh has even one invalid normal.
+fn append_component(mut line: str, x: f32) {
+    if absf(x) < 1.0e7 && x == x.floor() {
+        std.text.push_i64(mut line,x.to_i64())
+    } else {
+        std.text.push_f32_shortest(mut line,x)
+    }
+}
+fn append_position(mut line: str, p: V) {
+    append_component(mut line,p.x)
+    std.text.push(mut line," ")
+    append_component(mut line,p.y)
+    std.text.push(mut line," ")
+    append_component(mut line,p.z)
+    std.text.push(mut line,"\n")
+}
+fn obj(m: Mesh) -> str fails { std.Malformed } {
+    if m.faces.len() == 0 { fail std.Malformed { at:0 } }
+    let normals = true
+    for v in m.points {
+        if !valid_v(v.p) { fail std.Malformed { at:1 } }
+        let length2 = dot(v.n,v.n)
+        normals = normals && length2.is_finite() && length2 >= 1.0e-8
+    }
+    let out = ""
+    for v in m.points {
+        std.text.push(mut out,"v ")
+        append_position(mut out,v.p)
+    }
+    if normals {
+        for v in m.points {
+            std.text.push(mut out,"vn ")
+            append_position(mut out,unit(v.n))
+        }
+    }
+    for f in m.faces {
+        let ids = [f.a,f.b,f.c]
+        std.text.push(mut out,"f")
+        for i in ids {
+            let id = i.to_u64()+1
+            if id > m.points.len() { fail std.Malformed { at:2 } }
+            std.text.push(mut out," ")
+            std.text.push_u64(mut out,id)
+            if normals {
+                std.text.push(mut out,"//")
+                std.text.push_u64(mut out,id)
+            }
+        }
+        std.text.push(mut out,"\n")
+    }
+    out
+}

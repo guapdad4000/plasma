@@ -1,0 +1,120 @@
+namespace plasma
+
+// The first camera is a rolled orthographic stage, the chase camera a
+// perspective rig in world space. Their time domains overlap briefly.
+struct SkyView9 {
+    t:f32,clock:f32,aim:V,span:f32,c:f32,s:f32,lamp:V,charge:f32,
+    chase:f32,eye:V,lens:Basis,width:f32,stop:f32,sun:V,pan:V,
+    day:f32,late:f32,opening:f32,phase:f32,eddies:V,pressure:f32,
+    breakup:f32,vanish:f32,radius:f32,burst:f32,clear:f32,
+    light:V,ocean:f32
+}
+fn sky_vector9(p:[f32],k:u64) -> V {vec(p[k],p[k+1],p[k+2])}
+fn sky_view9(frame:u64,p:[f32]) -> SkyView9 {
+    let t=p[0]
+    let clock=frame.to_f32()/24.0
+    let aim=sky_vector9(p,1)
+    let pan=scale(sub(aim,vec(836.0,0.0,470.0)),0.000139)
+    pan.x+=0.062*bell((t-10.32)/0.46)-0.091*bell((t-11.75)/0.42)+0.12*bell((t-12.70)/0.43)-0.082*bell((t-14.16)/0.57)
+    pan.z+=0.042*bell((t-10.8)/0.59)-0.045*bell((t-12.27)/0.41)+0.067*bell((t-13.40)/0.6)-0.044*bell((t-14.56)/0.44)
+    let day=ease(4.55,8.15,t)
+    let late=smooth(9.66,15.75,t)
+    let sun=vec(0.836-0.028*late-pan.x*0.29,0.284+0.024*day+0.86*pan.z,0.0)
+    let phase=clock*TAU*0.116+0.92*ease(7.25,8.77,t)+1.6*ease(9.42,11.0,t)
+    let stop=if p.len()>81 {hi(1.0,p[81]-0.38)} else {8.0f32}
+    SkyView9 {t,clock,aim,span:p[4],c:p[5],s:p[6],lamp:sky_vector9(p,7),charge:p[10],
+      chase:p[11],eye:sky_vector9(p,12),width:p[15],stop,
+      lens:Basis {x:sky_vector9(p,16),y:sky_vector9(p,19),z:sky_vector9(p,22)},
+      sun,pan,day,late,opening:smooth(0.45,4.72,t),phase,
+      eddies:vec(0.33*(phase*2.0).cos(),0.29*phase.sin(),0.12*phase.cos()),
+      pressure:ease(7.33,8.7,t),breakup:smooth(9.27,13.22,t),vanish:smooth(10.11,15.75,t),
+      radius:2210.0*rangef(7.32,8.59,t),burst:ease(0.0,0.038,t-7.31)*(-hi(0.0,t-7.31)*2.38).exp(),
+      clear:smooth(7.81,9.51,clock)*smooth(11.69,11.18,clock),
+      light:unit(vec(0.18,0.954,0.239)),ocean:smooth(25.52,26.71,clock)}
+}
+@inline(always)
+fn sky_stage9(v:SkyView9,x:f32,y:f32) -> V {
+    let a=(x-0.5)*v.span
+    let b=(0.5-y)*v.span*0.5625
+    add(v.aim,vec(a*v.c-b*v.s,0.0,a*v.s+b*v.c))
+}
+@inline(always)
+fn sky_ray9(v:SkyView9,x:f32,y:f32) -> V {
+    basis_mul(v.lens,vec((x-0.5)*v.width,1.0,(0.5-y)*v.width*0.5625))
+}
+fn sky_fractal9(origin:V) -> f32 {
+    let gain=1.0f32
+    let sum=0.0f32
+    let p=origin
+    for octave in 0u64..5u64 {
+        sum+=gain*noise(p)
+        p=add(scale(vec(0.8*p.y+0.6*p.x,0.8*p.x-0.6*p.y,-p.z),2.057),vec(15.0,23.4,90.0))
+        gain*=0.515
+    }
+    sum
+}
+fn sky_firmament9(p:V) -> V {
+    let fog=ease(1.18,0.05,p.z)
+    let bands=sky_fractal9(mul(p,vec(3.3,1.0,10.0)))+0.37*sky_fractal9(mul(p,vec(8.0,4.0,22.0)))
+    let sky=mix(vec(0.033,0.089,0.215),vec(0.544,0.622,0.743),sat(fog+0.081*bands))
+    add(add(sky,scale(vec(0.328,0.163,0.066),fog.pow(2.2))),scale(vec(0.058,0.052,0.04),ease(0.19,0.84,bands)))
+}
+fn sky_air9(v:SkyView9,x:f32,y:f32,stage:V) -> V {
+    let base=V {}
+    if v.opening<1.0 {
+        let h=v.clock*0.7
+        base=sky_firmament9(sub(over(stage,930.0),vec(0.082*h.sin(),0.047*h.cos(),0.019*h.cos())))
+    }
+    if v.opening==0.0 {return base}
+    let yaw=v.s*0.73
+    let a=x+v.pan.x-yaw*(y-0.5)
+    let t=y-v.pan.z+yaw*(x-0.5)*1.777
+    let cloud=vec(a-0.005*v.clock,t*0.84,5.3+v.clock*0.009)
+    let cirrus=noise(mul(cloud,vec(4.0,11.0,0.4)))
+    cloud.y+=0.041*cirrus-0.078*sq(a-0.5)
+    let fibers=sky_fractal9(mul(cloud,vec(4.9,47.0,1.0)))
+    let band=ease(0.11,0.76,t+0.082*cirrus+0.022*fibers)
+    let sky=mix(vec(0.009,0.038,0.142),vec(0.242,0.458,0.75),ease(-0.20,0.76,t+0.042*cirrus))
+    sky=add(sky,scale(vec(0.081,0.065,0.056),ease(-0.25,0.81,t)))
+    sky=add(sky,scale(vec(0.092,0.073,0.068),ease(0.02,0.88,fibers+0.34*cirrus)*(0.5+band)))
+    sky=mix(sky,mix(vec(0.65,0.358,0.34),vec(1.48,0.73,0.37),v.day*0.49),0.84*band)
+    let dif=vec(x-v.sun.x,(y-v.sun.y)*0.5625,0.0)
+    let d=length(dif)
+    let disc=1.0-ease(0.0179,0.0192,d)
+    let radial=1.0/(1.0+14.0*d*d)
+    let crown=1.0/(1.0+153.0*d*d)
+    let ray=noise(add(scale(unit(dif),18.0),vec(1.3,0.066*v.clock,0.0)))+0.52*noise(add(scale(unit(dif),85.0),splat(0.15*v.clock)))
+    let power=0.54+0.31*v.day+0.19*v.late
+    let sun=add(scale(vec(0.54,0.22,0.069),radial),scale(vec(0.91,0.67,0.28),crown))
+    sun=add(sun,scale(vec(1.42,0.95,0.52),disc*1.8+0.47/(1.0+1590.0*d*d)+(0.085*ray+0.008)*radial*ease(0.017,0.121,d)))
+    sky=add(sky,scale(sun,power))
+    let edge=t-0.62+0.053*cirrus+0.007*fibers
+    if edge> -0.16 {
+        let w=sky_fractal9(add(mul(cloud,vec(16.0,47.0,1.0)),vec(0.18*v.clock,0.0,1.0)))
+        let seam=ease(-0.01,0.072,edge+0.083*w)*ease(0.36,0.061,edge)
+        let remote=mix(vec(0.362,0.242,0.39),vec(1.13,0.722,0.507),sat(0.99-w*0.55-2.9*edge))
+        sky=mix(sky,remote,seam*(0.68-0.32*v.late))
+    }
+    mix(base,sky,v.opening)
+}
+fn sky_dome9(v:SkyView9,dir:V,dot_sun:f32) -> V {
+    let halo=hi(0.0,1.0-dot_sun)
+    let h=dir.z
+    let n=sky_fractal9(add(mul(dir,vec(6.0,6.0,37.0)),vec(11.0,4.0,0.0)))*0.5
+    let sky=mix(vec(0.035,0.13,0.363),vec(1.17,0.528,0.351),ease(0.52,-0.087,h+n*0.033))
+    sky=add(sky,scale(vec(0.24,0.23,0.235),sat(n+0.11)))
+    if h<0.19 {
+        let f=sky_fractal9(add(mul(dir,vec(6.0,7.0,61.0)),vec(28.0,21.0,44.0)))
+        let cloud=ease(0.117,-0.18,h+0.055*f)
+        sky=mix(sky,mix(vec(0.392,0.341,0.456),vec(1.32,0.924,0.686),sat(0.69+f*0.44)),cloud)
+    }
+    let ray_dir=unit(sub(dir,scale(v.light,dot_sun)))
+    let ray=0.085*noise(add(scale(ray_dir,22.0),splat(v.clock*0.042)))+0.038*noise(scale(ray_dir,81.0))
+    sky=add(sky,scale(vec(1.0,0.555,0.198),(0.49+ray)/(1.0+halo*23.0)+(0.83+ray)/(1.0+halo*235.0)))
+    sky=add(sky,scale(vec(5.1,4.3,2.46),ease(0.00042,0.00029,halo)+0.37/(1.0+halo*2059.0)))
+    let west=smooth(26.37,27.91,v.clock)
+    let edge=bell((h-0.048+0.031*n)/0.144)
+    let counter=mix(vec(0.058,0.155,0.375),vec(1.24,0.609,0.437),ease(0.31,-0.104,h+n*0.036))
+    counter=add(counter,scale(vec(1.0,0.431,0.127),0.30*edge+0.195*sat(n+0.18)))
+    mix(sky,counter,west*0.74)
+}

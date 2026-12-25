@@ -1,0 +1,81 @@
+namespace plasma
+
+test "build a new skeleton in the viewport, prune a sibling, reload and keep the keyed child" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        std.sys.Fs.write("/piece.obj",b"v -1 0 0\nv 1 0 0\nv 0 2 0\nf 1 2 3")?
+        let app=editor4(first_scene4(actor4("obj","/piece.obj")?)?,"/project.p4")?
+        enter_mode4(mut app,true)
+        edit_redraw4(mut app)
+        edit_click4(mut app,40)?
+        assert app.ui.tool==3 && app.world.objects[0].angles.len()==1
+        edit_redraw4(mut app)
+        edit_click4(mut app,41)?
+        choose_joint4(mut app,0)
+        edit_click4(mut app,41)?
+        edit_click4(mut app,41)?
+        actor_key4(mut app.world.objects[0],3,12,V {y: -36.0})
+        choose_joint4(mut app,1)
+        edit_click4(mut app,42)?
+        assert app.world.objects[0].rig.names[2]=="Joint3"
+        assert app.world.objects[0].rig.rest[2].parent==1
+        assert has_key4(app.world.objects[0],2,12)
+        assert !rig_leaf4(app.world.objects[0],1)
+        assert app.world.objects[0].rig.weights.len()==3
+        save4(app.world,"/project.p4")?
+        let text=read4("/project.p4",2048)?
+        assert std.text.contains(text,"asset piece.obj")
+        let w=open4("/project.p4")?
+        assert document4(w)==document4(app.world)
+        let data=animation5(mut app.world.objects[0],25)?
+        assert data.len()>1000
+    }
+}
+
+test "close requests allow cancellation, save and discard" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        app.ui.modified=true
+        handle4(mut app,Input {kind:9})?
+        assert app.ui.menu==4 && !app.quit
+        edit_redraw4(mut app)
+        edit_click4(mut app,98)?
+        assert app.ui.menu==0 && app.ui.modified && !app.quit
+        handle4(mut app,Input {kind:9})?
+        edit_redraw4(mut app)
+        edit_click4(mut app,47)?
+        assert app.quit && !app.ui.modified && std.sys.Fs.exists("/session.p4")?
+        app.quit=false
+        app.ui.modified=true
+        app.world.light=72.0
+        handle4(mut app,Input {kind:9})?
+        edit_redraw4(mut app)
+        edit_click4(mut app,46)?
+        assert app.quit && open4("/session.p4")?.light!=72.0
+    }
+}
+test "native file list types and opens a relative project and filters by extension" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        std.sys.Fs.write("/wrong.obj",b"")?
+        let before=document4(app.world)
+        save4(app.world,"/shot.p4")?
+        app.world.light= -32.0
+        handle4(mut app,edit_key4(108,4))?
+        assert app.ui.prompt==4 && app.ui.picker.files.len()==1
+        app.ui.input="shot.p4"
+        handle4(mut app,edit_key4(0xff0d,0))?
+        assert app.ui.prompt==0 && app.ui.path=="/shot.p4"
+        assert document4(app.world)==before
+    }
+}
+test "the automatically fitted walk keeps at least one shoe on the ground on all 32 frames" {
+    provide {std.sys.MemFs} {
+        let a=actor4("mannequin","")?
+        assert a.rig.soles.len()>0
+        for frame in 0u64..32u64 {
+            actor_refresh4(mut a,frame)
+            let z=scene_bounds4(a.mesh.points).lo.z
+            assert absf(z-a.rig.ground)<0.00001
+        }
+    }
+}

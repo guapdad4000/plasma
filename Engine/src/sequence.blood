@@ -1,0 +1,63 @@
+namespace plasma
+
+// The model is authored once. Preserve only bind positions and weights while
+// reusing the vertex, face, BVH and partition buffers for successive poses.
+// Rebuild the spatial tree each time, including degenerate triangle removal.
+struct PinPlayer {model:Model,mesh:Mesh,rest:Vec<V>,scratch:Vec<Primitive>}
+fn pin_player() -> PinPlayer {
+    let model=pinstripe()
+    let rest:Vec<V> = Vec.with_capacity(model.points.len())
+    for v in model.points {rest.push(v.p)}
+    let mesh=mesh_new()
+    std.mem.swap(mut mesh.points,mut model.points)
+    // Reserve the upper topology bound once. A few more non-degenerate faces
+    // in a later pose must not trigger a second allocation of the whole BVH.
+    let limit=2*rest.len()
+    mesh.faces.reserve(limit)
+    mesh.nodes.reserve(limit*2/3+1)
+    mesh.tri.reserve(limit)
+    let scratch:Vec<Primitive> = Vec.with_capacity(limit)
+    PinPlayer {model:move model,mesh:move mesh,rest:move rest,scratch:move scratch}
+}
+fn pin_step(mut player:PinPlayer,t:f32,yaw:f32,lens:str,opt:RenderOptions) -> Encoded
+    needs {std.tasks.Tasks} fails {std.Malformed} {
+    let pose=walk_pose(player.model.anchors,t)
+    let camera=camera_for(pose,lens,yaw)?
+    player.mesh.faces.clear()
+    for j in 0u64..player.rest.len() {
+        let v=player.mesh.points[j]
+        v.p=skin_point(pose,player.rest[j],player.model.binds[j])
+        player.mesh.points.items.set(j,v)
+    }
+    mesh_surface(mut player.mesh,player.model.parts)
+    if !partition_faces(mut player.mesh,mut player.scratch) {fail std.Malformed {at:0}}
+    cache_triangles(mut player.mesh)
+    let shot=Shot {mesh:std.mem.replace(mut player.mesh,mesh_new()),camera:move camera}
+    let encoded=integrate_ppm(shot,opt)?
+    std.mem.swap(mut player.mesh,mut shot.mesh)
+    encoded
+}
+
+fn sequence(folder:str,first:f32,yaw:f32,lens:str,opt:RenderOptions,count:u64,turn_by:f32,advance:f32)
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    if count==0 || count>4096 || !first.is_finite() || !yaw.is_finite() ||
+       !advance.is_finite() || !turn_by.is_finite() || absf(first)+count.to_f32()*absf(advance)>1000000.0 ||
+       absf(yaw)+count.to_f32()*absf(turn_by)>36000.0 ||
+       opt.size==0 || opt.size>8192 || opt.workers==0 || opt.workers>128 || opt.spp==0 || opt.spp>4096 {
+        fail std.Malformed {at:1}
+    }
+    let player=pin_player()
+    for i in 0u64..count {
+        let start=std.sys.Clock.now()
+        let t=if first<0.0 {first} else {first+i.to_f32()*advance}
+        let encoded=pin_step(mut player,t,yaw+i.to_f32()*turn_by,lens,opt)?
+        if i==0 {std.sys.Fs.create_dir(folder)?}
+        let nf=player.mesh.faces.len()
+        let n=encoded.samples
+        let data=std.mem.replace(mut encoded.data,std.bytes.Bytes.with_capacity(0))
+        let index=if i<10 {"00$i"} else if i<100 {"0$i"} else {"$i"}
+        std.sys.Fs.write("$folder/$index.ppm",std.bytes.Bytes.into_vec(move data))?
+        let elapsed=std.sys.Clock.now()-start
+        std.sys.Stdio.write_out("$index $elapsed $nf $n\n")?
+    }
+}

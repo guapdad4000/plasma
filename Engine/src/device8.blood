@@ -1,0 +1,172 @@
+namespace plasma
+extern service Driver8 {
+    fn display(platform:u32,native:u64,attrs:u64) -> u64 = "eglGetPlatformDisplay";
+    fn init(d:u64,a:u64,b:u64) -> u32 = "eglInitialize";
+    fn choose(d:u64,@ptr attrs:[i32],@ptr mut out:[u64],n:i32,@ptr mut num:[i32]) -> u32 = "eglChooseConfig";
+    fn api(id:u32) -> u32 = "eglBindAPI";
+    fn context(d:u64,c:u64,share:u64,attrs:u64) -> u64 = "eglCreateContext";
+    fn surface(d:u64,c:u64,@ptr attrs:[i32]) -> u64 = "eglCreatePbufferSurface";
+    fn current(d:u64,w:u64,r:u64,ctx:u64) -> u32 = "eglMakeCurrent";
+    fn name(mode:u32) -> std.ffi.Ptr<u8> = "glGetString";
+    fn close_surface(d:u64,s:u64) -> u32 = "eglDestroySurface";
+    fn release(d:u64,ctx:u64) -> u32 = "eglDestroyContext";
+    fn stop(d:u64) -> u32 = "eglTerminate";
+    fn error() -> u32 = "glGetError";
+    fn gen(n:i32,@ptr mut names:[u32]) = "glGenBuffers";
+    fn bind(target:u32,name:u32) = "glBindBuffer";
+    fn buffer(target:u32,bytes:u64,@ptr v:[V],usage:u32) = "glBufferData";
+    fn indices(target:u32,bytes:u64,@ptr ids:[u32],usage:u32) = "glBufferDataARB";
+    fn array(mode:u32) = "glEnableClientState";
+    fn enable(cap:u32) = "glEnable";
+    fn viewport(x:i32,y:i32,w:i32,h:i32) = "glViewport";
+    fn clear(bits:u32) = "glClear";
+    fn matrix(@ptr m:[f32]) = "glLoadMatrixf";
+    fn vertex(num:i32,kind:u32,stride:i32,offset:u64) = "glVertexPointer";
+    fn draw(mode:u32,n:i32,kind:u32,offset:u64) = "glDrawElements";
+    fn read(x:i32,y:i32,w:i32,h:i32,mode:u32,kind:u32,@ptr mut z:[f32]) = "glReadPixels";
+    fn mask(r:u8,g:u8,b:u8,a:u8) = "glColorMask";
+    fn depth(value:f64) = "glClearDepth";
+    fn greater(mode:u32) = "glDepthFunc";
+    fn flush() = "glFlush";
+}
+
+// EGL offscreen surface on Mesa. The editor keeps its own X11 connection.
+// Only fixed-function depth rasterization is requested from the driver.
+// Projection, visibility filtering, material and image code live in Blood.
+const MAP8:u64=512
+struct Device8 {
+    handles:[u64;3]=[0;3],tried:bool=false,ready:bool=false,
+    renderer:str="",maps:u64=0,draws:u64=0,depth:Vec<f32> = [],
+    positions:Vec<V> = [],indices:Vec<Index8> = []
+}
+@derive(Copy)
+struct Index8 {key:u64=0,buffer:u32=0,count:u64=0,points:u64=0}
+
+fn stop8(d:u64,s:u64,ctx:u64) needs {Driver8} {
+    if d==0 {return}
+    let _=Driver8.current(d,0,0,0)
+    if ctx!=0 {let _=Driver8.release(d,ctx)}
+    if s!=0 {let _=Driver8.close_surface(d,s)}
+    let _=Driver8.stop(d)
+}
+fn attach8(mut handles:[u64],mut name:[u8]) -> u32 needs {Driver8,std.Unsafe} {
+    if handles.len()!=3 || name.len()<192 {return 0}
+    let d=Driver8.display(0x31dd,0,0)
+    if d==0 || Driver8.init(d,0,0)==0 {return 0}
+    let cfg=[0u64;1]
+    let count=[0i32;1]
+    let attrs=[0x3033i32,1,0x3040,8,0x3025,24,0x3038]
+    if Driver8.api(0x30a2)==0 || Driver8.choose(d,attrs,mut cfg,1,mut count)==0 || count[0]!=1 {
+        stop8(d,0,0)
+        return 0
+    }
+    let ctx=Driver8.context(d,cfg[0],0,0)
+    let size=MAP8.to_i32()
+    let s=Driver8.surface(d,cfg[0],[0x3057i32,size,0x3056,size,0x3038])
+    if ctx==0 || s==0 || Driver8.current(d,s,s,ctx)==0 {stop8(d,s,ctx);return 0}
+    let ptr=Driver8.name(0x1f01)
+    if ptr.is_null() {stop8(d,s,ctx);return 0}
+    let n=0u64
+    while n<191 {
+        let b=ptr.add(n).read()
+        if b==0 {break}
+        name[n]=if b>=32 && b<127 && b!=34 && b!=92 {b} else {32u8}
+        n+=1
+    }
+    let renderer=std.text.from_utf8_lossy(name[0..n])
+    if n==0 || std.text.contains(renderer,"llvmpipe") || std.text.contains(renderer,"softpipe") ||
+       std.text.contains(renderer,"Software") || std.text.contains(renderer,"SwiftShader") {
+        stop8(d,s,ctx)
+        return 0
+    }
+    let id=[0u32;1]
+    Driver8.gen(1,mut id)
+    Driver8.bind(0x8892,id[0])
+    Driver8.array(0x8074)
+    Driver8.vertex(3,0x1406,12,0)
+    Driver8.viewport(0,0,size,size)
+    Driver8.mask(0,0,0,0)
+    Driver8.enable(0x0b71)
+    Driver8.depth(0.0)
+    Driver8.greater(0x0204)
+    if id[0]==0 || Driver8.error()!=0 {stop8(d,s,ctx);return 0}
+    handles[0]=d
+    handles[1]=s
+    handles[2]=ctx
+    1
+}
+
+// Retain static triangles in the current GL context. Only the xyz
+// position stream changes with the pose. The temporary staging vector
+// is reused across actors. GL copies it before submission returns.
+fn upload8(mut stream:Index8,ids:[u32]) -> bool needs {Driver8} {
+    if ids.len()==0 || ids.len()>18000000 {return false}
+    if stream.buffer==0 {
+        let name=[0u32;1]
+        Driver8.gen(1,mut name)
+        stream.buffer=name[0]
+    }
+    if stream.buffer==0 {return false}
+    Driver8.bind(0x8893,stream.buffer)
+    Driver8.indices(0x8893,ids.len()*4,ids,0x88e4)
+    stream.count=ids.len()
+    Driver8.error()==0
+}
+fn submit8(mut pos:Vec<V>,v:[Vertex],stream:Index8,m:[f32],flags:u32) -> bool needs {Driver8,std.tasks.Tasks} {
+    if m.len()!=16 || v.len()==0 || v.len()>3000000 || stream.buffer==0 || stream.count==0 {return false}
+    if (flags&1)!=0 {Driver8.clear(0x100)}
+    Driver8.matrix(m)
+    Driver8.bind(0x8893,stream.buffer)
+    if pos.len()<v.len() {pos=Vec.filled(v.len(),V {})}
+    if v.len()>65536 {
+        std.tasks.par_for_chunks_mut<V>(mut pos[0..v.len()],32768,|band:u64,mut span:[V]| {
+            for i in 0u64..span.len() {span[i]=v[band*32768+i].p}
+        })
+    } else {
+        for i in 0u64..v.len() {pos[i]=v[i].p}
+    }
+    Driver8.buffer(0x8892,v.len()*12,pos,0x88e0)
+    Driver8.draw(4,stream.count.to_i32(),0x1405,0)
+    if (flags&2)!=0 {Driver8.flush()}
+    Driver8.error()==0
+}
+fn collect8(mut z:[f32]) -> bool needs {Driver8} {
+    if z.len()!=MAP8*MAP8 {return false}
+    Driver8.read(0,0,MAP8.to_i32(),MAP8.to_i32(),0x1902,0x1406,mut z)
+    Driver8.error()==0
+}
+fn device8(mut state:Device8) -> bool needs {Driver8,std.Unsafe} {
+    if !state.tried {
+        state.tried=true
+        let text=[0u8;192]
+        state.ready=attach8(mut state.handles,mut text)==1
+        let n=0u64
+        while n<192 && text[n]!=0 {n+=1}
+        state.renderer=std.text.from_utf8_lossy(text[0..n])
+        if state.ready {state.depth=Vec.filled(MAP8*MAP8,0.0f32)}
+    }
+    state.ready
+}
+fn shutdown8(mut state:Device8) needs {Driver8} {
+    if state.ready {stop8(state.handles[0],state.handles[1],state.handles[2])}
+    state.ready=false
+    state.handles=[0;3]
+    state.depth.clear()
+    state.indices.clear()
+}
+fn probe_device8() needs {std.sys.Stdio,Driver8,std.Unsafe,std.tasks.Tasks} fails {std.sys.IoError} {
+    let state=Device8 {}
+    defer shutdown8(mut state)
+    let good=device8(mut state)
+    let tag=state.renderer
+    let ok=false
+    if good {
+        let v=[Vertex {p:vec(-0.5,-0.5,0.0)},Vertex {p:vec(0.5,-0.5,0.0)},Vertex {p:vec(0.0,0.5,0.0)}]
+        let m=[1.0f32,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]
+        let stream=Index8 {}
+        ok=upload8(mut stream,[0u32,1,2]) && submit8(mut state.positions,v,stream,m,3) && collect8(mut state.depth) &&
+           absf(state.depth[(MAP8*MAP8+MAP8)/2]-0.5)<0.001 && state.depth[0]==0.0
+    }
+    let result=flag4(ok)
+    std.sys.Stdio.write_out("{\"renderer\":\"$tag\",\"hardware_depth_triangle\":$result}\n")?
+}

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# One video stream keeps both halves locked to one decoder clock.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=${1:-Review/Compare.mp4}
+left=${2:-Review/Prisma.mp4}
+right=${3:-Review/Plasma.mp4}
+for file in "$left" "$right"; do
+    test "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,nb_frames -of csv=p=0 "$file")" = '1920,1080,24/1,804'
+done
+ffmpeg -v error -nostdin -n -threads 4 -i "$left" -threads 4 -i "$right" \
+    -filter_complex '[0:v][1:v]hstack=inputs=2:shortest=1[v]' -map '[v]' -map 1:a \
+    -c:v libx264 -preset veryfast -crf 13 -threads 10 -g 24 -pix_fmt yuv420p -c:a copy -movflags +faststart \
+    -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+    -metadata title='Flight | Prisma left • Plasma right' "$out"

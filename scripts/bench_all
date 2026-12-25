@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Reproducible Plasma 1.0 Benchmark Suite (Blood vs. C++ vs. Rust vs. Blender)
+# Compiles all cross-language harnesses and executes benchmarks/run_suite.py,
+# writing machine-readable JSON results to benchmarks/results.json.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+mkdir -p benchmarks/bin benchmarks/out
+
+# Locate Blood compiler (bundled build/compiler or PATH)
+if [[ -x "$PWD/build/compiler/blood" ]]; then
+  export PATH="$PWD/build/compiler:$PATH"
+fi
+
+# Locate Clang/LLD if not already on PATH
+if ! command -v clang >/dev/null 2>&1 && [[ -z "${BLOOD_CC:-}" ]]; then
+  for cand in \
+    /home/falcon/Documents/Codex/2026-12-19/wha/work/blood/tool/clang \
+    /usr/lib/llvm-21 /usr/lib/llvm-20 /usr/lib/llvm-19 /usr/lib/llvm-18; do
+    if [[ -x "$cand/usr/bin/clang-21" ]]; then
+      export PATH="$cand/usr/bin:$cand/usr/lib/llvm-21/bin:$PATH"
+      export LD_LIBRARY_PATH="$cand/usr/lib/llvm-21/lib:$cand/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+      export BLOOD_CC="$cand/usr/bin/clang-21"
+      break
+    elif [[ -x "$cand/bin/clang" ]]; then
+      export PATH="$cand/bin:$PATH"
+      export BLOOD_CC="$cand/bin/clang"
+      break
+    fi
+  done
+fi
+
+echo "[bench_all] Building C++20 benchmarks (strict IEEE-754 + -ffast-math)..." >&2
+g++ -O3 -march=native -pthread -std=c++20 benchmarks/clouds_cpp.cpp -o benchmarks/bin/clouds_cpp_strict
+g++ -O3 -march=native -ffast-math -pthread -std=c++20 benchmarks/clouds_cpp.cpp -o benchmarks/bin/clouds_cpp
+g++ -O3 -march=native -pthread -std=c++20 benchmarks/cloth_cpp.cpp -o benchmarks/bin/cloth_cpp_strict
+g++ -O3 -march=native -ffast-math -pthread -std=c++20 benchmarks/cloth_cpp.cpp -o benchmarks/bin/cloth_cpp
+
+echo "[bench_all] Building Rust benchmarks (-C opt-level=3 -C target-cpu=native -C lto=fat)..." >&2
+rustc -C opt-level=3 -C target-cpu=native -C lto=fat benchmarks/clouds_rs.rs -o benchmarks/bin/clouds_rs
+rustc -C opt-level=3 -C target-cpu=native -C lto=fat benchmarks/cloth_rs.rs -o benchmarks/bin/cloth_rs
+
+echo "[bench_all] Building Pure Blood benchmarks (--release --opt 3 --lto full)..." >&2
+(cd benchmarks/cloth_blood && blood build --release --opt 3 --lto full -o ../bin/cloth_blood)
+(cd NeuralClouds && blood build --release --opt 3 --lto full -o ../benchmarks/bin/clouds_blood)
+
+echo "[bench_all] Running full reproducible benchmark suite..." >&2
+python3 benchmarks/run_suite.py

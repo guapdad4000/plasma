@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Supply a built Flight/Source/flight directory containing the executable,
+# lighting caches and realm, bank and ocean volumes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+src=$(cd "${1:?pass the baked Flight directory}" && pwd)
+for file in flight seated.bin aloft.bin realm.vol banks.vol ocean.vol; do test -s "$src/$file"; done
+mkdir -p build
+out=${2:-build/benchmark}
+mkdir "$out"
+out=$(cd "$out" && pwd)
+timer=$(type -P time)
+prisma() {
+  (cd "$src"; "$timer" -f '%e %M %U %S' -o "$out/prisma-$1.time" ./flight 1920 3 -1 11 12 141 142 269 270 453 454 713 714 >"$out/prisma-$1.rgb" 2>"$out/prisma-$1.log")
+}
+plasma() {
+  "$timer" -f '%e %M %U %S' -o "$out/plasma-$1.time" ./Engine/bin/plasma flight scene/Flight.pflight sample 1920 3 >"$out/plasma-$1.rgb" 2>"$out/plasma-$1.log"
+}
+# Two orderings control for whichever program runs first.
+prisma a
+plasma a
+plasma b
+prisma b
+for name in prisma plasma; do
+    cmp "$out/$name-a.rgb" "$out/$name-b.rgb"
+    test "$(wc -c <"$out/$name-a.rgb")" = 62208000
+done
+cat "$out"/*.time

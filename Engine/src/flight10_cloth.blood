@@ -1,0 +1,394 @@
+namespace plasma
+
+// Real-time 120 Hz XPBD silk solver for Plasma 1.0.
+// Preserves the exact cloth9 physical model (2,213 particles, 12,602 constraints,
+// 51 pinned points, gravity, air pressure, drag, launch gusts, 13 moving actor
+// sphere colliders, and Catmull-Rom displacement transfer) while solving both
+// independent silk panels concurrently in L1-resident arrays.
+
+@derive(Copy)
+struct Link10 {
+    a:u16,b:u16,rest:f32,comp:f32,
+    inv_a:f32,inv_b:f32,inv_sum:f32,
+    lo2:f32,hi2:f32,goal_hi:f32,goal_lo:f32,
+    lambda:f32
+}
+
+struct Panel10 {
+    id:u64,
+    grid:Loom9,
+    pos:Vec<V> = [],
+    rest:Vec<V> = [],
+    vel:Vec<V> = [],
+    prior:Vec<V> = [],
+    inv:Vec<f32> = [],
+    touched:Vec<u8> = [],
+    links:Vec<Link10> = [],
+    warp:u64=0,
+    seam:u64=0,
+    scratch:Vec<V> = [],
+    contacts:u64=0
+}
+
+struct ClothSnap10 {
+    steps:u64=0,
+    contacts:u64=0,
+    p0:Vec<V> = [],
+    v0:Vec<V> = [],
+    p1:Vec<V> = [],
+    v1:Vec<V> = [],
+    guards:Vec<Guard9> = []
+}
+
+struct Cloth10 {
+    wind:f32=1.0,
+    stiffness:f32=1.0,
+    enabled:bool=true,
+    gravity:f32=9.81,
+    density:f32=0.085,
+    steps:u64=0,
+    contacts:u64=0,
+    panels:Vec<Panel10> = [],
+    guards:Vec<Guard9> = [],
+    snaps:Vec<ClothSnap10> = [],
+    g_f0:u64=999999,
+    g_f1:u64=999999,
+    g_c0:Vec<V> = [],
+    g_r0:Vec<f32> = [],
+    g_c1:Vec<V> = [],
+    g_r1:Vec<f32> = []
+}
+
+priv fn add_link10(mut links:Vec<Link10>,rest:[V],inv:[f32],i:u64,j:u64,comp:f32) {
+    let d=length(sub(rest[i],rest[j]))
+    if d>0.00001 {
+        let ia=inv[i]
+        let ib=inv[j]
+        let d2=d*d
+        links.push(Link10 {
+            a:i.to_u16(),b:j.to_u16(),rest:d,comp,
+            inv_a:ia,inv_b:ib,inv_sum:ia+ib,
+            lo2:d2*0.96,hi2:d2*1.04,goal_hi:d*1.015,goal_lo:d*0.985,lambda:0.0
+        })
+    }
+}
+
+priv fn build_panel10(panel_id:u64,raw:[V]) -> Panel10 {
+    let g=loom9(panel_id)
+    let w=g.nu+1
+    let n=w*(g.nv+1)
+    let stride=g.nu*g.du+1
+    let p=Panel10 {
+        id:panel_id,grid:g,
+        pos:Vec.with_capacity(n),rest:Vec.with_capacity(n),
+        vel:Vec.filled(n,V {}),prior:Vec.filled(n,V {}),
+        inv:Vec.with_capacity(n),touched:Vec.filled(n,0u8),
+        scratch:Vec.filled((g.nv+1)*stride,V {})
+    }
+    let tmp:Vec<Link10> = Vec.with_capacity(n*6)
+    for y in 0u64..(g.nv+1) {
+        for x in 0u64..w {
+            let pt=raw[g.offset+y*g.dv*stride+x*g.du]
+            let pin=x==0
+            let i=p.pos.len()
+            p.pos.push(pt)
+            p.rest.push(pt)
+            p.inv.push(if pin {0.0f32} else {1.0f32})
+            if x>0 {add_link10(mut tmp,p.rest,p.inv,i,i-1,0.00000018)}
+            if y>0 {add_link10(mut tmp,p.rest,p.inv,i,i-w,0.00000018)}
+            if x>0 && y>0 {
+                add_link10(mut tmp,p.rest,p.inv,i,i-w-1,0.000025)
+                add_link10(mut tmp,p.rest,p.inv,i-1,i-w,0.000025)
+            }
+            if x>1 {add_link10(mut tmp,p.rest,p.inv,i,i-2,0.00043)}
+            if y>1 {add_link10(mut tmp,p.rest,p.inv,i,i-w*2,0.00043)}
+        }
+    }
+    p.links.reserve(tmp.len())
+    for edge in tmp {if edge.comp>0.000001 {p.links.push(edge)}}
+    p.warp=p.links.len()
+    for group in 0u64..4u64 {
+        if group==2 {p.seam=p.links.len()}
+        for edge in tmp {
+            if edge.comp>0.000001 {continue}
+            let bucket=if edge.rest>0.035 {0u64} else if edge.rest>0.015 {1u64} else if edge.rest>0.007 {2u64} else {3u64}
+            if bucket==group {p.links.push(edge)}
+        }
+    }
+    move p
+}
+
+fn rig_cloth10(mut state:Cloth10,raw:[V]) {
+    state.steps=0
+    state.contacts=0
+    state.panels.clear()
+    state.panels.push(build_panel10(0,raw))
+    state.panels.push(build_panel10(1,raw))
+}
+
+priv fn step_panel10(mut panel:Panel10,guards:[Guard9],wind:f32,stiffness:f32,gravity:f32,density:f32,steps:u64,blend:f32) {
+    let t=(steps.to_f32()+1.0-SILK_PRE9.to_f32())/SILK_RATE9
+    let dt=1.0/SILK_RATE9
+    let n=panel.pos.len()
+    for i in 0u64..n {panel.prior.items.set(i,panel.pos[i])}
+    let shift=silk_track9(panel.id,t-dt)
+    let inertia=scale(sub(scale(shift,2.0),add(silk_track9(panel.id,t-2.0*dt),silk_track9(panel.id,t))),SILK_RATE9*SILK_RATE9)
+    let drag=0.5*1.225*1.12/density
+    let g=panel.grid
+    let w=g.nu+1
+    let blast=fast_bell((t-7.39)/0.078)+0.70*fast_bell((t-7.77)/0.14)
+    let stiff_rt=stiffness.sqrt()
+    let damp=1.0/(1.0+3.15*dt)
+    let prior=panel.prior
+    for y in 0u64..(g.nv+1) {
+        let hem=sq(2.0*y.to_f32()/g.nv.to_f32()-1.0)
+        let spring=(302.0-59.0*hem)*stiff_rt
+        let row=y*w
+        for x in 0u64..w {
+            let i=row+x
+            if panel.inv[i]==0.0 {continue}
+            let du=sub(prior[if x<g.nu {i+1} else {i}],prior[if x>0 {i-1} else {i}])
+            let dv=sub(prior[if y<g.nv {i+w} else {i}],prior[if y>0 {i-w} else {i}])
+            let nr=unit(cross(du,dv))
+            let pt=panel.pos[i]
+            let vl=panel.vel[i]
+            let air=sub(scale(silk_wind9(add(pt,shift),t,blast),wind),vl)
+            let speed=within4(dot(air,nr),-6.0,6.0)
+            let pressure=scale(nr,drag*speed*absf(speed))
+            let tether=scale(sub(panel.rest[i],pt),spring)
+            let accel=add(add(tether,pressure),add(add(inertia,V {z: -gravity}),scale(air,0.86)))
+            let v=scale(add(vl,scale(accel,dt)),damp)
+            panel.pos.items.set(i,add(pt,scale(v,dt)))
+        }
+    }
+    let offset=silk_track9(panel.id,t)
+    let ng=guards.len()
+    let gcx:[f32;16]=[0.0;16]
+    let gcy:[f32;16]=[0.0;16]
+    let gcz:[f32;16]=[0.0;16]
+    let gr:[f32;16]=[0.0;16]
+    let gr2:[f32;16]=[0.0;16]
+    for k in 0u64..ng {
+        let c=mix(guards[k].old,guards[k].p,blend)
+        gcx[k]=c.x
+        gcy[k]=c.y
+        gcz[k]=c.z
+        gr[k]=guards[k].r
+        gr2[k]=guards[k].r*guards[k].r
+    }
+    for i in 0u64..n {
+        if panel.inv[i]==0.0 {panel.touched.items.set(i,0u8);continue}
+        let p=add(panel.pos[i],offset)
+        let hit=false
+        for k in 0u64..ng {
+            let dx=p.x-gcx[k]
+            let dy=p.y-gcy[k]
+            let dz=p.z-gcz[k]
+            let d2=dx*dx+dy*dy+dz*dz
+            if d2>=gr2[k] {continue}
+            if d2<1.0e-12 {
+                p=vec(gcx[k],gcy[k],gcz[k]+gr[k])
+            } else {
+                let sc=gr[k]/d2.sqrt()
+                p=vec(gcx[k]+dx*sc,gcy[k]+dy*sc,gcz[k]+dz*sc)
+            }
+            hit=true
+        }
+        if hit {
+            panel.pos.items.set(i,sub(p,offset))
+            panel.contacts+=1
+            panel.touched.items.set(i,1u8)
+        } else {
+            panel.touched.items.set(i,0u8)
+        }
+    }
+    // XPBD distance projection on L1-resident position buffer.
+    let alpha_scale=SILK_RATE9*SILK_RATE9/stiffness
+    let nlinks=panel.links.len()
+    let pos=panel.pos.items.slice_mut(0,n)
+    let links=panel.links.items.slice_mut(0,nlinks)
+    for pass in 0u64..8u64 {
+        let start=if pass<4 {0u64} else {panel.warp}
+        for k in start..nlinks {
+            let l=links[k]
+            let i=l.a.to_u64()
+            let j=l.b.to_u64()
+            let pa=pos[i]
+            let pb=pos[j]
+            let rx=pa.x-pb.x
+            let ry=pa.y-pb.y
+            let rz=pa.z-pb.z
+            let d2=rx*rx+ry*ry+rz*rz
+            if d2<1.0e-14 {continue}
+            let d=d2.sqrt()
+            let alpha=l.comp*alpha_scale
+            let lam=if pass==0 {0.0f32} else {l.lambda}
+            let dl=(l.rest-d-alpha*lam)/(l.inv_sum+alpha)
+            links[k].lambda=lam+dl
+            let s=dl/d
+            let dx=rx*s
+            let dy=ry*s
+            let dz=rz*s
+            if l.inv_a>0.0 {pos[i]=vec(pa.x+dx*l.inv_a,pa.y+dy*l.inv_a,pa.z+dz*l.inv_a)}
+            if l.inv_b>0.0 {pos[j]=vec(pb.x-dx*l.inv_b,pb.y-dy*l.inv_b,pb.z-dz*l.inv_b)}
+        }
+    }
+    for pass in 0u64..38u64 {
+        let first=if pass<13 {panel.warp} else {panel.seam}
+        let changed=false
+        for k in first..nlinks {
+            let l=links[k]
+            let i=l.a.to_u64()
+            let j=l.b.to_u64()
+            let pa=pos[i]
+            let pb=pos[j]
+            let rx=pa.x-pb.x
+            let ry=pa.y-pb.y
+            let rz=pa.z-pb.z
+            let s=rx*rx+ry*ry+rz*rz
+            if s>=l.lo2 && s<=l.hi2 {continue}
+            if s<1.0e-14 || l.inv_sum==0.0 {continue}
+            changed=true
+            let d=s.sqrt()
+            let goal=if s>l.hi2 {l.goal_hi} else {l.goal_lo}
+            let sc=(goal-d)/(d*l.inv_sum)
+            let dx=rx*sc
+            let dy=ry*sc
+            let dz=rz*sc
+            if l.inv_a>0.0 {pos[i]=vec(pa.x+dx*l.inv_a,pa.y+dy*l.inv_a,pa.z+dz*l.inv_a)}
+            if l.inv_b>0.0 {pos[j]=vec(pb.x-dx*l.inv_b,pb.y-dy*l.inv_b,pb.z-dz*l.inv_b)}
+        }
+        if !changed {break}
+    }
+    for i in 0u64..n {
+        let dp=sub(panel.pos[i],panel.prior[i])
+        let v=scale(dp,SILK_RATE9)
+        let v2=dot(v,v)
+        let lim=if panel.touched[i]!=0 {0.67f32} else {1.0f32}
+        if v2>16.0 {
+            let sc=lo(lim,4.0/v2.sqrt())
+            panel.vel.items.set(i,scale(v,sc))
+        } else if lim<1.0 {
+            panel.vel.items.set(i,scale(v,lim))
+        } else {
+            panel.vel.items.set(i,v)
+        }
+    }
+}
+
+fn cloth_step10(mut state:Cloth10,blend:f32) needs {std.tasks.Tasks} {
+    let wind=state.wind
+    let stiffness=state.stiffness
+    let gravity=state.gravity
+    let density=state.density
+    let steps=state.steps
+    let guards=state.guards.view_of()
+    std.tasks.par_for_chunks_mut<Panel10>(mut state.panels,1,|_:u64,mut span:[Panel10]| {
+        step_panel10(mut span[0],guards,wind,stiffness,gravity,density,steps,blend)
+    })
+    state.contacts=state.panels[0].contacts+state.panels[1].contacts
+    state.steps+=1
+}
+
+@inline(always)
+priv fn transfer_panel10(panel:Panel10,x:u64,y:u64) -> V {
+    let g=panel.grid
+    let i=y*(g.nu+1)+x
+    let p=sub(panel.pos[i],panel.rest[i])
+    if x==0 || x==g.nu {return p}
+    let a=if x>1 {i-2} else {i-1}
+    let b=if x+1<g.nu {i+2} else {i+1}
+    let near=add(sub(panel.pos[i-1],panel.rest[i-1]),sub(panel.pos[i+1],panel.rest[i+1]))
+    let far=add(sub(panel.pos[a],panel.rest[a]),sub(panel.pos[b],panel.rest[b]))
+    add(scale(p,0.375),add(scale(near,0.25),scale(far,0.0625)))
+}
+
+// Compute horizontal filtered displacement rows for one panel (fast: 19 or 32 rows).
+fn prepare_silk_rows10(mut panel:Panel10) {
+    let g=panel.grid
+    let width=g.du*g.nu+1
+    for y in 0u64..(g.nv+1) {
+        let base=y*(g.nu+1)
+        for x in 0u64..g.nu {
+            let a=transfer_panel10(panel,if x==0 {x} else {x-1},y)
+            let b=transfer_panel10(panel,x,y)
+            let c=transfer_panel10(panel,x+1,y)
+            let d=transfer_panel10(panel,if x+1==g.nu {x+1} else {x+2},y)
+            for k in 0u64..g.du {
+                panel.scratch.items.set(y*width+x*g.du+k,silk_curve9(a,b,c,d,k.to_f32()/g.du.to_f32()))
+            }
+        }
+        panel.scratch.items.set((y+1)*width-1,sub(panel.pos[base+g.nu],panel.rest[base+g.nu]))
+    }
+}
+
+// Evaluate interpolated silk displacement for any source vertex index (0..83840).
+@inline(always)
+fn eval_silk_vertex10(cloth:Cloth10,rest:[V],shift0:V,shift1:V,src_k:u64) -> V {
+    let pid=if src_k<38715 {0u64} else {1u64}
+    let shift=if pid==0 {shift0} else {shift1}
+    if !cloth.enabled {return add(rest[src_k],shift)}
+    let panel=cloth.panels[pid]
+    let g=panel.grid
+    let width=g.du*g.nu+1
+    let local=src_k-g.offset
+    let y=local/width
+    let x=local%width
+    let row=y/g.dv
+    let t=(y%g.dv).to_f32()/g.dv.to_f32()
+    let b=row*width
+    let a=if row==0 {b} else {b-width}
+    let c=if row==g.nv {b} else {b+width}
+    let d=if row+1>=g.nv {c} else {c+width}
+    let sc=panel.scratch
+    let delta=silk_curve9(sc[a+x],sc[b+x],sc[c+x],sc[d+x],t)
+    add(add(rest[src_k],delta),shift)
+}
+
+fn save_snap10(state:Cloth10) -> ClothSnap10 {
+    ClothSnap10 {
+        steps:state.steps,contacts:state.contacts,
+        p0:state.panels[0].pos.clone(),v0:state.panels[0].vel.clone(),
+        p1:state.panels[1].pos.clone(),v1:state.panels[1].vel.clone(),
+        guards:state.guards.clone()
+    }
+}
+
+fn load_snap10(mut state:Cloth10,snap:ClothSnap10) {
+    state.steps=snap.steps
+    state.contacts=snap.contacts
+    state.panels[0].pos=snap.p0.clone()
+    state.panels[0].vel=snap.v0.clone()
+    state.panels[1].pos=snap.p1.clone()
+    state.panels[1].vel=snap.v1.clone()
+    state.panels[0].contacts=snap.contacts
+    state.panels[1].contacts=0
+    state.guards=snap.guards.clone()
+}
+
+fn cloth_stats10(state:Cloth10) -> ClothStats9 {
+    let m=ClothStats9 {contacts:state.contacts,steps:state.steps}
+    if state.panels.len()!=2 {return m}
+    let count=0u64
+    for p in state.panels {
+        m.particles+=p.pos.len()
+        m.links+=p.links.len()
+        for i in 0u64..p.pos.len() {
+            let offset=length(sub(p.pos[i],p.rest[i]))
+            m.rms+=sq(offset)
+            m.max_offset=hi(m.max_offset,offset)
+            if p.inv[i]==0.0 {m.pins+=1;m.pin_error=hi(m.pin_error,offset)}
+        }
+        for l in p.links {
+            if l.comp>0.000001 {continue}
+            let d=length(sub(p.pos[l.a.to_u64()],p.pos[l.b.to_u64()]))
+            let strain=absf(d/l.rest-1.0)
+            m.mean_strain+=strain
+            m.max_strain=hi(m.max_strain,strain)
+            count+=1
+        }
+    }
+    if m.particles>0 {m.rms=(m.rms/m.particles.to_f32()).sqrt()}
+    if count>0 {m.mean_strain/=count.to_f32()}
+    m
+}

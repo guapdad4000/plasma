@@ -1,0 +1,77 @@
+namespace plasma
+
+fn rotate_panels(mut studio:Studio,degrees:f32) {
+    if degrees==0.0 {return}
+    let a=rad(degrees)
+    for box in mut studio.lights {
+        box.p=turn(box.p,a)
+        box.axis=turn(box.axis,a)
+        box.up=turn(box.up,a)
+        box.normal=turn(box.normal,a)
+    }
+}
+fn spin_mesh(mut m:Mesh,yaw:f32) {
+    if yaw==0.0 {return}
+    let t=rad(yaw)
+    for v in mut m.points {
+        v.p=turn(v.p,t)
+        v.n=turn(v.n,t)
+    }
+}
+
+@derive(Copy)
+struct PopMaterial {color:V,rough:f32}
+impl StudioMaterial for PopMaterial {
+    fn finish(shader:PopMaterial,v:Vertex,kind:u32) -> Finish {
+        if kind==ACCENT {
+            return Finish {base:vec(0.96,0.35,0.018),tint:vec(1.0,0.8,0.45),rough:0.105,gloss:1.05,wrap:0.32}
+        }
+        let p=v.local
+        if kind==SOLID {
+            let leaf=ease(0.1,0.79,length(vec(p.x,0.0,p.z)))
+            let base=scale(vec(0.046,0.279,0.012),0.34+1.16*leaf)
+            if v.attr.x<2.0 {
+                let mid=bell(v.attr.x/0.047)
+                let rib=bell(((v.attr.y-0.18*absf(v.attr.x))*27.0).sin()/0.19)
+                base=scale(base,1.0-0.26*absf(v.attr.x)+0.52*mid+0.13*rib)
+                base=add(base,scale(vec(0.044,0.084,0.002),leaf+0.42*mid))
+            }
+            return Finish {base,tint:vec(0.65,1.0,0.49),rough:0.22,gloss:0.10,wrap:0.14}
+        }
+        let bump=add(scale(field(scale(p,5.5)).grad,0.018),scale(field(scale(p,16.0)).grad,0.003))
+        Finish {base:mul(vec(0.537,0.0008,0.0006),shader.color),gloss:0.86,gel:1.0,
+                tint:vec(1.0,0.96,0.79),wrap:0.36,rough:hi(0.01,0.154+0.02*noise(scale(p,3.0))+shader.rough),bump}
+    }
+}
+fn pop_studio() -> Studio fails {std.Malformed} {
+    let s=studio_new()
+    s.ambient=vec(0.47,0.31,0.34)
+    let .Some(a)=softbox(vec(-2.0,4.0,4.0),V {},vec(1.0,0.73,0.84),5.0,2.6,22.0,0.49,-0.28) else {fail std.Malformed {at:1}}
+    let .Some(b)=softbox(vec(4.0,1.8,1.0),V {},vec(1.0,0.86,0.9),0.74,3.4,16.0,1.52,0.25) else {fail std.Malformed {at:2}}
+    let .Some(c)=softbox(vec(-3.0,-0.65,-0.38),V {},vec(1.0,0.064,1.13),0.96,5.0,10.0,2.51,-0.36) else {fail std.Malformed {at:3}}
+    let .Some(d)=softbox(vec(0.8,3.5,-1.85),V {},vec(1.0,0.084,1.13),5.0,0.86,12.0,3.25,0.16) else {fail std.Malformed {at:4}}
+    let .Some(e)=softbox(vec(0.7,-3.5,2.0),V {},vec(1.0,0.36,0.32),4.0,2.0,7.0,1.16,-0.6) else {fail std.Malformed {at:5}}
+    let .Some(f)=softbox(vec(0.24,-0.32,3.32),V {},vec(1.0,0.61,0.71),6.8,4.9,6.0,7.12,0.52) else {fail std.Malformed {at:6}}
+    f.window=true
+    s.lights.push(move a)
+    s.lights.push(move b)
+    s.lights.push(move c)
+    s.lights.push(move d)
+    s.lights.push(move e)
+    s.lights.push(move f)
+    s
+}
+fn pop_mesh(name:str) -> Mesh {
+    if name=="strawberry" {strawberry_mesh()} else {raspberry_mesh()}
+}
+fn pop_frame(name:str,opt:RenderOptions,ctl:Controls) -> Encoded needs {std.tasks.Tasks} fails {std.Malformed} {
+    let m=pop_mesh(name)
+    spin_mesh(mut m,ctl.yaw)
+    if !build(mut m) {fail std.Malformed {at:1}}
+    let studio=pop_studio()?
+    rotate_panels(mut studio,ctl.light)
+    let span:f32=if ctl.macro_view {1.32} else {2.944}
+    let scene=StudioShot<PopMaterial> {mesh:move m,studio:move studio,span:span/ctl.scale,
+        background:vec(1.72,0.33716,0.592),material:PopMaterial {color:vec(ctl.red,ctl.green,ctl.blue),rough:ctl.rough-0.19}}
+    integrate_ppm(scene,opt)?
+}

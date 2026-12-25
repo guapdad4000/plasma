@@ -1,0 +1,5 @@
+# Each PNG plays as a looping APNG in a compatible viewer.
+animate pinstripe Stride.png --size 448 --spp 8 --yaw -24 --lens full --frames 32 --fps 25
+animate water Impact.png --size 448 --spp 4 --frames 48 --fps 24 --advance 0.4
+animate perfume Parfum.png --label PLASMA --size 384 --spp 8 --frames 48 --fps 24 --turn 0 --sweep 360 --yaw 19
+animate flow Flow.png --size 448 --frames 24 --fps 12 --rgb 0.4 0.92 1.6

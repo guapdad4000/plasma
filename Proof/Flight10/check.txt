@@ -1,0 +1,7 @@
+ok: check
+ok: 0 lint findings
+ok listed=0 picked=197 executed=197 passed=197 failed=0 skipped=0 refused=0
+ok listed=0 picked=197 executed=197 passed=197 failed=0 skipped=0 refused=0
+PASS Plasma mesh, BVH, normals, segment length, material masks
+{"frames":804,"vertices":512843,"triangles":954024,"panels_frames":216,"particles":2213,"constraints":12602,"pins":51,"steps":1111,"contact_corrections":4250,"pin_drift_m":0.0,"mean_strain":0.0033320065,"max_strain":0.109473825,"min_rms_m":0.026512695,"max_rms_m":0.077648945,"max_offset_m":0.19605316,"tie_m":0.035088133}
+Checks passed. Files in build/check-FaTjtC3H

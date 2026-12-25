@@ -1,0 +1,192 @@
+namespace plasma
+
+// Undo stores compact documents. An entire drag costs one entry, independent
+// of mouse event rate and vertex count. Reload assets before changing history.
+fn remember4(mut app:Editor) {
+    let state=document4(app.world)
+    keep4(mut app,move state)
+}
+fn keep4(mut app:Editor,move state:str) {
+    let n=app.prev.len()
+    if n==0 || app.prev[n-1]!=state {
+        if n>=48 {let _=app.prev.remove(0) ?? ""}
+        app.prev.push(move state)
+    }
+    app.next.clear()
+    app.ui.modified=true
+}
+fn tell4(mut app:Editor,s:str) {
+    app.ui.notice=s.clone()
+    app.ui.expires=app.now+2200000000
+    app.dirty=true
+}
+fn choose_joint4(mut app:Editor,id:u64) {
+    let i=app.world.selected
+    if id>=app.world.objects[i].rig.names.len() {return}
+    app.world.joint=id
+    let size=max_rows4(app.height.to_i32())
+    if id<app.ui.scroll {app.ui.scroll=id}
+    if id>=app.ui.scroll+size {app.ui.scroll=id+1-size}
+    app.ui.over= -1
+}
+fn choose_actor4(mut app:Editor,id:u64) {
+    if id>=app.world.objects.len() {return}
+    app.world.selected=id
+    let size=max_rows4(app.height.to_i32())
+    if id<app.ui.offset {app.ui.offset=id}
+    if id>=app.ui.offset+size {app.ui.offset=id+1-size}
+    let n=app.world.objects[id].rig.names.len()
+    app.world.joint=if n>5 {5} else {0}
+    app.ui.scroll=0
+    app.ui.over= -1
+    if app.ui.tool==3 {app.ui.tool=0}
+}
+fn history4(mut app:Editor,redo:bool) needs {std.sys.Fs} fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    let n=if redo {app.next.len()} else {app.prev.len()}
+    if n==0 {tell4(mut app,if redo {"Nothing to redo"} else {"Nothing to undo"});return}
+    let w=if redo {parse4(app.next[n-1],".")?} else {parse4(app.prev[n-1],".")?}
+    let state=document4(app.world)
+    if redo {app.next.truncate(n-1);app.prev.push(move state)}
+    else {app.prev.truncate(n-1);app.next.push(move state)}
+    app.world=move w
+    app.lod=Lod8 {}
+    app.camera.spin=false
+    app.camera.sweep=false
+    app.playing=false
+    app.ui.modified=true
+    app.drag=0
+    app.ui.tool=0
+    let j=app.world.joint
+    choose_joint4(mut app,j)
+    tell4(mut app,if redo {"Redo"} else {"Undo"})
+}
+fn toggle_key4(mut app:Editor) {
+    let i=app.world.selected
+    let id=app.world.joint
+    let t=app.world.frame
+    if app.world.objects[i].angles.len()<=id {tell4(mut app,"Select a rigged mesh");return}
+    let reach=app.ui.tool==2
+    let mid=reach_id4(app.world.objects[i],id)
+    if reach && mid==255 {tell4(mut app,"Choose a tip with two parents");return}
+    app.playing=false
+    remember4(mut app)
+    let erase=chain_key4(app.world.objects[i],id,t,app.ui.tool)
+    if reach {
+        let root=app.world.objects[i].rig.rest[mid].parent.to_u64()
+        key_track4(mut app.world.objects[i],mid,t,erase)
+        key_track4(mut app.world.objects[i],root,t,erase)
+    } else {key_track4(mut app.world.objects[i],id,t,erase)}
+    tell4(mut app,if erase {"Key removed"} else if reach {"Chain keyed on frame $t"} else {"Key set on frame $t"})
+}
+fn within4(x:f32,low:f32,high:f32) -> f32 {lo(high,hi(low,x))}
+fn limit4(p:V) -> V {vmax(splat(-10000.0),vmin(p,splat(10000.0)))}
+fn turn4(x:f32) -> f32 {(x+180.0).rem_euclid(360.0)-180.0}
+fn focus4(mut w:World4) {
+    let a=w.objects[w.selected]
+    let b=scene_bounds4(a.mesh.points)
+    w.center=limit4(scene_world4(a,scale(add(b.hi,b.lo),0.5)))
+    let extent=sub(b.hi,b.lo)
+    w.zoom=within4(1.85/(hi(extent.x,hi(extent.y,extent.z))*a.size),0.05,80.0)
+}
+fn play4(mut app:Editor) {
+    app.playing=!app.playing
+    if app.ui.tool==3 {app.ui.tool=0}
+    app.frames=0
+    app.first=app.world.frame
+    app.slot=0
+    app.start=app.now
+    app.measure=app.now
+    app.ui.fps=0
+}
+fn scrub4(mut app:Editor,x:i32) {
+    app.playing=false
+    app.world.frame=within4((x-152).to_f32()*31.0/(app.width-233).to_f32(),0.0,31.0).round().to_u64()
+    seek6(mut app)
+}
+fn pick4(app:Editor,x:i32,y:i32) -> i32 {
+    let a=app.world.objects[app.world.selected]
+    if !a.visible || !app.world.bones || app.ui.fullscreen || a.joints.len()==0 {return -1}
+    pick_bone4(a,main_cam4(app),x.to_f32(),y.to_f32(),app.world.joint)
+}
+fn axis_add4(v:V,index:u32,d:f32) -> V {
+    if index==0 {vec(v.x+d,v.y,v.z)} else if index==1 {vec(v.x,v.y+d,v.z)} else {vec(v.x,v.y,v.z+d)}
+}
+fn angle_limit4(v:V) -> V {vec(turn4(v.x),turn4(v.y),turn4(v.z))}
+fn adjust4(mut a:Actor4,id:u32,j:u64,t:u64,dx:f32,dy:f32) {
+    if id>=20 && id<=22 {a.position=limit4(axis_add4(a.position,id-20,dx*0.005))}
+    else if id>=23 && id<=25 {a.rotation=angle_limit4(axis_add4(a.rotation,id-23,dx*0.65))}
+    else if id==26 {a.size=within4(a.size*(dx*0.008).exp(),0.0000001,200000.0)}
+    else if j<a.angles.len() {
+        let v=actor_angles4(a,t)[j]
+        let value=if id==104 {add(v,vec(dy*0.55,dx*0.55,0.0))} else {axis_add4(v,id-28,dx*0.65)}
+        actor_angle4(mut a,j,t,angle_limit4(value))
+    }
+}
+fn reach4(mut a:Actor4,j:u64,t:u64,cam:View4,x:i32,y:i32) -> bool {
+    if j>=a.joints.len() {return false}
+    let z=joint_pos4(a,j,cam).z
+    let target=scene_local4(a,world4(cam,vec(x.to_f32(),y.to_f32(),z)))
+    let prev=actor_angles4(a,t)
+    let angles=prev.clone()
+    if !rig4_ik(a.rig,actor_time4(a,t),mut angles,j,target) {return false}
+    for k in 0u64..angles.len() {
+        let v=sub(angles[k],prev[k])
+        if dot(v,v)>0.00000001 {actor_angle4(mut a,k,t,angles[k])}
+    }
+    true
+}
+fn rest_view4(mut a:Actor4) {
+    if a.rest.len()==0 {return}
+    if a.cache!= -3 {
+        a.mesh.points.clear()
+        a.mesh.points.append_copy(a.rest)
+        a.cache= -3
+    }
+    a.joints=a.rig.rest.clone()
+}
+fn bind_end4(mut a:Actor4) fails {std.Malformed} {
+    if a.rig.rest.len()==0 || a.source=="pinstripe" {fail std.Malformed {at:0}}
+    rest_view4(mut a)
+    rig4_rebind(mut a.rig,a.mesh)?
+    a.custom=true
+}
+fn mouse_delta4(mut app:Editor,e:Input) {
+    let drag=app.drag
+    let fine=if (e.mods&1)!=0 {0.15f32} else {1.0f32}
+    let dx=(e.x-app.mx).to_f32()*fine
+    let dy=(e.y-app.my).to_f32()*fine
+    let i=app.world.selected
+    let j=app.world.joint
+    let t=app.world.frame
+    let cam=main_cam4(app)
+    if drag==1121 {app.world.yaw=turn4(app.world.yaw+dx*0.6)}
+    else if drag==1122 {app.world.pitch=within4(app.world.pitch+dx*0.5,-89.0,89.0)}
+    else if drag==1123 {app.world.zoom=within4(app.world.zoom*(dx*0.008).exp(),0.05,80.0)}
+    else if drag==1141 {
+        let max_focus=lo(10000.0,hi(1.35,2.35*3.22/app.world.zoom)-0.002)
+        app.world.film.focus=within4(app.world.film.focus+dx*0.005/app.world.zoom,-10000.0,max_focus)
+    }
+    else if drag>=1100 {studio_drag6(mut app,drag,e.x)}
+    else if drag==37 {scrub4(mut app,e.x)}
+    else if drag==101 {
+        camera_orbit5(mut app,dx,dy)
+    } else if drag==102 || drag==103 || drag==106 {
+        let delta=sub(world4(cam,vec(dx,dy,0.0)),world4(cam,V {}))
+        if drag==102 {app.world.center=limit4(sub(app.world.center,delta))}
+        else if drag==103 {
+            let pos=app.world.objects[i].position
+            app.world.objects[i].position=limit4(add(pos,delta))
+        } else if j<app.world.objects[i].rig.rest.len() {
+            let orig=app.world.objects[i].rig.rest[j].origin
+            let start=scene_world4(app.world.objects[i],orig)
+            let v=scene_local4(app.world.objects[i],add(start,delta))
+            app.world.objects[i].rig.rest[j].origin=v
+            app.world.objects[i].rig.rest[j].pos=v
+        }
+    } else if drag==105 {
+        if !reach4(mut app.world.objects[i],j,t,cam,e.x,e.y) {
+            tell4(mut app,"Choose a tip with two parents")
+        }
+    } else if drag==27 {app.world.light=turn4(app.world.light+dx)}
+    else if drag==104 || (drag>=20 && drag<=30) {adjust4(mut app.world.objects[i],drag,j,t,dx,dy)}
+}

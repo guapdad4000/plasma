@@ -1,0 +1,103 @@
+namespace plasma
+
+@derive(Copy)
+struct Stock7 {
+    color:V,rough:f32=0.55,gloss:f32=0.23,wrap:f32=0.05,bump:V=V {},
+    scatter:f32=0.0,sheen:f32=0.0,metal:bool=false
+}
+
+// All fields use bind coordinates. Fade subpixel variations when the
+// sample footprint covers several threads or pores to suppress moire.
+fn textile7(c:V,k:u32,p:V,attr:V,detail:f32) -> Stock7 {
+    let satin=k==MAT_SATIN || k==MAT_TIE
+    let phase=if k==MAT_STRIPE {attr.x} else {p.x*70.0+p.y*47.0}
+    let warp=if k==MAT_STRIPE {attr.y*72.0} else {p.z*72.0}
+    let lint=noise(vec(phase*6.0,warp*6.0,3.0))
+    let slant=TAU*9.0*(phase+warp)+0.78*lint
+    let yarn=TAU*7.0*(phase-warp)+0.61*lint
+    let weave=0.13*lint+(0.092*slant.sin()+0.053*yarn.sin())*detail
+    let bump=scale(vec(slant.cos(),yarn.cos(),slant.cos()-yarn.cos()),0.034*detail)
+    Stock7 {color:scale(c,1.0+weave),rough:if satin {0.37} else {0.62},
+            gloss:if satin {0.27} else {0.12},bump,sheen:if satin {0.076} else {0.11}}
+}
+fn skin_stock7(c:V,p:V,lip:bool,detail:f32) -> Stock7 {
+    let pore=field(scale(p,1130.0))
+    let pigment=noise(scale(p,132.0))
+    let fleck=ease(0.61,0.87,noise(scale(p,517.0)))*detail
+    let grain=(0.068*pore.value-0.19*fleck)*detail
+    let color=mul(c,vec(1.0+0.037*pigment,0.915+0.072*pigment,0.87+0.107*pigment))
+    let bump=scale(pore.grad,0.071*detail)
+    if lip {
+        let line=(p.x*4931.0+p.z*286.0+2.4*pigment).sin()
+        bump.x+=0.105*detail*line
+        color=mul(color,vec(0.98,0.90,1.03))
+    }
+    Stock7 {color:scale(color,1.0+grain),rough:(if lip {0.309} else {0.392})+0.043*grain,
+            gloss:if lip {0.79} else {0.48},wrap:0.265,bump,scatter:0.46,sheen:0.045}
+}
+// Unscale the editable head about its actual pivot, then map the eye to
+// the sculpt's local lens coordinates. Keep the small authored glints.
+fn cornea7(c:V,p:V,head:f32,detail:f32) -> Stock7 {
+    let pivot=vec(0.0,-0.042,1.623)
+    let rest=add(pivot,over(sub(p,pivot),head))
+    let x=absf(rest.x)/0.075-0.46
+    let z=(rest.z-1.693)/0.075-0.011
+    let r=x.hypot(z)
+    let a=z.atan2(x)
+    let u=(x-0.012)/0.253
+    let f=sat(1.0-u*u)
+    let top= -0.004+0.024*u+0.038*f.pow(0.64)-0.009*f*u
+    let low= -0.004+0.024*u-0.089*f.pow(0.84)-0.017*f*u
+    let lid=rangef(low,hi(low+0.0001,top),z)
+    let shade=0.92-0.44*ease(0.45,0.96,lid)-0.22*ease(0.54,0.98,absf(u))
+    let spoke=(a*92.0+4.0*(31.0*a).sin()+r*41.0).cos()
+    let rays=1.0+detail*(0.18*spoke+0.12*(a*53.0+r*16.0).sin())
+    let iris=scale(mix(vec(0.025,0.007,0.004),vec(0.63,0.198,0.033),
+                      ease(0.04,-0.068,z)),rays)
+    let color=mix(iris,vec(0.028,0.008,0.004),ease(0.073,0.093,r))
+    color=mix(vec(0.005,0.003,0.002),color,ease(0.039,0.046,r))
+    color=mix(color,mul(c,vec(0.86,0.81,0.78)),ease(0.097,0.104,r))
+    let wet=bell((lid-0.084)/0.048)*ease(0.32,0.06,absf(x))
+    Stock7 {color:add(scale(color,shade),scale(vec(0.093,0.106,0.118),wet)),
+            rough:0.09,gloss:0.297+0.54*wet,wrap:0.28}
+}
+fn stock7(mat:Finish4,k:u32,p:V,attr:V,detail:f32,head:f32) -> Stock7 {
+    let c=mat.color
+    if mat.kind==2 || (mat.kind==0 && mat.metal) {
+        return Stock7 {color:c,metal:true,rough:if mat.kind==2 {mat.rough} else {0.19},gloss:0.62}
+    }
+    if mat.kind>=3 {return Stock7 {color:c,rough:mat.rough,gloss:0.85,wrap:0.11}}
+    if mat.kind==1 {
+        let textile=textile7(c,k,p,attr,detail)
+        textile.rough=mat.rough
+        return textile
+    }
+    if k==MAT_SKIN || k==MAT_LIP {return skin_stock7(c,p,k==MAT_LIP,detail)}
+    if k==MAT_INK || k==MAT_TATTOO {return Stock7 {color:c,gloss:0.012}}
+    if k==MAT_HAIR {
+        let fibers=field(vec(p.x*1901.0,p.y*1488.0,p.z*309.0))
+        let ridge=noise(scale(p,409.0))
+        let fleck=detail*(0.34*fibers.value+0.23*ridge)
+        return Stock7 {color:scale(c,0.53+fleck),rough:0.367,gloss:0.201+0.175*fleck,
+            bump:scale(fibers.grad,0.108*detail),sheen:0.054}
+    }
+    if k==MAT_EYE || k==MAT_IRIS {return cornea7(c,p,head,detail)}
+    if k>=MAT_CLOTH && k<=MAT_TIE {return textile7(c,k,p,attr,detail)}
+    if k==MAT_LEATHER || k==MAT_CASE || k==MAT_BUTTON {
+        let grain=field(scale(p,817.0))
+        let hide=noise(vec(attr.x*425.0,attr.y*425.0,4.0))
+        return Stock7 {color:scale(c,1.0+0.15*hide+0.14*grain.value*detail),
+            rough:if k==MAT_CASE {0.47} else {0.265},gloss:0.68,bump:scale(grain.grad,0.079*detail)}
+    }
+    Stock7 {color:c}
+}
+
+// Rotate the local bump from the original triangle into the posed one,
+// preserving shape and avoiding discontinuities on thin degenerate faces.
+fn bump7(rest_ab:V,rest_ac:V,ab:V,ac:V,bump:V) -> V {
+    let t0=unit(rest_ab)
+    let t1=unit(ab)
+    let b0=unit(cross(cross(t0,rest_ac),t0))
+    let b1=unit(cross(cross(t1,ac),t1))
+    add(scale(t1,dot(t0,bump)),scale(b1,dot(b0,bump)))
+}

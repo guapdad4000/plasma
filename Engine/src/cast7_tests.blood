@@ -1,0 +1,93 @@
+namespace plasma
+
+test "cast layout stays editable with all studio effects and an independent gait per actor" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let w=cast7(13,2)?
+        assert w.objects.len()==13 && w.director.keys.len()==4 && w.director.water && w.hdr && w.director.particles
+        for i in 0u64..13u64 {
+            let a=w.objects[i]
+            assert a.crowd && a.stage && a.walk && a.sway && a.rig.rest.len()==59
+            assert a.keys.len()==2 && a.look.case_on && a.look.tie_on && a.look.cut==0
+            for j in 0u64..i {assert w.objects[j].phase!=a.phase}
+        }
+        let text=document4(w)
+        assert std.text.starts_with(text,"PLASMA4 4\n")
+        let app=editor4(parse4(text,".")?,"/cast.p4")?
+        assert document4(app.world)==text
+        edit_redraw4(mut app)
+        let hits=[0u64;14]
+        for k in app.ids {hits[k.to_u64()]+=1}
+        for k in 1u64..14u64 {assert hits[k]>100}
+        let i=app.world.selected
+        mesh_quality7(mut app.world,i,1)?
+        assert app.world.objects[i].stage && !app.world.objects[i].crowd
+        mesh_quality7(mut app.world,i,2)?
+        assert document4(app.world)==text
+        assert folder4("bare.p4")=="."
+    }
+}
+
+test "new cast follows the unsaved scene guard and detail choices survive undo" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        app.ui.modified=true
+        edit_redraw4(mut app)
+        edit_click4(mut app,43)?
+        edit_redraw4(mut app)
+        edit_click4(mut app,70)?
+        edit_redraw4(mut app)
+        edit_click4(mut app,903)?
+        assert app.ui.menu==4 && app.world.objects.len()==1
+        edit_redraw4(mut app)
+        edit_click4(mut app,46)?
+        assert app.ui.modified && app.world.objects.len()==3 && app.ui.mode==3
+        let prev=document4(app.world)
+        edit_redraw4(mut app)
+        edit_click4(mut app,1081)?
+        assert level7(app.world.objects[1])==1
+        history4(mut app,false)?
+        assert document4(app.world)==prev
+    }
+}
+
+test "lens picking reads the rendered surface, preview is dismissible and film settings persist" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        app.world.yaw=0.0
+        app.world.pitch=0.0
+        change_mode6(mut app,4)
+        edit_redraw4(mut app)
+        edit_click4(mut app,1090)?
+        edit_redraw4(mut app)
+        edit_click4(mut app,1091)?
+        assert app.ui.lens && app.ui.aim
+        let hit=0u64
+        for k in 0u64..app.ids.len() {if app.ids[k]==1 {hit=k;break}}
+        assert hit>0
+        let e=Input {kind:2,button:1,x:(hit%app.width).to_i32(),y:(hit/app.width).to_i32()}
+        handle4(mut app,e)?
+        assert !app.ui.aim && absf(app.world.film.focus-app.depth[hit])<0.00001
+        edit_click4(mut app,1096)?
+        edit_click4(mut app,1140)?
+        assert app.world.film.aperture>45.0 && app.world.film.aperture<55.0
+        let text=document4(app.world)
+        let copy=parse4(text,".")?
+        assert copy.film.aspect==2 && document4(copy)==text && film_width7(copy,360)==640
+        edit_click4(mut app,1092)?
+        assert app.ui.proof.pixels.len()==640*360 && app.ui.menu==8
+        edit_redraw4(mut app)
+        handle4(mut app,edit_key4(0xff1b,0))?
+        assert app.ui.proof.pixels.len()==0 && app.ui.menu==0 && document4(app.world)==text
+    }
+}
+test "revision four rejects malformed lens and out of range stage choices" {
+    provide {std.sys.MemFs} {
+        let view="view 0 0 1 0 0 1 1 0 0 0 1\n"
+        let body="item pinstripe\nstage 2\ntransform 0 0 0 0 0 0 1 1 1 1 1 1"
+        for line in ["lens 101 0 0","lens 5 0 4","lens 3 0 0\nlens 2 0 0","lens 3 0","lens 1 12000 1"] {
+            assert doc_rejected4("PLASMA4 4\n$view$line\n$body")
+        }
+        assert doc_rejected4("PLASMA4 3\n$view$body")
+        assert doc_rejected4("PLASMA4 4\n$view\nitem pinstripe\nstage 3\ntransform 0 0 0 0 0 0 1 1 1 1 1 1")
+    }
+}

@@ -1,0 +1,164 @@
+namespace plasma
+
+fn nx_header(mut out:std.bytes.Bytes,opcode:u8,mode:u8,words:u16) {
+    out.push_byte(opcode)
+    out.push_byte(mode)
+    out.push_u16_le(words)
+}
+fn nx_intern(fd:std.os.Fd,name:str) -> u32 needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    let size=8+nx_align(name.len())
+    let request=std.bytes.Bytes.with_capacity(size)
+    nx_header(mut request,16,0,(size/4).to_u16())
+    request.push_u16_le(name.len().to_u16())
+    request.push_u16_le(0)
+    request.push_str(name)
+    request.resize(size,0)
+    std.sys.Net.send(fd,request.view_of())?
+    let reply=nx_read(fd,32)?
+    let bytes=reply.view_of()
+    if bytes[0]!=1 {fail std.Malformed {at:16}}
+    std.bytes.load_u32_le(bytes,8)
+}
+fn nx_property(mut out:std.bytes.Bytes,win:u32,property:u32,kind:u32,bits:u8,values:[u8]) {
+    let n=nx_align(values.len())
+    nx_header(mut out,18,0,(6+n/4).to_u16())
+    out.push_u32_le(win)
+    out.push_u32_le(property)
+    out.push_u32_le(kind)
+    out.push_u32_le(bits.to_u32())
+    out.push_u32_le((values.len()*8/bits.to_u64()).to_u32())
+    out.push_bytes(values)
+    out.resize(nx_align(out.len()),0)
+}
+fn nx_keyboard(fd:std.os.Fd,x:NxWindow) -> Vec<u32>
+    needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    let count=x.last_key-x.first_key+1
+    let request=std.bytes.Bytes.with_capacity(8)
+    nx_header(mut request,101,0,2)
+    request.push_byte(x.first_key)
+    request.push_byte(count)
+    request.push_u16_le(0)
+    std.sys.Net.send(fd,request.view_of())?
+    let header=nx_read(fd,32)?
+    let h=header.view_of()
+    let words=std.bytes.load_u32_le(h,4).to_u64()
+    let per=h[1].to_u64()
+    if h[0]!=1 || per==0 || words!=per*count.to_u64() {fail std.Malformed {at:101}}
+    let mapping=nx_read(fd,words*4)?
+    let keys=Vec.filled(256,0u32)
+    for k in 0u64..count.to_u64() {
+        let sym=std.bytes.load_u32_le(mapping.view_of(),4*k*per)
+        keys.items.set(x.first_key.to_u64()+k,if sym>='A' && sym<='Z' {sym+32} else {sym})
+    }
+    keys
+}
+
+const NX_MIN_W:u64=800
+const NX_MIN_H:u64=600
+const NX_MAX_W:u64=3840
+const NX_MAX_H:u64=2160
+fn nx_window(fd:std.os.Fd,mut x:NxWindow,w:u64,h:u64)
+    needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    x.close_atom=nx_intern(fd,"WM_DELETE_WINDOW")?
+    x.protocols=nx_intern(fd,"WM_PROTOCOLS")?
+    let utf=nx_intern(fd,"UTF8_STRING")?
+    let net_name=nx_intern(fd,"_NET_WM_NAME")?
+    let out=std.bytes.Bytes.with_capacity(512)
+    nx_header(mut out,1,0,10)
+    out.push_u32_le(x.win)
+    out.push_u32_le(x.root)
+    out.push_u16_le(if x.screen_w>w {((x.screen_w-w)/2).to_u16()} else {0})
+    out.push_u16_le(if x.screen_h>h {((x.screen_h-h)/2).to_u16()} else {0})
+    out.push_u16_le(w.to_u16())
+    out.push_u16_le(h.to_u16())
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u32_le(0)
+    out.push_u32_le(0x802) // CWBackPixel | CWEventMask
+    out.push_u32_le(0x111318)
+    out.push_u32_le(0x22804f) // focus, structure, expose, drag, buttons, keys
+    nx_header(mut out,55,0,5)
+    out.push_u32_le(x.gc)
+    out.push_u32_le(x.win)
+    out.push_u32_le(0x10000) // GCGraphicsExposures
+    out.push_u32_le(0)
+    let title=b"Plasma 1.0  /  Scene Editor"
+    nx_property(mut out,x.win,39,31,8,title)
+    nx_property(mut out,x.win,net_name,utf,8,title)
+    let klass=std.bytes.Bytes.with_capacity(16)
+    klass.push_str("plasma")
+    klass.push_byte(0)
+    klass.push_str("Plasma")
+    klass.push_byte(0)
+    nx_property(mut out,x.win,67,31,8,klass.view_of())
+    let protocols=std.bytes.Bytes.with_capacity(4)
+    protocols.push_u32_le(x.close_atom)
+    nx_property(mut out,x.win,x.protocols,4,32,protocols.view_of())
+    // ICCCM PMinSize and PMaxSize.
+    let hints=std.bytes.Bytes.with_capacity(72)
+    hints.push_u32_le(48)
+    hints.resize(20,0)
+    hints.push_u32_le(NX_MIN_W.to_u32())
+    hints.push_u32_le(NX_MIN_H.to_u32())
+    hints.push_u32_le(NX_MAX_W.to_u32())
+    hints.push_u32_le(NX_MAX_H.to_u32())
+    hints.resize(72,0)
+    nx_property(mut out,x.win,40,41,32,hints.view_of())
+    nx_header(mut out,8,0,2)
+    out.push_u32_le(x.win)
+    std.sys.Net.send(fd,out.view_of())?
+}
+
+// Stage complete image strips in an offscreen server pixmap, then issue one
+// CopyArea to present the frame. Honor the negotiated core request size.
+fn nx_pixmap(fd:std.os.Fd,x:NxWindow,w:u64,h:u64,replace:bool)
+    needs {std.sys.Net} fails {std.sys.IoError} {
+    let msg=std.bytes.Bytes.with_capacity(24)
+    if replace {
+        nx_header(mut msg,54,0,2)
+        msg.push_u32_le(x.pix)
+    }
+    nx_header(mut msg,53,x.depth,4)
+    msg.push_u32_le(x.pix)
+    msg.push_u32_le(x.win)
+    msg.push_u16_le(w.to_u16())
+    msg.push_u16_le(h.to_u16())
+    std.sys.Net.send(fd,msg.view_of())?
+}
+fn nx_upload(fd:std.os.Fd,x:NxWindow,w:u64,h:u64,rgb:[u32],mut msg:std.bytes.Bytes)
+    needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    if w==0 || w>NX_MAX_W || h==0 || h>NX_MAX_H || rgb.len()!=w*h || x.limit<6+w {
+        fail std.Malformed {at:72}
+    }
+    let rows=(x.limit-6)/w
+    let y:u64=0
+    while y<h {
+        let strip=if y+rows>h {h-y} else {rows}
+        msg.clear()
+        nx_header(mut msg,72,2,(6+w*strip).to_u16())
+        msg.push_u32_le(x.pix)
+        msg.push_u32_le(x.gc)
+        msg.push_u16_le(w.to_u16())
+        msg.push_u16_le(strip.to_u16())
+        msg.push_u16_le(0)
+        msg.push_u16_le(y.to_u16())
+        msg.push_byte(0)
+        msg.push_byte(x.depth)
+        msg.push_u16_le(0)
+        let n=strip*w
+        let base=y*w
+        for i in base..(base+n) {msg.push_u32_le(rgb[i]|0xff000000)}
+        std.sys.Net.send(fd,msg.view_of())?
+        y+=strip
+    }
+    msg.clear()
+    nx_header(mut msg,62,0,7)
+    msg.push_u32_le(x.pix)
+    msg.push_u32_le(x.win)
+    msg.push_u32_le(x.gc)
+    msg.push_u32_le(0)
+    msg.push_u32_le(0)
+    msg.push_u16_le(w.to_u16())
+    msg.push_u16_le(h.to_u16())
+    std.sys.Net.send(fd,msg.view_of())?
+}

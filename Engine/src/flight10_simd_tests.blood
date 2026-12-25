@@ -1,0 +1,33 @@
+namespace plasma
+
+test "flight10 SIMD noise, exp, and filmic LUT match Flight 0.9 reference" {
+    let pts=[vec(0.1,0.2,0.3),vec(-1.7,2.4,-0.5),vec(12.3,-4.8,9.1),vec(-0.01,-0.02,-0.03),
+             vec(100.25,3.75,-51.5),vec(0.0,0.0,0.0),vec(5.5,-7.2,1.9),vec(-23.4,18.6,-9.8)]
+    let px=std.simd.f32x8.from_array([pts[0].x,pts[1].x,pts[2].x,pts[3].x,pts[4].x,pts[5].x,pts[6].x,pts[7].x])
+    let py=std.simd.f32x8.from_array([pts[0].y,pts[1].y,pts[2].y,pts[3].y,pts[4].y,pts[5].y,pts[6].y,pts[7].y])
+    let pz=std.simd.f32x8.from_array([pts[0].z,pts[1].z,pts[2].z,pts[3].z,pts[4].z,pts[5].z,pts[6].z,pts[7].z])
+    let simd_n=std.simd.f32x8.to_array(noise_x8(px,py,pz))
+    let simd_f=std.simd.f32x8.to_array(fractal_x8(px,py,pz,5))
+    for i in 0u64..8 {
+        let ref_n=noise(pts[i])
+        assert absf(simd_n[i]-ref_n)<0.00001
+        assert absf(simd_f[i]-sky_fractal9(pts[i]))<0.0001
+    }
+    let ch=corner_hash10(lattice_index(12).wrapping_mul(73856093).wrapping_add(lattice_index(-4).wrapping_mul(19349663)))
+    assert ch>= -1.0 && ch<=1.0
+    let xs=[0.0f32,0.05,0.25,1.0,2.5,5.0,8.0,12.0]
+    let ex=std.simd.f32x8.to_array(exp_neg_x8(std.simd.f32x8.from_array(xs)))
+    for i in 0u64..8 {
+        let truth=(-xs[i]).exp()
+        assert absf(ex[i]-truth)<0.0005
+        assert absf(fast_exp_neg(xs[i])-truth)<0.0005
+    }
+    let lut=build_print_lut10()
+    for k in 0u64..200 {
+        let v=k.to_f32()*0.025
+        let a=lookup_print10(lut,v).to_i32()
+        let b=print_channel(v).to_i32()
+        let diff=if a>b {a-b} else {b-a}
+        assert diff<=1
+    }
+}

@@ -1,0 +1,5 @@
+# Portable animation, a material study, a turntable mesh and an impact point cache.
+rig pinstripe Pinstripe.glb
+mesh alloy Alloy.glb
+mesh knot Trefoil.obj
+points water Impact.ply --time 10

@@ -1,0 +1,113 @@
+namespace plasma
+
+@derive(Copy)
+struct SplitPattern { bad: bool = false }
+impl Shader for SplitPattern {
+    fn shade(scene: SplitPattern, x: u64, y: u64, size: u64, s: Samples) -> V {
+        if scene.bad { return splat(std.f32.INFINITY) }
+        if x < 8 { return splat(0.1) }
+        vec(at(s,0),0.2,0.35)
+    }
+}
+
+test "adaptive sampler rescues a flat pixel next to the edge and respects worker order" {
+    provide { std.tasks.PoolTasks } {
+        let opts = RenderOptions { size:16, spp:32, workers:1 }
+        let pattern = SplitPattern {}
+        let full = integrate(pattern,opts)?
+        assert full.samples == 8192
+        opts.tolerance = 0.1
+        let single = integrate(pattern,opts)?
+        opts.workers = 4
+        let threaded = integrate(pattern,opts)?
+        assert single.samples == 16*(7*8+9*32)
+        assert single.samples == threaded.samples
+        for y in 0u64..16u64 {
+            for x in 0u64..16u64 {
+                let c = threaded.rows[y].colors[x]
+                assert length(sub(c,full.rows[y].colors[x])) < 0.00001
+                assert length(sub(c,single.rows[y].colors[x])) == 0.0
+            }
+        }
+        let a = ppm(threaded,16,16)?
+        let b = ppm(single,16,16)?
+        assert a.len() == 781 && b.len() == a.len()
+        for i in 0u64..a.len() {
+            assert a.view_of()[i] == b.view_of()[i]
+        }
+    }
+}
+
+fn rejected_render(opt: RenderOptions, invalid: bool) -> bool needs { std.tasks.Tasks } {
+    try {
+        let frame = integrate(SplitPattern { bad:invalid },opt)?
+        frame.samples == 0
+    } catch { std.Malformed { .. } => true }
+}
+test "bad limits and non-finite radiance never produce an output" {
+    provide { std.tasks.PoolTasks } {
+        let opt = RenderOptions { size:4,spp:1,workers:2 }
+        assert rejected_render(opt,true)
+        assert !rejected_render(opt,false)
+        opt.size = 0
+        assert rejected_render(opt,false)
+        opt.size = 1
+        opt.spp = 4097
+        assert rejected_render(opt,false)
+        opt.spp = 1
+        opt.workers = 0
+        assert rejected_render(opt,false)
+    }
+}
+
+fn obj_rejected(m: Mesh) -> bool {
+    try { let data = obj(m)?
+        data == "" } catch { std.Malformed { .. } => true }
+}
+test "OBJ omits incomplete normals and rejects bad positions or indices" {
+    let m = mesh_new()
+    assert obj_rejected(m)
+    m.points.push(Vertex { n:V { z:1.0 } })
+    m.points.push(Vertex { p:V { x:1.0 } })
+    m.points.push(Vertex { p:V { y:1.0 } })
+    mesh_face(mut m,0,1,2,SOLID)
+    let data = obj(m)?
+    assert data == "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+    for p in mut m.points { p.n = V { z:4.0 } }
+    let with_normals = obj(m)?
+    assert with_normals == "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nvn 0 0 1\nvn 0 0 1\nf 1//1 2//2 3//3\n"
+    m.faces.items.set(0,Face { a:5,b:1,c:2,kind:SOLID })
+    assert obj_rejected(m)
+    m.faces.items.set(0,Face { a:0,b:1,c:2,kind:SOLID })
+    m.points.items.set(1,Vertex { p:V { x:std.f32.NAN } })
+    assert obj_rejected(m)
+}
+test "incomplete shot packet rejected" {
+    let d: Vec<u8> = b"PBP1"
+    let rejected = try { let shot = decode_shot(d)?
+        shot.mesh.faces.len() == 0 } catch { std.Malformed { .. } => true }
+    assert rejected
+}
+
+@derive(Copy)
+struct BandPattern {}
+impl Shader for BandPattern {
+    fn shade(scene:BandPattern,x:u64,y:u64,size:u64,s:Samples) -> V {
+        if y==192 || y==383 || x%79==0 { return vec(at(s,0),at(s,1),0.7) }
+        splat(0.09)
+    }
+}
+test "band boundaries, rescue sampling and last row agree with full-frame integration" {
+    provide {std.tasks.PoolTasks} {
+        for n in [193u64,385u64] {
+            for spp in [4u32,13u32] {
+                let opt=RenderOptions {size:n,spp,workers:4,tolerance:0.28}
+                let f=integrate(BandPattern {},opt)?
+                let a=ppm(f,n,n)?
+                let b=integrate_ppm(BandPattern {},opt)?
+                assert f.samples==b.samples && a.len()==b.data.len()
+                for i in 0u64..a.len() {assert a.view_of()[i]==b.data.view_of()[i]}
+            }
+        }
+    }
+}

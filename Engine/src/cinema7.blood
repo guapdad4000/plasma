@@ -1,0 +1,84 @@
+namespace plasma
+
+// A separate film back for the offline path. The frame centre, vertical
+// field and key rotation come from the same authored shot as the viewport.
+@derive(Copy)
+struct Lens7 {center:V,distance:f32,radius:f32,focus:f32,aspect:f32}
+struct Cinema7 {scene:Studio4,rest:Vec<V>,boxes:Vec<Softbox>,lens:Lens7,ground:f32,pixel_span:f32}
+
+fn light_rig7(center:V,b:Basis,size:f32) -> Vec<Softbox> fails {std.Malformed} {
+    // Set the tilt in camera space. A world-space up vector would rotate
+    // the long edge of the strip as the director swings the key.
+    let lights:Vec<Softbox> = []
+    let .Some(key)=softbox(vec(-1.65,1.71,2.07),V {},vec(1.0,0.813,0.654),1.76,2.26,17.5,0.56,-0.29)
+        else {fail std.Malformed {at:1}}
+    let .Some(rim)=softbox(vec(1.64,1.02,-1.75),V {},vec(0.38,0.772,1.0),0.72,2.64,11.4,0.68,0.18)
+        else {fail std.Malformed {at:2}}
+    let .Some(top)=softbox(vec(-0.33,2.23,-1.03),V {},vec(1.0,0.581,0.298),2.18,0.78,6.7,0.60,0.24)
+        else {fail std.Malformed {at:3}}
+    lights.push(move key)
+    lights.push(move rim)
+    lights.push(move top)
+    for lamp in mut lights {
+        lamp.p=add(center,scale(basis_mul(b,lamp.p),size))
+        lamp.axis=basis_mul(b,lamp.axis)
+        lamp.up=basis_mul(b,lamp.up)
+        lamp.normal=basis_mul(b,lamp.normal)
+        lamp.width*=size
+        lamp.height*=size
+        lamp.power*=sq(size)
+    }
+    lights
+}
+fn cinema7(w:World4,opt:RenderOptions,width:u64,aperture:f32,focus:f32) -> Encoded
+    needs {std.tasks.Tasks} fails {std.Malformed} {
+    if opt.size==0 || opt.size>8192 || width==0 || width>8192 ||
+        !(aperture>=0.0 && aperture<=100.0 && focus.is_finite()) {fail std.Malformed {at:1}}
+    let scene=studio4_for_trace(w,opt)?
+    let bound=bounds(scene.m)
+    let distance=hi(1.35,scene.span*3.22)
+    if !(distance-focus>0.001 && distance.is_finite()) {fail std.Malformed {at:2}}
+    let lens=Lens7 {center:w.center,distance,radius:aperture*0.001*scene.span*distance,
+                    focus,aspect:width.to_f32()/opt.size.to_f32()}
+    // Keep the pattern coordinates attached to the bind pose. The BVH
+    // permutes faces only, so a compact position stream is sufficient.
+    let rest:Vec<V> = Vec.with_capacity(scene.m.points.len())
+    for a in w.objects {
+        if !a.visible {continue}
+        if a.rest.len()==a.mesh.points.len() {
+            for p in a.rest {rest.push(p.p)}
+        } else {
+            for p in a.mesh.points {rest.push(p.p)}
+        }
+    }
+    let boxes=light_rig7(w.center,scene.light,hi(0.64,scene.span*0.52))?
+    let film=Cinema7 {scene:move scene,rest:move rest,boxes:move boxes,lens,ground:lo(bound.lo.z,0.0),
+                      pixel_span:2.35/(w.zoom*opt.size.to_f32())}
+    let settings=opt
+    settings.width=width
+    integrate_ppm(film,settings)?
+}
+
+// Jitter the entrance pupil uniformly in area, with a common focus target
+// for every ray from the same subpixel. Zero radius gives a pinhole.
+fn lens_ray7(lens:Lens7,b:Basis,x:f32,y:f32,s:Samples) -> Ray {
+    let theta=TAU*at(s,3)
+    let r=lens.radius*at(s,2).sqrt()
+    let origin=add(lens.center,basis_mul(b,vec(r*theta.cos(),r*theta.sin(),lens.distance)))
+    let mag=1.0-lens.focus/lens.distance
+    let target=add(lens.center,basis_mul(b,vec(x*mag,y*mag,lens.focus)))
+    Ray {o:origin,d:unit(sub(target,origin))}
+}
+impl Shader for Cinema7 {
+    fn shade(film:Cinema7,i:u64,j:u64,size:u64,s:Samples) -> V {
+        let x=(i.to_f32()+at(s,0))/size.to_f32()-0.5*film.lens.aspect
+        let y=0.5-(j.to_f32()+at(s,1))/size.to_f32()
+        let ray=lens_ray7(film.lens,film.scene.axes,x*film.scene.span,y*film.scene.span,s)
+        let hit=trace(film.scene.m,ray,VISIBLE,1.0e15,false)
+        let c=if hit.id<0 {cyclorama7(film,ray,x,y,s)} else {expose7(film,ray,hit,s)}
+        let vignette=1.0-0.41*ease(0.04,0.70,sq(x/film.lens.aspect)+y*y)
+        let color=scale(c,vignette)
+        // Lift the stock's toe slightly to hold detail in the jacket.
+        add(color,vec(0.0015,0.0011,0.0016))
+    }
+}

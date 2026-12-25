@@ -1,0 +1,3004 @@
+namespace plasma
+
+// Act 3 (frames 1091..1598, 36.367s..53.267s) — Studio-Grade 100% Real 3D Pure-Blood Overhaul.
+// Every shot uses Plasma's real 3D raytracer, real 3D Guapagatchi (84k-vtx Flight.pflight rig with
+// articulated 3D glasses, 3D arms & legs), real 3D full-detail Anime Guap & Giant Guap, real 3D
+// arched sunlit California grass blades, real 3D faceted jagged basalt debris swarms, real 3D
+// spinning iridescent rainbow CDs, real 3D directional shadows, hemisphere AO, shallow DOF bokeh,
+// volumetric prismatic rainbow energy beams & rings, and linear-HDR optical bloom!
+
+// Local material IDs for Act 3 3D world geometry
+const A3_TERRAIN: u32 = 0
+const A3_GRASS: u32 = 1
+const A3_OAK_BARK: u32 = 2
+const A3_OAK_LEAF: u32 = 3
+const A3_KITE_RED: u32 = 4
+const A3_KITE_SPAR: u32 = 5
+const A3_ROCK_DARK: u32 = 6
+const A3_SIL_DARK: u32 = 7
+const A3_BUBBLE: u32 = 8
+
+// Face kinds for Act 3 3D BVH dispatch
+const A3_KIND_WORLD: u32 = 3
+const A3_KIND_CHAR: u32 = 4
+const A3_KIND_GUAPA: u32 = 5
+const A3_KIND_CD: u32 = 6
+const A3_KIND_GIANT: u32 = 7
+const A3_KIND_SIL: u32 = 8
+
+// Sky modes for Act 3 3D shots
+const A3_SKY_OVERCAST: u32 = 0
+const A3_SKY_BEAM: u32 = 1
+const A3_SKY_SUNBURST: u32 = 2
+
+// =============================================================================
+// Shared Pure-Blood Math, Noise, Color & 2D/3D Helper Primitives
+// =============================================================================
+
+priv fn a3_over(dst: V, src: V, a: f32) -> V {
+    mix(dst, src, sat(a))
+}
+
+priv fn a3_rot2(x: f32, y: f32, ang: f32) -> (f32, f32) {
+    let c = ang.cos()
+    let s = ang.sin()
+    (x * c - y * s, x * s + y * c)
+}
+
+priv fn a3_onb(n: V) -> (V, V) {
+    let t = perp(n)
+    (t, unit(cross(n, t)))
+}
+
+priv fn a3_cosine(n: V, u1: f32, u2: f32) -> V {
+    let r = u1.sqrt()
+    let phi = TAU * u2
+    let (t, b) = a3_onb(n)
+    unit(add(add(scale(t, r * phi.cos()), scale(b, r * phi.sin())), scale(n, hi(0.0, 1.0 - u1).sqrt())))
+}
+
+priv fn a3_sd_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax
+    let pay = py - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let h = sat((pax * bax + pay * bay) / hi(1.0e-7, bax * bax + bay * bay))
+    let dx = pax - bax * h
+    let dy = pay - bay * h
+    (dx * dx + dy * dy).sqrt()
+}
+
+priv fn a3_sd_rbox(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = absf(px) - (hx - r)
+    let qy = absf(py) - (hy - r)
+    let ox = hi(qx, 0.0)
+    let oy = hi(qy, 0.0)
+    (ox * ox + oy * oy).sqrt() + lo(hi(qx, qy), 0.0) - r
+}
+
+priv fn a3_sd_tri(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    let e0x = bx - ax; let e0y = by - ay
+    let e1x = cx - bx; let e1y = cy - by
+    let e2x = ax - cx; let e2y = ay - cy
+    let v0x = px - ax; let v0y = py - ay
+    let v1x = px - bx; let v1y = py - by
+    let v2x = px - cx; let v2y = py - cy
+    let t0 = sat((v0x * e0x + v0y * e0y) / hi(1.0e-7, e0x * e0x + e0y * e0y))
+    let t1 = sat((v1x * e1x + v1y * e1y) / hi(1.0e-7, e1x * e1x + e1y * e1y))
+    let t2 = sat((v2x * e2x + v2y * e2y) / hi(1.0e-7, e2x * e2x + e2y * e2y))
+    let pq0x = v0x - e0x * t0; let pq0y = v0y - e0y * t0
+    let pq1x = v1x - e1x * t1; let pq1y = v1y - e1y * t1
+    let pq2x = v2x - e2x * t2; let pq2y = v2y - e2y * t2
+    let d2 = lo(pq0x * pq0x + pq0y * pq0y, lo(pq1x * pq1x + pq1y * pq1y, pq2x * pq2x + pq2y * pq2y))
+    let sg = if (e0x * e2y - e0y * e2x) >= 0.0 { 1.0f32 } else { -1.0f32 }
+    let c0 = sg * (v0x * e0y - v0y * e0x)
+    let c1 = sg * (v1x * e1y - v1y * e1x)
+    let c2 = sg * (v2x * e2y - v2y * e2x)
+    let inside = lo(c0, lo(c1, c2))
+    let dist = d2.sqrt()
+    if inside >= 0.0 { -dist } else { dist }
+}
+
+priv fn a3_cov(d: f32, aa: f32) -> f32 {
+    smooth(aa, -aa, d)
+}
+
+priv fn a3_rainbow(phase: f32) -> V {
+    let a = phase * TAU
+    vec(
+        sat(0.54 + 0.52 * (a + 0.0).cos()),
+        sat(0.54 + 0.52 * (a + 2.0944).cos()),
+        sat(0.54 + 0.52 * (a + 4.1888).cos())
+    )
+}
+
+priv fn a3_vtx(mut m: Mesh, p: V, n: V, local: V, mat_id: u32, ay: f32, az: f32) -> u32 {
+    put(mut m, Vertex { p, n, local, attr: vec(mat_id.to_f32(), ay, az) })
+}
+
+// =============================================================================
+// Volumetric NeuralClouds Anime Sky (Real HashDensityNet + ScatterNet .pnc!)
+// =============================================================================
+
+priv fn a3_sky_volumetric(d: V, mode: u32, t: f32) -> V {
+    let col = intro_sky_eval(d, INTRO_SKY_LILAC_OVERCAST, t)
+    if mode == A3_SKY_BEAM {
+        col = add(scale(col, 0.84), vec(0.06, 0.05, 0.09))
+    } else if mode == A3_SKY_SUNBURST {
+        let warm = smooth(-0.15, 0.72, d.x) * ease(0.45, -0.05, d.y)
+        col = add(scale(col, 0.90), scale(vec(0.18, 0.15, 0.08), warm))
+    }
+    col
+}
+
+priv fn a3_scene_sky(scene: Act3WorldShot, d: V) -> V {
+    if scene.nc_dome.w > 0 {
+        let dn = unit(d)
+        let c = intro_nc_sample_sky_dome(scene.nc_dome, dn)
+        // C-infinity smooth 3D-directional atmospheric cloud haze (ZERO clamp, ZERO absf mirror, ZERO 1/y horizon streaks!)
+        let horiz_w = ease(0.20, 0.02, dn.y)
+        let f1 = intro_fbm(vec(dn.x * 2.4 + scene.t * 0.015, dn.y * 3.4, dn.z * 2.4), 3)
+        let f2 = intro_fbm(vec(dn.x * 5.2 - scene.t * 0.02, dn.y * 6.0 + 1.7, dn.z * 5.2), 2)
+        let puff = smooth(-0.22, 0.36, f1 * 0.72 + f2 * 0.28)
+        let elev_g = sat((dn.y + 0.25) * 1.4)
+        if scene.sky_mode == A3_SKY_BEAM {
+            // Dramatic NeuralClouds STORM thunderheads melting cleanly into brooding silver-lilac storm haze!
+            let s_col = add(mul(c, vec(1.12, 1.08, 1.18)), vec(0.16, 0.14, 0.18))
+            let s_haze = mix(vec(0.68, 0.65, 0.74), vec(0.92, 0.89, 0.96), puff * 0.72 + 0.16 * elev_g)
+            return mix(s_col, s_haze, horiz_w)
+        }
+        if scene.sky_mode == A3_SKY_SUNBURST {
+            // Luminous NeuralClouds GOLDEN cumulus cathedrals melting smoothly into warm golden sunlit mist!
+            let warm = smooth(-0.15, 0.72, dn.x) * ease(0.45, -0.05, hi(0.0, dn.y))
+            let g_col = add(mul(c, vec(1.04, 1.01, 1.00)), scale(vec(0.16, 0.13, 0.06), warm))
+            let g_haze = add(mix(vec(0.84, 0.78, 0.74), vec(1.04, 0.97, 0.86), puff * 0.68 + 0.18 * elev_g), scale(vec(0.16, 0.13, 0.06), warm))
+            return mix(g_col, g_haze, horiz_w)
+        }
+        // Signature Handsome Helpdesk overcast California silver-lilac NeuralClouds cumulus + silky overcast haze!
+        let o_col = mul(c, vec(1.02, 1.00, 1.05))
+        let o_haze = mix(vec(0.76, 0.75, 0.82), vec(0.96, 0.95, 0.99), puff * 0.74 + 0.14 * elev_g)
+        return mix(o_col, o_haze, horiz_w)
+    }
+    a3_sky_volumetric(d, scene.sky_mode, scene.t)
+}
+
+// =============================================================================
+// REAL 3D California Golden Grass, Rolling Hills, Oaks, Basalt Rocks & Props!
+// =============================================================================
+
+priv fn a3_hill_y_opt(x: f32, z: f32, slope_x: f32, far_open: bool) -> f32 {
+    let near_s = slope_x * x + 0.015 * z
+    let u_wave = 0.028 * (x * 0.62 + z * 0.41).sin() + 0.015 * (x * 1.25 - z * 0.82).cos()
+    let back = hi(0.0, -z - 3.5)
+    if far_open {
+        // Clean single ridge dropping steeply behind crest into low valley (no distracting far right hills!)
+        let drop = -6.2 * smooth(0.0, 18.0, back)
+        let gentle_far = 1.15 * smooth(14.0, 58.0, back) * (0.5 + 0.5 * (x * 0.06 - z * 0.04 + 1.0).sin())
+        return near_s * (1.0 - 0.55 * smooth(0.0, 14.0, back)) + u_wave * (1.0 - 0.65 * smooth(0.0, 12.0, back)) + drop + gentle_far
+    }
+    let drop = -1.65 * smooth(0.0, 22.0, back)
+    let roll1 = 1.95 * smooth(4.0, 26.0, back) * (0.5 + 0.5 * (x * 0.095 + z * 0.065 + 0.6).sin())
+    let roll2 = 3.25 * smooth(20.0, 62.0, back) * (0.5 + 0.5 * (x * 0.048 - z * 0.042 + 1.5).cos())
+    let side_rise = 0.18 * smooth(4.0, 28.0, back) * hi(0.0, absf(x) - 6.0)
+    near_s * (1.0 - 0.68 * smooth(0.0, 16.0, back)) + u_wave * (1.0 - 0.65 * smooth(0.0, 14.0, back))
+        + drop + roll1 + roll2 + side_rise
+}
+
+priv fn a3_hill_y(x: f32, z: f32, slope_x: f32) -> f32 {
+    a3_hill_y_opt(x, z, slope_x, false)
+}
+
+priv fn a3_hill_n(x: f32, z: f32, slope_x: f32, far_open: bool) -> V {
+    let e = 0.10f32
+    let hx = a3_hill_y_opt(x + e, z, slope_x, far_open) - a3_hill_y_opt(x - e, z, slope_x, far_open)
+    let hz = a3_hill_y_opt(x, z + e, slope_x, far_open) - a3_hill_y_opt(x, z - e, slope_x, far_open)
+    unit(vec(-hx, 2.0 * e, -hz))
+}
+
+// Organic multi-leaf serrated 3D California Live Oak foliage spray (replaces bubbly green spheres!)
+priv fn a3_oak_leaf_spray(mut m: Mesh, center: V, rad_sc: f32, count: u32, mut rng: Stream) {
+    for _ in 0u32..count {
+        let th = rng.next() * TAU
+        let ph = (rng.next() - 0.45) * 1.4
+        let dist = rad_sc * (0.12 + 0.88 * rng.next().pow(0.6))
+        let p = add(center, vec(th.cos() * ph.cos() * dist, ph.sin() * dist * 0.78, th.sin() * ph.cos() * dist * 0.85))
+        let l_len = rad_sc * mixf(0.32, 0.62, rng.next())
+        let l_wid = l_len * mixf(0.42, 0.62, rng.next())
+        let r_b = euler(rng.next() * 1.8 - 0.9, rng.next() * TAU, rng.next() * 1.6 - 0.8)
+        let tip = intro_xform(p, r_b, vec(0.0, 0.0, l_len))
+        let base_l = intro_xform(p, r_b, vec(-l_wid * 0.55, 0.03 * l_len, l_len * 0.34))
+        let base_r = intro_xform(p, r_b, vec( l_wid * 0.55, 0.03 * l_len, l_len * 0.34))
+        let mid_l = intro_xform(p, r_b, vec(-l_wid * 0.42, -0.02 * l_len, l_len * 0.70))
+        let mid_r = intro_xform(p, r_b, vec( l_wid * 0.42, -0.02 * l_len, l_len * 0.70))
+        let n = unit(basis_mul(r_b, vec(0.0, 1.0, 0.15)))
+        let sh = 0.52 + 0.62 * rng.next()
+        let v0 = a3_vtx(mut m, p, n, p, A3_OAK_LEAF, sh, 0.0)
+        let v1 = a3_vtx(mut m, base_l, n, base_l, A3_OAK_LEAF, sh * 1.06, 0.0)
+        let v2 = a3_vtx(mut m, mid_l, n, mid_l, A3_OAK_LEAF, sh * 1.12, 0.0)
+        let v3 = a3_vtx(mut m, tip, n, tip, A3_OAK_LEAF, sh * 1.18, 0.0)
+        let v4 = a3_vtx(mut m, mid_r, n, mid_r, A3_OAK_LEAF, sh * 0.96, 0.0)
+        let v5 = a3_vtx(mut m, base_r, n, base_r, A3_OAK_LEAF, sh * 0.92, 0.0)
+        mesh_face(mut m, v0, v1, v5, A3_KIND_WORLD)
+        quad(mut m, v1, v2, v4, v5, A3_KIND_WORLD)
+        mesh_face(mut m, v2, v3, v4, A3_KIND_WORLD)
+    }
+}
+
+// Organic gnarled tapered 3D oak trunk/branch with natural bark ridges & pointed twig tip (NO blunt ends!)
+priv fn a3_tapered_branch(mut m: Mesh, p0: V, p1: V, p2: V, p3: V, r0: f32, r1: f32,
+                          steps: u32, segs: u32, gnarl: f32) {
+    let start = m.points.len().to_u32()
+    let prev_n = vec(0.0, 0.0, 1.0)
+    for k in 0u32..(steps + 1) {
+        let t = k.to_f32() / steps.to_f32()
+        let om = 1.0 - t; let om2 = om * om; let t2 = t * t
+        let pt = add(add(scale(p0, om2 * om), scale(p1, 3.0 * t * om2)),
+                     add(scale(p2, 3.0 * om * t2), scale(p3, t2 * t)))
+        let tang = unit(add(add(scale(sub(p1, p0), 3.0 * om2), scale(sub(p2, p1), 6.0 * om * t)),
+                            scale(sub(p3, p2), 3.0 * t2)))
+        let side = cross(tang, prev_n)
+        if dot(side, side) < 1.0e-5 { side = perp(tang) }
+        side = unit(side)
+        let up = unit(cross(side, tang))
+        prev_n = up
+        let rr = mixf(r0, r1, t.pow(0.82))
+        for i in 0u32..segs {
+            let ang = TAU * i.to_f32() / segs.to_f32()
+            let n = add(scale(side, ang.cos()), scale(up, ang.sin()))
+            let bump = 1.0 + gnarl * noise(vec(pt.x * 4.5 + ang.cos(), pt.y * 5.2, pt.z * 4.5 + ang.sin()))
+            let wp = add(pt, scale(n, rr * bump))
+            let _ = a3_vtx(mut m, wp, n, wp, A3_OAK_BARK, t, 0.0)
+        }
+    }
+    for k in 0u32..steps {
+        let row0 = start + k * segs; let row1 = start + (k + 1) * segs
+        for i in 0u32..segs {
+            let j = (i + 1) % segs
+            quad(mut m, row0 + i, row0 + j, row1 + j, row1 + i, A3_KIND_WORLD)
+        }
+    }
+}
+
+// Lush solid-core + dense serrated-leaf California Live Oak crown (deep dark-olive anime contrast — exact diag_3CD_kite_fine.png!)
+priv fn a3_oak_crown_lush(mut m: Mesh, center: V, rad_sc: f32, leaf_count: u32, mut rng: Stream) {
+    // 1. Sculpted multi-lobe compact bumpy dark-olive foliage core blocking sky cleanly with rich inner shadow contrast!
+    for lobe in 0u32..6u32 {
+        let th = lobe.to_f32() * 1.047 + rng.next() * 0.45
+        let off = if lobe == 0 { V {} } else { vec(th.cos() * rad_sc * 0.36, (rng.next() - 0.35) * rad_sc * 0.30, th.sin() * rad_sc * 0.28) }
+        let lc = add(center, off)
+        let r0 = rad_sc * (if lobe == 0 { 0.56 } else { 0.34 + 0.14 * rng.next() })
+        let sd = rng.next() * 50.0
+        let slices = 8u32; let stacks = 6u32; let cols = slices + 1
+        let start = m.points.len().to_u32()
+        for j in 0u32..(stacks + 1) {
+            let v = j.to_f32() / stacks.to_f32()
+            let phi = (v - 0.5) * PI
+            let cp = phi.cos(); let sp = phi.sin()
+            for i in 0u32..cols {
+                let u = i.to_f32() / slices.to_f32()
+                let a = u * TAU
+                let d = vec(cp * a.cos(), sp, cp * a.sin())
+                let bump = 0.72 + 0.42 * noise(add(scale(d, 4.2), vec(sd, sd * 0.7, 2.1)))
+                let wp = add(lc, scale(d, r0 * bump))
+                // Rich deep forest-olive shadow belly -> warm sunlit olive top rim!
+                let sh = 0.22 + 0.62 * sat(0.45 + 0.55 * d.y) * (0.68 + 0.42 * bump)
+                let _ = a3_vtx(mut m, wp, d, wp, A3_OAK_LEAF, sh, 0.0)
+            }
+        }
+        for j in 0u32..stacks {
+            for i in 0u32..slices {
+                let ia = start + j * cols + i
+                quad(mut m, ia, ia + 1, ia + cols + 1, ia + cols, A3_KIND_WORLD)
+            }
+        }
+    }
+    // 2. Dense crisp serrated oak leaf clusters carpeting outer silhouette & sunlit crowns (backlit cel anime foliage!)
+    a3_oak_leaf_spray(mut m, center, rad_sc * 1.02, (leaf_count * 4) / 3, mut rng)
+}
+
+priv fn a3_build_hill_terrain(mut m: Mesh, slope_x: f32, z_near: f32, z_far: f32, add_oaks: bool, far_open: bool) {
+    let nx = 64u32
+    let nz = 64u32
+    let cols = nx + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..(nz + 1) {
+        let vz = j.to_f32() / nz.to_f32()
+        let z = mixf(z_near, z_far, 0.14 * vz + 0.86 * vz * vz)
+        let span = 8.5 + hi(0.0, z_near - z) * 1.10
+        for i in 0u32..cols {
+            let ux = i.to_f32() / nx.to_f32() * 2.0 - 1.0
+            let x = ux * span
+            let y = a3_hill_y_opt(x, z, slope_x, far_open)
+            let n = a3_hill_n(x, z, slope_x, far_open)
+            let _ = a3_vtx(mut m, vec(x, y, z), n, vec(x, y, z), A3_TERRAIN, 0.0, 0.0)
+        }
+    }
+    for j in 0u32..nz {
+        for i in 0u32..nx {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, A3_KIND_WORLD)
+        }
+    }
+    if add_oaks {
+        let rng = Stream { state: 0x5c21f913 }
+        let oaks: [[f32; 3]; 14] = [
+            [-24.0, -34.0, 1.55], [-16.0, -38.0, 1.25], [-8.0, -44.0, 1.15], [4.0, -48.0, 1.20],
+            [14.0, -42.0, 1.45], [22.0, -36.0, 1.65], [30.0, -45.0, 1.85], [-30.0, -46.0, 1.80],
+            [18.0, -28.0, 1.05], [26.0, -30.0, 1.35], [-12.0, -30.0, 0.95], [8.0, -36.0, 0.95],
+            [-20.0, -48.0, 1.50], [24.0, -52.0, 1.75]
+        ]
+        for ok in oaks {
+            let ox = ok[0]; let oz = ok[1]; let r = ok[2]
+            let oy = a3_hill_y_opt(ox, oz, slope_x, far_open)
+            intro_cyl(mut m, vec(ox, oy - 0.2, oz), vec(ox, oy + r * 0.45, oz), r * 0.14, r * 0.09, 6, A3_OAK_BARK, 0.0)
+            a3_oak_leaf_spray(mut m, vec(ox, oy + r * 0.72, oz), r * 1.15, 22, mut rng)
+        }
+    }
+}
+
+// 5-vertex arched 2-segment 3D sunlit California golden grass blade (exact field_desk.blood craft!)
+priv fn a3_grass_blade(mut m: Mesh, base: V, h: f32, w: f32, yaw: f32, bend: f32, shade: f32) {
+    let cx = yaw.cos(); let sx = yaw.sin()
+    let side = vec(-sx * w * 0.5, 0.0, cx * w * 0.5)
+    let dir = vec(cx, 0.0, sx)
+    let p0l = sub(base, side); let p0r = add(base, side)
+    let mid = add(add(base, vec(0.0, h * 0.56, 0.0)), scale(dir, h * bend * 0.44))
+    let p1l = sub(mid, scale(side, 0.54)); let p1r = add(mid, scale(side, 0.54))
+    let tip = add(add(base, vec(0.0, h * 0.90, 0.0)), scale(dir, h * bend * 1.15))
+    let n = unit(vec(-sx * 0.20, 0.95, cx * 0.20))
+    let a = a3_vtx(mut m, p0l, n, vec(0.0, 0.0, shade), A3_GRASS, shade, 0.0)
+    let b = a3_vtx(mut m, p0r, n, vec(1.0, 0.0, shade), A3_GRASS, shade, 0.0)
+    let c = a3_vtx(mut m, p1r, n, vec(1.0, 0.55, shade), A3_GRASS, shade, 0.0)
+    let d = a3_vtx(mut m, p1l, n, vec(0.0, 0.55, shade), A3_GRASS, shade, 0.0)
+    let e = a3_vtx(mut m, tip, n, vec(0.5, 1.0, shade), A3_GRASS, shade, 0.0)
+    quad(mut m, a, b, c, d, A3_KIND_WORLD)
+    mesh_face(mut m, d, c, e, A3_KIND_WORLD)
+}
+
+priv fn a3_build_grass_field(mut m: Mesh, slope_x: f32, x0: f32, x1: f32, z0: f32, z1: f32,
+                            count: u32, h_min: f32, h_max: f32, wind_dir: f32, t: f32, seed: u32) {
+    let rng = Stream { state: seed ^ 0x714a9c3d }
+    for _ in 0u32..count {
+        let u = rng.next()
+        // Concentrate denser lush blades closer to camera!
+        let tz = u * u
+        let z = mixf(z1, z0, tz)
+        let spread = 1.0 + hi(0.0, z1 - z) * 0.16
+        let x = mixf(x0 * spread, x1 * spread, rng.next())
+        let y = a3_hill_y(x, z, slope_x) - 0.015
+        let h = mixf(h_min, h_max, rng.next()) * (0.90 + 0.25 * sat((z - z0) / hi(1.0, z1 - z0)))
+        let bw = mixf(0.0085, 0.0165, rng.next())
+        let gust = 0.5 + 0.5 * (x * 0.72 + z * 0.38 - t * 2.5 * wind_dir).sin()
+        let base_yaw = if wind_dir >= 0.0 { 0.15f32 } else { PI - 0.15 }
+        let yaw = base_yaw + (rng.next() - 0.5) * 0.95
+        let bend = mixf(0.45, 0.98, rng.next()) * (0.76 + 0.48 * gust)
+        let shade = 0.78 + 0.44 * rng.next()
+        a3_grass_blade(mut m, vec(x, y, z), h, bw, yaw, bend, shade)
+    }
+}
+
+// Flat-faceted jagged 3D volcanic basalt rock chunk (ported from eclipse.blood!)
+priv fn a3_rock(mut m: Mesh, center: V, rad_v: V, rot_b: Basis, seed: f32) {
+    let slices = 8u32
+    let stacks = 5u32
+    let cols = slices + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..(stacks + 1) {
+        let v = j.to_f32() / stacks.to_f32()
+        let phi = (v - 0.5) * PI
+        let cp = phi.cos(); let sp = phi.sin()
+        for i in 0u32..cols {
+            let u = i.to_f32() / slices.to_f32()
+            let th = u * TAU
+            let dir = vec(cp * th.cos(), sp, cp * th.sin())
+            let jagged = 0.68 + 0.46 * noise(add(scale(dir, 2.3), vec(seed, seed * 1.7, seed * 0.6)))
+                + 0.18 * noise(add(scale(dir, 5.2), vec(seed * 2.1, 1.3, 4.7)))
+            let loc = vec(dir.x * rad_v.x * jagged, dir.y * rad_v.y * jagged, dir.z * rad_v.z * jagged)
+            let wp = add(center, basis_mul(rot_b, loc))
+            let wn = unit(basis_mul(rot_b, dir))
+            let _ = a3_vtx(mut m, wp, wn, loc, A3_ROCK_DARK, seed, 0.0)
+        }
+    }
+    for j in 0u32..stacks {
+        for i in 0u32..slices {
+            let ia = start + j * cols + i
+            let ib = ia + 1
+            let ic = ia + cols + 1
+            let id = ia + cols
+            let p0 = m.points[ia.to_u64()].p
+            let p1 = m.points[ib.to_u64()].p
+            let p2 = m.points[ic.to_u64()].p
+            let p3 = m.points[id.to_u64()].p
+            let fn_v = cross(sub(p1, p0), sub(p2, p0))
+            if dot(fn_v, fn_v) > 1.0e-12 {
+                let n = unit(fn_v)
+                let a = a3_vtx(mut m, p0, n, m.points[ia.to_u64()].local, A3_ROCK_DARK, seed, 0.0)
+                let b = a3_vtx(mut m, p1, n, m.points[ib.to_u64()].local, A3_ROCK_DARK, seed, 0.0)
+                let c = a3_vtx(mut m, p2, n, m.points[ic.to_u64()].local, A3_ROCK_DARK, seed, 0.0)
+                let d = a3_vtx(mut m, p3, n, m.points[id.to_u64()].local, A3_ROCK_DARK, seed, 0.0)
+                quad(mut m, a, b, c, d, A3_KIND_WORLD)
+            }
+        }
+    }
+}
+
+// 340 Real 3D Jagged Basalt Rocks & Dense Dark Soot-Boulder Cloud (3x denser opaque core + flying debris!)
+priv fn a3_build_basalt_swarm(mut m: Mesh, center: V, rx: f32, ry: f32, rz: f32, blast_u: f32, rock_scale: f32, t: f32) {
+    let rng = Stream { state: 0x8d3f21a7 }
+    for k in 0u32..340u32 {
+        let ang = rng.next() * TAU
+        let elev = (rng.next() * 2.0 - 1.0)
+        // First 110 boulders pack tightly into a massive opaque brooding core; 110..230 mid-ring boulders; 230..340 outer soot chips!
+        let is_core = k < 110
+        let is_chip = k >= 230
+        let radial = if is_core { rng.next().pow(0.85) * 0.72 } else if is_chip { 0.45 + 0.78 * rng.next() } else { rng.next().pow(0.55) }
+        let ca = ang.cos(); let sa = ang.sin()
+        let ce = hi(0.0, 1.0 - elev * elev).sqrt()
+        let dir = unit(vec(ca * ce, elev * 0.72, sa * ce))
+        let ox = dir.x * rx * radial
+        let oy = dir.y * ry * radial + (1.0 - radial) * ry * 0.22
+        let oz = dir.z * rz * radial
+        let seed = rng.next() * 90.0
+        let hover = vec((t * 1.1 + seed).sin() * 0.045, (t * 1.5 + seed * 1.3).cos() * 0.035, 0.0)
+        // Blast holds dense intact cloud early (blast_u < 0.14), then violently shatters radially outward!
+        let bu_eff = smooth(0.08, 1.0, blast_u)
+        let b_spd = (if is_core { 1.6 } else { 2.4 }) + 5.2 * rng.next()
+        let b_dist = (bu_eff * bu_eff * 0.80 + bu_eff * 0.32) * b_spd
+        let blast_off = vec(dir.x * b_dist * 1.42, (dir.y + 0.24) * b_dist * 0.94, dir.z * b_dist * 0.72)
+        let pos = add(center, add(add(vec(ox, oy, oz), hover), blast_off))
+        let base_r = if is_core {
+            mixf(0.24, 0.48, rng.next())
+        } else if is_chip {
+            mixf(0.030, 0.095, rng.next())
+        } else {
+            mixf(0.11, 0.34, (1.0 - radial * 0.45) * rng.next().pow(0.75))
+        }
+        let sc = base_r * rock_scale * (1.0 - bu_eff * 0.38)
+        if sc < 0.015 { continue }
+        let rv = vec(sc * (0.82 + 0.45 * rng.next()), sc * (0.64 + 0.42 * rng.next()), sc * (0.76 + 0.44 * rng.next()))
+        let rot_b = euler(seed + t * (0.35 + bu_eff * 2.5), seed * 1.3 - t * 0.5, seed * 0.8)
+        a3_rock(mut m, pos, rv, rot_b, seed)
+    }
+}
+
+// Appends full-detail Anime Guap with authentic CHIBI anime proportions (1.78x sculpted braided head, wide boxy suit + ThreadFit XPBD cloth!)
+priv fn a3_append_chibi_guap(mut dst: Mesh, assets: IntroAssets, pose: Pose, pos: V,
+                             yaw_deg: f32, pitch_deg: f32, roll_deg: f32, sc: f32, wind_zup: V, t: f32) {
+    let posed = intro_pose_model(assets.guap_full, pose)
+    intro_threadfit_sim_suit(mut posed, assets.guap_full, pose, wind_zup, V {}, t, INTRO_TF_WOOL)
+    intro_threadfit_sim_tie(mut posed, assets.guap_full, pose, wind_zup, V {}, t)
+    let neck_z = 1.48f32
+    for i in 0u64..posed.points.len() {
+        let v = posed.points[i]
+        let p = v.p
+        // Enlarge ONLY head/neck/hair ~1.78x around neck pivot (NEVER distort raised kite-gripping arm!)
+        let km = (v.attr.z + 0.5).to_i32()
+        let is_head_v = absf(p.x) < 0.20 || km == HAIR || km == EYE || km == IRIS || km == GLINT || km == LIP
+        if is_head_v && p.z > neck_z - 0.06 {
+            let hw = smooth(neck_z - 0.06, neck_z + 0.06, p.z)
+            let h_sc = mixf(1.0, 1.78, hw)
+            p.x *= h_sc
+            p.y = -0.02 + (p.y + 0.02) * h_sc
+            p.z = neck_z + (p.z - neck_z) * h_sc
+        } else if p.z > 0.72 {
+            // Subtle boxy 90s chibi suit broadening
+            p.x *= 1.15
+        }
+        v.p = p
+        posed.points.items.set(i, v)
+    }
+    intro_append_zup_mesh(mut dst, posed, pos, yaw_deg, pitch_deg, roll_deg, sc, V {}, A3_KIND_CHAR, false)
+}
+
+// =============================================================================
+// REAL 3D Articulated Guapagatchi (84,441-vtx Flight.pflight Mesh + 3D Arms!)
+// =============================================================================
+
+priv fn a3_append_guapagatchi_3d(mut dst: Mesh, assets: IntroAssets, pos: V,
+                                 yaw_deg: f32, pitch_deg: f32, roll_deg: f32, target_h: f32,
+                                 straighten_head: bool, glasses_lift: f32, hide_l_arm: bool,
+                                 relax_r_arm: bool, faceplant_u: f32, wiggle_rad: f32) {
+    let src = assets.guapagatchi.mesh
+    let piv = assets.guapagatchi.pivot
+    let h = assets.guapagatchi.height
+    let sc = target_h / h
+    let rot_w = euler(rad(pitch_deg), rad(yaw_deg), rad(roll_deg))
+    let head_unyaw = rad(-34.0)
+    let c_hy = head_unyaw.cos(); let s_hy = head_unyaw.sin()
+    let base = dst.points.len().to_u32()
+
+    for v in src.points {
+        // Normalized Z-up local coordinates relative to pivot (rx, ry in ~[-0.5..0.5], rz in [0..1])
+        let q = sub(v.p, piv)
+        let rx = q.x / h
+        let ry = q.y / h
+        let rz = q.z / h
+        let n = v.n
+        let k = (v.attr.z + 0.5).to_i32()
+        let hide_v = false
+
+        // 1. Optional straight-on head alignment + gentle roll leveling (for Shot 3B & 3H!)
+        if straighten_head && rz > 0.53 {
+            let hx = rx - 0.02
+            let hy = ry - 0.01
+            let blend = smooth(0.53, 0.59, rz)
+            let nx_r = hx * c_hy - hy * s_hy + 0.02
+            let ny_r = hx * s_hy + hy * c_hy + 0.01
+            let rl = rad(-4.5)
+            let cr = rl.cos(); let sr = rl.sin()
+            let lx = nx_r; let lz = rz - 0.60
+            let nx_rl = lx * cr - lz * sr
+            let nz_rl = lx * sr + lz * cr + 0.60
+            rx = mixf(rx, nx_rl, blend)
+            ry = mixf(ry, ny_r, blend)
+            rz = mixf(rz, nz_rl, blend)
+            let nnx = n.x * c_hy - n.y * s_hy
+            let nny = n.x * s_hy + n.y * c_hy
+            let nnx2 = nnx * cr - n.z * sr
+            let nnz2 = nnx * sr + n.z * cr
+            n = unit(vec(mixf(n.x, nnx2, blend), mixf(n.y, nny, blend), mixf(n.z, nnz2, blend)))
+        }
+
+        // 2. Position REAL 3D Glasses: centered cleanly OVER eyes when resting, lifting cleanly onto lower brow on push-up!
+        let is_glasses = (k == 4) || (k == 14) || (k == 12 && rz > 0.52)
+        if is_glasses && straighten_head {
+            let dz = mixf(-0.028, 0.095, glasses_lift)
+            let dy = -0.018 * glasses_lift
+            let tilt = rad(11.0 * glasses_lift)
+            let gy0 = ry + 0.18
+            let gz0 = rz - 0.74
+            let ry_t = gy0 * tilt.cos() - gz0 * tilt.sin() - 0.18 + dy
+            let rz_t = gy0 * tilt.sin() + gz0 * tilt.cos() + 0.74 + dz
+            ry = ry_t
+            rz = rz_t
+            let ny_t = n.y * tilt.cos() - n.z * tilt.sin()
+            let nz_t = n.y * tilt.sin() + n.z * tilt.cos()
+            n = unit(vec(n.x, ny_t, nz_t))
+        }
+
+        // 3. Hide resting left arm (viewer right) and/or outstretched surf right arm (viewer left) CLEANLY (never clip jawline skin absf(rx)<=0.24 && rz>=0.46!)
+        if hide_l_arm && rx > 0.165 && rz > 0.14 && rz < 0.585 && (k != 0 || rz < 0.46 || rx > 0.24) && !is_glasses {
+            hide_v = true
+        }
+        if relax_r_arm && rx < -0.162 && rz > 0.14 && rz < 0.595 && (k != 0 || rz < 0.46 || rx < -0.24) && !is_glasses {
+            hide_v = true
+        }
+
+        // 4. Upside-down comedic faceplant articulation (Shot 3E!): cute upright boxy torso + gentle vertical ^ ^ leg kick!
+        if faceplant_u > 0.01 {
+            // Gentle cute vertical V-kick strictly below jacket hem (rz < 0.22) — ZERO splayed frog legs, ZERO jacket warp!
+            if rz < 0.22 {
+                let leg_w = smooth(0.22, 0.13, rz)
+                let side_s = smooth(-0.075, 0.075, rx) * 2.0 - 1.0
+                let ang = side_s * (0.20 * faceplant_u) + wiggle_rad * (0.75 + 0.25 * side_s)
+                let lx = rx - side_s * 0.062
+                let lz = rz - 0.22
+                let rx2 = lx * ang.cos() - lz * ang.sin() + side_s * 0.062
+                let rz2 = lx * ang.sin() + lz * ang.cos() + 0.22
+                rx = mixf(rx, rx2, leg_w)
+                rz = mixf(rz, rz2, leg_w)
+                let nx2 = n.x * ang.cos() - n.z * ang.sin()
+                let nz2 = n.x * ang.sin() + n.z * ang.cos()
+                n = unit(vec(mixf(n.x, nx2, leg_w), n.y, mixf(n.z, nz2, leg_w)))
+            }
+            // Tuck both little chibi arms neatly down flat into the grass beside his buried cornrow crown!
+            if absf(rx) > 0.17 && rz > 0.26 && rz < 0.55 {
+                let arm_w = smooth(0.17, 0.27, absf(rx)) * smooth(0.55, 0.42, rz)
+                let side = if rx < 0.0 { -1.0f32 } else { 1.0f32 }
+                rx += side * 0.04 * arm_w * faceplant_u
+                rz += 0.22 * arm_w * faceplant_u
+            }
+        }
+
+        // Convert Z-up (-Y forward) to Y-up (+Z forward facing camera!)
+        let yup = if hide_v { vec(0.0, -99.0, 0.0) } else { vec(rx * h, rz * h, -ry * h) }
+        let nup = vec(n.x, n.z, -n.y)
+        let wp = add(pos, scale(basis_mul(rot_w, yup), sc))
+        let wn = unit(basis_mul(rot_w, nup))
+        let a_x = if k == 8 { v.attr.x } else { rx }
+        let a_y = if k == 0 { rz } else { v.attr.y }
+        dst.points.push(Vertex { p: wp, n: wn, local: v.local, attr: vec(a_x, a_y, v.attr.z) })
+    }
+    for f in src.faces {
+        if hide_l_arm || relax_r_arm {
+            if dst.points[(base + f.a).to_u64()].p.y < -50.0 ||
+               dst.points[(base + f.b).to_u64()].p.y < -50.0 ||
+               dst.points[(base + f.c).to_u64()].p.y < -50.0 {
+                continue
+            }
+        }
+        dst.faces.push(Face { a: base + f.a, b: base + f.b, c: base + f.c, kind: A3_KIND_GUAPA })
+    }
+}
+
+// Sculpted REAL 3D Articulated Pinstripe Sleeve, White Cuff & 5-Fingered Chibi Hand pushing Guapagatchi's 3D glasses up!
+priv fn a3_add_guapa_tube(mut m: Mesh, p0: V, p1: V, p2: V, p3: V, r0: f32, r1: f32,
+                          steps: u32, segs: u32, col: V, mat_k: f32) {
+    let start = m.points.len().to_u32()
+    let prev_n = vec(0.0, 0.0, 1.0)
+    for k in 0u32..(steps + 1) {
+        let t = k.to_f32() / steps.to_f32()
+        let om = 1.0 - t; let om2 = om * om; let t2 = t * t
+        let pt = add(add(scale(p0, om2 * om), scale(p1, 3.0 * t * om2)),
+                     add(scale(p2, 3.0 * om * t2), scale(p3, t2 * t)))
+        let tang = unit(add(add(scale(sub(p1, p0), 3.0 * om2), scale(sub(p2, p1), 6.0 * om * t)),
+                            scale(sub(p3, p2), 3.0 * t2)))
+        let side = cross(tang, prev_n)
+        if dot(side, side) < 1.0e-5 { side = perp(tang) }
+        side = unit(side)
+        let up = unit(cross(side, tang))
+        prev_n = up
+        // Crisp tailored anime sleeve cloth fold crease ripple (catches hard cel shadows in elbow bend!)
+        let fold = if mat_k > 7.5 && mat_k < 8.5 { 1.0 + 0.052 * (t * 18.0).sin() } else { 1.0 }
+        let rr = mixf(r0, r1, t) * fold
+        for i in 0u32..segs {
+            let ang = TAU * i.to_f32() / segs.to_f32()
+            let n = add(scale(side, ang.cos()), scale(up, ang.sin()))
+            let _ = put(mut m, Vertex {
+                p: add(pt, scale(n, rr)),
+                n,
+                local: col,
+                attr: vec(ang * 3.8, t, mat_k)
+            })
+        }
+    }
+    for k in 0u32..steps {
+        let row0 = start + k * segs; let row1 = start + (k + 1) * segs
+        for i in 0u32..segs {
+            let j = (i + 1) % segs
+            quad(mut m, row0 + i, row0 + j, row1 + j, row1 + i, A3_KIND_GUAPA)
+        }
+    }
+}
+
+priv fn a3_add_guapa_ball(mut m: Mesh, center: V, rad_v: V, rot_b: Basis, col: V, mat_k: f32) {
+    let slices = 16u32
+    let stacks = 12u32
+    let cols = slices + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..(stacks + 1) {
+        let v = j.to_f32() / stacks.to_f32()
+        let phi = (v - 0.5) * PI
+        let cp = phi.cos(); let sp = phi.sin()
+        for i in 0u32..cols {
+            let u = i.to_f32() / slices.to_f32()
+            let th = u * TAU
+            let loc = vec(cp * th.cos(), sp, cp * th.sin())
+            let wp = add(center, basis_mul(rot_b, mul(loc, rad_v)))
+            let wn = unit(basis_mul(rot_b, vec(loc.x / hi(0.001, rad_v.x), loc.y / hi(0.001, rad_v.y), loc.z / hi(0.001, rad_v.z))))
+            let _ = put(mut m, Vertex { p: wp, n: wn, local: col, attr: vec(th * 3.8, v, mat_k) })
+        }
+    }
+    for j in 0u32..stacks {
+        for i in 0u32..slices {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, A3_KIND_GUAPA)
+        }
+    }
+}
+
+priv fn a3_build_3d_relaxed_r_arm(mut m: Mesh, pos: V, target_h: f32, rot_w: Basis) {
+    // Clean natural downward-hanging tailored right pinstripe sleeve (replaces stage.p9's sideways surf arm in 3B & 3H!)
+    let s = target_h
+    let suit_c = vec(0.042, 0.040, 0.042)
+    let shirt_c = vec(0.76, 0.73, 0.69)
+    let skin_c = vec(0.25, 0.22, 0.22)
+    let shld = add(pos, scale(basis_mul(rot_w, vec(-0.125, 0.445, 0.005)), s))
+    let elbw = add(pos, scale(basis_mul(rot_w, vec(-0.185, 0.345, 0.015)), s))
+    let wrst = add(pos, scale(basis_mul(rot_w, vec(-0.195, 0.225, 0.032)), s))
+    let cuff0 = sub(wrst, scale(basis_mul(rot_w, vec(0.0, -0.004, 0.0)), s))
+    let cuff1 = add(wrst, scale(basis_mul(rot_w, vec(-0.001, -0.022, 0.004)), s))
+    let hand = add(pos, scale(basis_mul(rot_w, vec(-0.194, 0.168, 0.044)), s))
+    a3_add_guapa_ball(mut m, add(pos, scale(basis_mul(rot_w, vec(-0.142, 0.432, 0.004)), s)), vec(0.072 * s, 0.066 * s, 0.064 * s), rot_w, suit_c, 8.0)
+    a3_add_guapa_tube(mut m, shld, mix(shld, elbw, 0.55), elbw, wrst, 0.073 * s, 0.062 * s, 12, 12, suit_c, 8.0)
+    a3_add_guapa_tube(mut m, cuff0, mix(cuff0, cuff1, 0.35), mix(cuff0, cuff1, 0.70), cuff1, 0.056 * s, 0.054 * s, 3, 12, shirt_c, 10.0)
+    a3_add_guapa_ball(mut m, hand, vec(0.048 * s, 0.052 * s, 0.042 * s), rot_w, skin_c, 0.0)
+}
+
+priv fn a3_build_3d_push_arm(mut m: Mesh, pos: V, target_h: f32, arm_u: f32, glasses_lift: f32) {
+    // Continuous C1-smooth arm from relaxed downward rest (arm_u=0, zero 1-frame pop!) up onto the outer black glasses rim corner (arm_u=1, zero lens clip!)
+    let s = target_h
+    let u = sat(arm_u)
+    let suit_c = vec(0.042, 0.040, 0.042)
+    let shirt_c = vec(0.76, 0.73, 0.69)
+    let skin_c = vec(0.25, 0.22, 0.22)
+
+    let shld = add(pos, vec(mixf(0.125, 0.108, u) * s, 0.445 * s, 0.005 * s))
+    let arc_out = 0.045 * (u * PI).sin()
+    let elbow = add(pos, vec((mixf(0.185, 0.292, u) + arc_out) * s, mixf(0.345, 0.405, u) * s, mixf(0.015, 0.135, u) * s))
+    // Tracks outer-right black corner of the glasses frame cleanly (ZERO white-lens overlap!) as glasses lift onto brow!
+    let wrist = add(pos, vec((mixf(0.195, 0.284, u) + arc_out * 0.6) * s, mixf(0.225, 0.556 + 0.118 * glasses_lift, u) * s, mixf(0.032, 0.212, u) * s))
+    a3_add_guapa_ball(mut m, add(pos, vec(0.138 * s, 0.432 * s, 0.006 * s)), vec(0.074 * s, 0.068 * s, 0.066 * s), Basis {}, suit_c, 8.0)
+    a3_add_guapa_tube(mut m, shld, mix(shld, elbow, 0.60), elbow, wrist, 0.075 * s, 0.063 * s, 14, 14, suit_c, 8.0)
+
+    let fdir = unit(sub(wrist, elbow))
+    let cuff_base = sub(wrist, scale(fdir, 0.006 * s))
+    let cuff_top = add(wrist, scale(fdir, 0.022 * s))
+    a3_add_guapa_tube(mut m, cuff_base, wrist, mix(wrist, cuff_top, 0.5), cuff_top, 0.056 * s, 0.054 * s, 4, 14, shirt_c, 10.0)
+
+    if u < 0.15 {
+        // Smooth resting chibi hand when arm hangs down at side
+        let hand_r = add(cuff_top, scale(fdir, 0.038 * s))
+        a3_add_guapa_ball(mut m, hand_r, vec(0.048 * s, 0.052 * s, 0.042 * s), Basis {}, skin_c, 0.0)
+        return
+    }
+
+    // Sculpted 5-Fingered 3D Chibi Hand pinching the outer-right black glasses rim corner (ZERO overlap over white lens!)
+    let palm = add(cuff_top, vec(mixf(0.0, -0.008, u) * s, mixf(-0.024, 0.044, smooth(0.15, 0.72, u)) * s, 0.006 * s))
+    a3_add_guapa_ball(mut m, palm, vec(0.050 * s, 0.052 * s, 0.035 * s), euler(0.0, rad(-18.0), rad(14.0)), skin_c, 0.0)
+    // Index finger hooking cleanly onto the outer-right black frame edge!
+    let idx0 = add(palm, vec(-0.020 * s, 0.030 * s, 0.008 * s))
+    let idx1 = add(palm, vec(-0.030 * s, 0.068 * s, 0.004 * s))
+    let idx2 = add(palm, vec(-0.038 * s, 0.092 * s, -0.006 * s))
+    a3_add_guapa_tube(mut m, idx0, mix(idx0, idx1, 0.5), idx1, idx2, 0.0165 * s, 0.0125 * s, 6, 10, skin_c, 0.0)
+    a3_add_guapa_ball(mut m, idx2, splat(0.0125 * s), Basis {}, skin_c, 0.0)
+    // Thumb resting cleanly beneath the bottom-right outer black frame corner!
+    let th0 = add(palm, vec(-0.034 * s, -0.004 * s, 0.014 * s))
+    let th1 = add(palm, vec(-0.058 * s, 0.020 * s, 0.012 * s))
+    let th2 = add(palm, vec(-0.068 * s, 0.038 * s, 0.004 * s))
+    a3_add_guapa_tube(mut m, th0, mix(th0, th1, 0.5), th1, th2, 0.0155 * s, 0.0115 * s, 6, 10, skin_c, 0.0)
+    a3_add_guapa_ball(mut m, th2, splat(0.0115 * s), Basis {}, skin_c, 0.0)
+    // 3 naturally curled fingers (middle, ring, pinky) folded neatly into the palm!
+    for fi in 0u32..3u32 {
+        let ff = fi.to_f32()
+        let kn = add(palm, vec((0.006 + ff * 0.016) * s, (0.036 - ff * 0.014) * s, 0.014 * s))
+        let md = add(kn, vec(0.014 * s, 0.010 * s, 0.022 * s))
+        let tp = add(kn, vec(-0.010 * s, -0.014 * s, 0.026 * s))
+        let fr = (0.0150 - ff * 0.0018) * s
+        a3_add_guapa_tube(mut m, kn, md, mix(md, tp, 0.6), tp, fr, fr * 0.78, 5, 8, skin_c, 0.0)
+        a3_add_guapa_ball(mut m, tp, splat(fr * 0.78), Basis {}, skin_c, 0.0)
+    }
+}
+
+// =============================================================================
+// REAL 3D Sculpted Wind-Swept Anime Girl Silhouette (Shots 3C, 3G, 3H!)
+// Sleek tapered shoulders, cinched waist, layered billowing dress + coat flaps,
+// sculpted upturned skyward profile, 28 tapered wind-blown hair ribbons, & hands!
+// =============================================================================
+
+priv fn a3_sil_ribbon(mut m: Mesh, p0: V, p1: V, p2: V, p3: V, w0: f32, w1: f32, steps: u32, side_hint: V) {
+    let start = m.points.len().to_u32()
+    for k in 0u32..(steps + 1) {
+        let u = k.to_f32() / steps.to_f32()
+        let om = 1.0 - u; let om2 = om * om; let u2 = u * u
+        let pt = add(add(scale(p0, om2 * om), scale(p1, 3.0 * u * om2)),
+                     add(scale(p2, 3.0 * om * u2), scale(p3, u2 * u)))
+        let tang = unit(add(add(scale(sub(p1, p0), 3.0 * om2), scale(sub(p2, p1), 6.0 * om * u)),
+                            scale(sub(p3, p2), 3.0 * u2)))
+        let b = cross(tang, side_hint)
+        if dot(b, b) < 1.0e-5 { b = perp(tang) }
+        b = unit(b)
+        let n = unit(cross(b, tang))
+        let hw = mixf(w0, w1, u.pow(0.85)) * 0.5
+        let _ = a3_vtx(mut m, sub(pt, scale(b, hw)), n, vec(u, -1.0, 0.0), A3_SIL_DARK, 0.0, 0.0)
+        let _ = a3_vtx(mut m, add(pt, scale(b, hw)), n, vec(u,  1.0, 0.0), A3_SIL_DARK, 0.0, 0.0)
+    }
+    for k in 0u32..steps {
+        let r0 = start + k * 2; let r1 = start + (k + 1) * 2
+        quad(mut m, r0, r0 + 1, r1 + 1, r1, A3_KIND_WORLD)
+    }
+}
+
+priv fn a3_sil_tube(mut m: Mesh, p0: V, p1: V, p2: V, p3: V, r0: f32, r_mid: f32, r1: f32, steps: u32, segs: u32) {
+    let start = m.points.len().to_u32()
+    let prev_t = unit(sub(p1, p0))
+    let prev_n = perp(prev_t)
+    for k in 0u32..(steps + 1) {
+        let u = k.to_f32() / steps.to_f32()
+        let om = 1.0 - u; let om2 = om * om; let u2 = u * u
+        let pt = add(add(scale(p0, om2 * om), scale(p1, 3.0 * u * om2)),
+                     add(scale(p2, 3.0 * om * u2), scale(p3, u2 * u)))
+        let tang = unit(add(add(scale(sub(p1, p0), 3.0 * om2), scale(sub(p2, p1), 6.0 * om * u)),
+                            scale(sub(p3, p2), 3.0 * u2)))
+        let up = sub(prev_n, scale(tang, dot(prev_n, tang)))
+        if dot(up, up) < 1.0e-5 { up = perp(tang) }
+        up = unit(up)
+        let side = unit(cross(tang, up))
+        prev_t = tang
+        prev_n = up
+        // Smooth quadratic radius profile: blends seamlessly from torso shoulder -> tailored elbow -> gently flared cuff!
+        let rr = om2 * r0 + 2.0 * om * u * r_mid + u2 * r1
+        for i in 0u32..segs {
+            let ang = TAU * i.to_f32() / segs.to_f32()
+            let n = add(scale(side, ang.cos()), scale(up, ang.sin()))
+            let _ = a3_vtx(mut m, add(pt, scale(n, rr)), n, vec(u, ang, 0.0), A3_SIL_DARK, 0.0, 0.0)
+        }
+    }
+    for k in 0u32..steps {
+        let row0 = start + k * segs; let row1 = start + (k + 1) * segs
+        for i in 0u32..segs {
+            let j = (i + 1) % segs
+            quad(mut m, row0 + i, row0 + j, row1 + j, row1 + i, A3_KIND_WORLD)
+        }
+    }
+}
+
+priv fn a3_build_3d_ridge_figure(mut m: Mesh, pos: V, height: f32, arms_open: f32, t: f32) {
+    let s = height / 1.72
+    let a = sat(arms_open)
+    // Graceful 3/4 profile facing right in 3C/3G -> turning smoothly open toward golden sunbeam in 3H (exact ORIG f1248 & f1580!)
+    let yaw_deg = mixf(62.0, 3.0, ease(0.0, 1.0, a))
+    let rot_b = euler(0.0, rad(yaw_deg), 0.0)
+    let wind_g = 0.88 + 0.20 * (t * 2.5).sin()
+
+    // 1. Subtle Slim Boots & Ankles peeking cleanly beneath the A-line dress hem (planted firmly into hillside!)
+    for sd in [-1.0f32, 1.0f32] {
+        let b_deep = add(pos, scale(basis_mul(rot_b, vec(sd * 0.056, -0.15, sd * 0.010)), s))
+        let b_ank = add(pos, scale(basis_mul(rot_b, vec(sd * 0.054, 0.08, sd * 0.008)), s))
+        let b_top = add(pos, scale(basis_mul(rot_b, vec(sd * 0.050, 0.36, 0.0)), s))
+        intro_cyl(mut m, b_deep, b_ank, 0.044 * s, 0.040 * s, 10, A3_SIL_DARK, 0.0)
+        intro_cyl(mut m, b_ank, b_top, 0.040 * s, 0.048 * s, 10, A3_SIL_DARK, 0.0)
+        // Neat slim boot toe peeking naturally below hem
+        let toe = add(pos, scale(basis_mul(rot_b, vec(sd * 0.056, 0.015, 0.026 + sd * 0.008)), s))
+        intro_sphere_kind(mut m, toe, vec(0.042 * s, 0.036 * s, 0.062 * s), rot_b, 8, 6, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+    }
+
+    // 2. Continuous Ultra-Clean Sculpted Anime A-Line Dress/Coat (24 rings x 36 segs)
+    // Smooth sloped feminine shoulders -> cinched waist -> crisp pleated billowing A-line hem (ZERO shoulder balls!)
+    let rings = 24u32
+    let segs = 36u32
+    let start = m.points.len().to_u32()
+    for r in 0u32..(rings + 1) {
+        let u = r.to_f32() / rings.to_f32() // 0 = hem (y=0.22), 1 = slender neck base (y=1.39)
+        let skirt_u = sat(u / 0.60)
+        let y_base = mixf(0.22, 1.39, u)
+        let rx_base = if u < 0.60 {
+            mixf(mixf(0.355, 0.382, a), 0.112, skirt_u.pow(0.86))
+        } else if u < 0.80 {
+            let bu = (u - 0.60) / 0.20
+            mixf(0.112, 0.146, smooth(0.0, 1.0, bu))
+        } else if u < 0.89 {
+            let su = (u - 0.80) / 0.09
+            mixf(0.146, 0.158, smooth(0.0, 1.0, su))
+        } else {
+            let nu = (u - 0.89) / 0.11
+            mixf(0.158, 0.044, nu * nu * (2.2 - 1.2 * nu))
+        }
+        let rz_base = if u < 0.60 {
+            mixf(mixf(0.335, 0.295, a), 0.094, skirt_u.pow(0.86))
+        } else if u < 0.80 {
+            let bu = (u - 0.60) / 0.20
+            mixf(0.094, 0.114, smooth(0.0, 1.0, bu))
+        } else if u < 0.90 {
+            let su = (u - 0.80) / 0.10
+            mixf(0.114, 0.088, smooth(0.0, 1.0, su))
+        } else {
+            let nu = (u - 0.90) / 0.10
+            mixf(0.088, 0.042, smooth(0.0, 1.0, nu))
+        }
+        // Subtle feminine bust contour visible cleanly in 3C/3G 3/4 profile!
+        let bust_z = if u > 0.60 && u < 0.88 {
+            let bu = (u - 0.60) / 0.28
+            0.024 * (bu * PI).sin()
+        } else {
+            0.0
+        }
+        // Soft natural leftward breeze sweep on coat hem (world-space left so it flows cleanly with wind in both 3C & 3H!)
+        let fl = (1.0 - skirt_u) * (1.0 - skirt_u)
+        let world_sway = vec(fl * (-0.044 * wind_g + 0.014 * (t * 2.4 - u * 3.2).sin()), 0.0, 0.0)
+        for i in 0u32..segs {
+            let ang = TAU * i.to_f32() / segs.to_f32()
+            let ca = ang.cos(); let sa = ang.sin()
+            let pleat = 1.0 + fl * (0.042 * (ang * 6.0 + t * 2.2).sin() + 0.018 * (ang * 10.0 - t * 2.8).cos())
+            let hem_lift = fl * 0.016 * (ang * 4.0 - t * 2.2).sin()
+            let lx = ca * rx_base * pleat
+            let ly = y_base + hem_lift
+            let lz = sa * rz_base * pleat + bust_z
+            let wp = add(add(pos, scale(basis_mul(rot_b, vec(lx, ly, lz)), s)), scale(world_sway, s))
+            let wn = unit(basis_mul(rot_b, vec(ca / hi(0.03, rx_base), 0.12, sa / hi(0.03, rz_base))))
+            let _ = a3_vtx(mut m, wp, wn, vec(u, ang, 0.0), A3_SIL_DARK, 0.0, 0.0)
+        }
+    }
+    for r in 0u32..rings {
+        let r0 = start + r * segs; let r1 = start + (r + 1) * segs
+        for i in 0u32..segs {
+            let j = (i + 1) % segs
+            quad(mut m, r0 + i, r0 + j, r1 + j, r1 + i, A3_KIND_WORLD)
+        }
+    }
+
+    // 3. Delicate Slender Neck & Smooth 3/4 Anime Profile Head Tilted Gently Upward (ZERO bulky hood cap!)
+    let neck0 = add(pos, scale(basis_mul(rot_b, vec(0.0, 1.34, 0.0)), s))
+    let neck1 = add(pos, scale(basis_mul(rot_b, vec(0.0, 1.46, 0.006)), s))
+    intro_cyl(mut m, neck0, neck1, 0.044 * s, 0.038 * s, 12, A3_SIL_DARK, 0.0)
+
+    // Gentle upward skyward gaze tilt (-10 deg in 3C/3G, -6 deg in 3H) with natural anime head-to-shoulder proportion!
+    let head_tilt = rad(mixf(-10.0, -6.0, a))
+    let head_rot = compose(rot_b, euler(head_tilt, 0.0, 0.0))
+    let head_c = add(pos, scale(basis_mul(rot_b, vec(0.0, 1.545, 0.006)), s))
+    // Clean smooth anime skull silhouette + delicate jaw/chin profile (no oversized helmet sphere!)
+    intro_sphere_kind(mut m, head_c, vec(0.110 * s, 0.118 * s, 0.116 * s), head_rot, 18, 14, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+    let jaw_p = add(head_c, scale(basis_mul(head_rot, vec(0.0, -0.054, 0.034)), s))
+    intro_sphere_kind(mut m, jaw_p, vec(0.068 * s, 0.060 * s, 0.072 * s), head_rot, 14, 10, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+    let chin_p = add(head_c, scale(basis_mul(head_rot, vec(0.0, -0.074, 0.056)), s))
+    intro_sphere_kind(mut m, chin_p, vec(0.035 * s, 0.031 * s, 0.042 * s), head_rot, 10, 8, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+    // Subtle snug hair volume crowning the back-top of the skull seamlessly
+    let hair_base = add(head_c, scale(basis_mul(head_rot, vec(0.0, 0.008, -0.018)), s))
+    intro_sphere_kind(mut m, hair_base, vec(0.114 * s, 0.120 * s, 0.118 * s), head_rot, 16, 12, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+
+    // 4. Soft, Loose Shoulder-Length Anime Hair Draping Over Nape/Back + Gently Curving S-Wave Breeze Locks (ZERO ponytail gap or shark-fin!)
+    // 4a. Loose silky inner hair curtain draping softly down across the nape & upper shoulders on BOTH sides!
+    for bi in 0u32..14u32 {
+        let bf = bi.to_f32() / 13.0
+        let ang = (bf - 0.5) * 2.85
+        let ph = t * 2.9 + bf * 5.2
+        // Wraps seamlessly across the full nape and back of the skull onto the upper back/shoulders
+        let p0 = add(hair_base, scale(basis_mul(rot_b, vec(ang.sin() * 0.092, 0.028 - absf(ang) * 0.012, -0.032 - ang.cos() * 0.055)), s))
+        let len_b = 0.21 + 0.07 * (1.0 - absf(bf - 0.5) * 1.2)
+        // Gently curves left in the wind while staying loosely draped over her nape/upper back (NO neck gap!)
+        let drift = (-0.022 - 0.055 * (1.0 - bf)) * wind_g
+        let wave = 0.012 * ph.sin()
+        let p1 = add(p0, vec((drift * 0.25) * s, (-0.36 * len_b) * s, (-0.010) * s))
+        let p2 = add(p0, vec((drift * 0.72 + wave) * s, (-0.74 * len_b) * s, (-0.014) * s))
+        let p3 = add(p0, vec((drift * 1.15 - wave * 0.6) * s, (-1.02 * len_b) * s, (-0.008) * s))
+        a3_sil_ribbon(mut m, p0, p1, p2, p3, 0.072 * s, 0.022 * s, 10, vec(0.0, 0.0, 1.0))
+    }
+    // 4b. 7 Separated Graceful S-Wave Flowing Wind-Swept Locks drifting softly left from back of head (sky peeking cleanly between curls!)
+    for wi in 0u32..7u32 {
+        let wf = wi.to_f32() / 6.0
+        let ph = t * 3.4 + wf * 6.4
+        // Roots spread naturally down the curved back-left contour of the hair curtain (seamless loose-hair flow!)
+        let root_y = 0.022 - wf * 0.145
+        let root_x = -0.056 - 0.024 * (wf * PI).sin()
+        let p0 = add(hair_base, vec(root_x * s, root_y * s, (-0.018 + (wf - 0.5) * 0.028) * s))
+        let reach = (0.16 + 0.11 * (wf * PI).sin() + 0.03 * ((wi % 2).to_f32())) * wind_g
+        let drop = 0.070 + 0.088 * wf
+        let sw1 = 0.015 * ph.sin()
+        let sw2 = 0.020 * (ph - 1.3).cos()
+        // Authentic graceful S-wave: sweeps gently down-left -> arches smoothly outward -> feathers softly at the tip!
+        let p1 = add(p0, vec((-0.34 * reach) * s, (-0.64 * drop + 0.016 * (1.0 - wf)) * s, 0.0))
+        let p2 = add(p0, vec((-0.74 * reach) * s, (-0.94 * drop + sw1) * s, 0.0))
+        let p3 = add(p0, vec((-1.06 * reach) * s, (-0.62 * drop + 0.022 * (1.0 - wf) + sw2) * s, 0.0))
+        let w0 = (0.036 - 0.008 * absf(wf - 0.45)) * s
+        a3_sil_ribbon(mut m, p0, p1, p2, p3, w0, 0.006 * s, 11, vec(0.0, 0.0, 1.0))
+    }
+    // 4c. 3 Soft Curving Anime Side-Locks gently hugging the right cheek & shoulder (natural inward-outward anime curl!)
+    for ri in 0u32..3u32 {
+        let rf = ri.to_f32() / 2.0
+        let ph = t * 3.0 + rf * 3.6 + 1.2
+        let p0 = add(hair_base, vec((0.068 - 0.010 * rf) * s, (0.008 - 0.032 * rf) * s, (0.018 - 0.012 * rf) * s))
+        let flare_r = mixf(0.018, 0.048, a)
+        let p1 = add(p0, vec((0.026 + 0.008 * rf) * s, (-0.058 - 0.016 * rf) * s, 0.006 * s))
+        let p2 = add(p0, vec((0.014 + flare_r * 0.65 + 0.010 * ph.sin()) * s, (-0.118 - 0.022 * rf) * s, 0.004 * s))
+        let p3 = add(p0, vec((0.006 + flare_r + 0.012 * ph.cos()) * s, (-0.158 - 0.024 * rf) * s, 0.0))
+        a3_sil_ribbon(mut m, p0, p1, p2, p3, 0.030 * s, 0.006 * s, 9, vec(0.0, 0.0, 1.0))
+    }
+
+    // 5. Continuous Softly-Draped Flared Coat Sleeves & Graceful Expressive Open Anime Hands (ZERO shoulder balls or rigid sticks!)
+    if a > 0.04 {
+        let open_u = ease(0.0, 1.0, a)
+        for sd in [-1.0f32, 1.0f32] {
+            let sway_arm = 0.014 * (t * 2.1 + sd * 0.9).sin() * open_u
+            // Anchored smoothly INSIDE the sloped upper torso (no ball joint!) with graceful soft anime elbow bend & soft tailored cuff!
+            let p0 = add(pos, scale(basis_mul(rot_b, vec(sd * 0.095, 1.270, 0.0)), s))
+            let p1 = add(pos, scale(basis_mul(rot_b, vec(sd * mixf(0.138, 0.215, open_u), mixf(1.20, 1.242, open_u), 0.006)), s))
+            let p2 = add(pos, scale(basis_mul(rot_b, vec(sd * mixf(0.148, 0.352, open_u), mixf(1.02, 1.088, open_u) + sway_arm * 0.5, mixf(0.015, 0.028, open_u))), s))
+            let p3 = add(pos, scale(basis_mul(rot_b, vec(sd * mixf(0.145, 0.495, open_u), mixf(0.84, 0.992, open_u) + sway_arm, mixf(0.028, 0.052, open_u))), s))
+            a3_sil_tube(mut m, p0, p1, p2, p3, 0.056 * s, 0.044 * s, 0.043 * s, 12, 12)
+
+            // Smooth tapered sleeve cuff -> slender wrist -> expressive open anime palm with distinct upturned thumb & softly fanned fingers!
+            let f_dir = unit(add(unit(sub(p3, p2)), vec(0.0, 0.16 * open_u, 0.0)))
+            let up_h = unit(cross(vec(0.0, 0.0, sd), f_dir))
+            let wr_end = add(p3, scale(f_dir, 0.026 * s))
+            intro_cyl(mut m, p3, wr_end, 0.040 * s, 0.025 * s, 10, A3_SIL_DARK, 0.0)
+            let palm = add(wr_end, scale(f_dir, 0.028 * s))
+            let hand_b = Basis { x: f_dir, y: up_h, z: unit(cross(f_dir, up_h)) }
+            intro_sphere_kind(mut m, palm, vec(0.036 * s, 0.026 * s, 0.016 * s), hand_b, 10, 8, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+            // Distinct graceful upturned welcoming thumb (exact ORIG f1580 silhouette!)
+            let th0 = add(palm, add(scale(f_dir, -0.006 * s), scale(up_h, 0.014 * s)))
+            let th_dir = unit(add(scale(f_dir, 0.65), scale(up_h, 0.76)))
+            let th1 = add(th0, scale(th_dir, 0.046 * s))
+            intro_cyl(mut m, th0, th1, 0.0105 * s, 0.0058 * s, 6, A3_SIL_DARK, 0.0)
+            intro_sphere_kind(mut m, th1, splat(0.0058 * s), Basis {}, 6, 4, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+            // 4 softly curved, graceful open welcoming fingers!
+            for fi in 0u32..4u32 {
+                let ff = fi.to_f32() - 1.5
+                let fd = unit(add(f_dir, scale(up_h, (0.06 - ff * 0.18) * open_u)))
+                let f0 = add(palm, add(scale(f_dir, 0.022 * s), scale(up_h, -ff * 0.0095 * s)))
+                let f_len = (0.052 - absf(ff) * 0.006) * s
+                let f1 = add(f0, scale(fd, f_len))
+                intro_cyl(mut m, f0, f1, 0.0080 * s, 0.0044 * s, 6, A3_SIL_DARK, 0.0)
+                intro_sphere_kind(mut m, f1, splat(0.0044 * s), Basis {}, 6, 4, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+            }
+        }
+    }
+}
+
+// Sharp Agile Kite-Flyer Kid Silhouette on Distant Sunlit Hillside (Shot 3D-1!)
+priv fn a3_build_3d_kite_flyer_sil(mut m: Mesh, pos: V, height: f32, t: f32) {
+    let s = height / 1.15
+    let sway = 0.025 * (t * 3.4).sin()
+    // Braced energetic hillside stance (wide planted sneakers, slight lean back against kite pull!)
+    let hip = add(pos, vec(0.0, 0.50 * s, 0.0))
+    let l_kn = add(pos, vec(-0.11 * s, 0.26 * s, 0.05 * s)); let l_ft = add(pos, vec(-0.16 * s, -0.02 * s, 0.04 * s))
+    let r_kn = add(pos, vec( 0.12 * s, 0.25 * s, -0.04 * s)); let r_ft = add(pos, vec( 0.18 * s, -0.02 * s, -0.05 * s))
+    intro_cyl(mut m, hip, l_kn, 0.054 * s, 0.042 * s, 8, A3_SIL_DARK, 0.0)
+    intro_cyl(mut m, l_kn, l_ft, 0.040 * s, 0.032 * s, 8, A3_SIL_DARK, 0.0)
+    intro_cyl(mut m, hip, r_kn, 0.054 * s, 0.042 * s, 8, A3_SIL_DARK, 0.0)
+    intro_cyl(mut m, r_kn, r_ft, 0.040 * s, 0.032 * s, 8, A3_SIL_DARK, 0.0)
+    intro_sphere_kind(mut m, add(l_ft, vec(-0.02 * s, 0.02 * s, 0.02 * s)), vec(0.058 * s, 0.034 * s, 0.038 * s), Basis {}, 8, 6, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+    intro_sphere_kind(mut m, add(r_ft, vec( 0.03 * s, 0.02 * s, 0.02 * s)), vec(0.058 * s, 0.034 * s, 0.038 * s), Basis {}, 8, 6, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+    // Slim wind-blown jacket torso leaning back looking up at the crimson kite!
+    let ch = add(pos, vec(0.04 * s, 0.84 * s, 0.0))
+    intro_cyl(mut m, add(hip, vec(0.0, -0.02 * s, 0.0)), ch, 0.095 * s, 0.115 * s, 10, A3_SIL_DARK, 0.0)
+    // Crisp jacket hem tail fluttering left in hillside wind
+    a3_sil_ribbon(mut m, add(hip, vec(-0.06 * s, 0.06 * s, 0.0)), add(hip, vec(-0.14 * s, -0.01 * s, 0.0)),
+                  add(hip, vec(-0.22 * s, -0.04 * s, 0.0)), add(hip, vec((-0.28 + sway) * s, -0.06 * s, 0.0)),
+                  0.10 * s, 0.03 * s, 6, vec(0.0, 0.0, 1.0))
+    // Head tilted sharply skyward + wind-tousled hair silhouette!
+    let hd = add(ch, vec(0.03 * s, 0.16 * s, 0.0))
+    intro_cyl(mut m, ch, hd, 0.038 * s, 0.034 * s, 8, A3_SIL_DARK, 0.0)
+    intro_sphere_kind(mut m, hd, vec(0.095 * s, 0.108 * s, 0.096 * s), euler(rad(-18.0), 0.0, rad(-8.0)), 12, 10, A3_SIL_DARK, 0.0, A3_KIND_WORLD)
+    for ti in 0u32..5u32 {
+        let tf = ti.to_f32()
+        let p0 = add(hd, vec(-0.05 * s, (0.05 - tf * 0.018) * s, 0.0))
+        let p3 = add(p0, vec((-0.14 - 0.02 * tf + sway) * s, (-0.02 - 0.02 * tf) * s, 0.0))
+        a3_sil_ribbon(mut m, p0, mix(p0, p3, 0.35), mix(p0, p3, 0.70), p3, 0.028 * s, 0.004 * s, 5, vec(0.0, 0.0, 1.0))
+    }
+    // Left arm stretched high gripping taut kite line, right arm bracing kite spool at hip!
+    let sh_l = add(ch, vec(-0.10 * s, -0.02 * s, 0.02 * s))
+    let el_l = add(ch, vec(-0.16 * s, 0.14 * s, 0.03 * s))
+    let hd_l = add(ch, vec(-0.18 * s, 0.32 * s, 0.04 * s))
+    intro_cyl(mut m, sh_l, el_l, 0.034 * s, 0.026 * s, 8, A3_SIL_DARK, 0.0)
+    intro_cyl(mut m, el_l, hd_l, 0.026 * s, 0.020 * s, 8, A3_SIL_DARK, 0.0)
+    let sh_r = add(ch, vec(0.11 * s, -0.02 * s, -0.02 * s))
+    let el_r = add(ch, vec(0.17 * s, -0.14 * s, 0.02 * s))
+    let hd_r = add(ch, vec(0.06 * s, -0.18 * s, 0.05 * s))
+    intro_cyl(mut m, sh_r, el_r, 0.034 * s, 0.026 * s, 8, A3_SIL_DARK, 0.0)
+    intro_cyl(mut m, el_r, hd_r, 0.026 * s, 0.020 * s, 8, A3_SIL_DARK, 0.0)
+}
+
+// =============================================================================
+// Full 19-Bone Articulated Guapagatchi V6 Hero Poses (Shots 3D-3, 3E, 3H!)
+// Zero weird body morphing, crisp tailored boxy suit, swaying beaded braids!
+// =============================================================================
+
+priv fn a3_pose_leap_sil(anchors: [V], jump_arc: f32, arm_r: f32, t: f32) -> Pose {
+    // Athletic joyful hilltop kite-chasing leap silhouette on `assets.guap_full` (`3D-3`, exact ORIG f1326 long triumphant V-arms!)
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let kick = (t * 10.0).sin() * jump_arc
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(-6.0 * jump_arc, 0.0, 0.0))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(-6.0 * jump_arc, 0.0, 0.0))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, rot(-8.0 * jump_arc, 0.0, 0.0))
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(-14.0, 0.0, 0.0))
+    let head_rot = rot(-20.0 - 6.0 * jump_arc, 0.0, 0.0)
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, rot(14.0 * jump_arc + s * 14.0 * kick, -s * (10.0 + 10.0 * jump_arc), s * 6.0))
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, rot(-18.0 - 28.0 * jump_arc - s * 10.0 * kick, 0.0, 0.0))
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(-14.0 * jump_arc, 0.0, 0.0))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(-14.0 * jump_arc, 0.0, 0.0))
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, rot(0.0, 0.0, 0.0))
+        let rest_u = vec(s * 0.079, 0.023, -0.281)
+        let rest_f = vec(s * 0.081, -0.053, -0.259)
+        // Both arms sweeping HIGH OVERHEAD into a triumphant joyful V reaching skyward for the red kite!
+        let targ_u = vec(s * mixf(0.18, 0.20, arm_r), -0.04, mixf(0.14, 0.28, arm_r))
+        let targ_f = vec(s * mixf(0.16, 0.18, arm_r), -0.03, mixf(0.18, 0.30, arm_r))
+        let ur = swing(rest_u, targ_u)
+        let fr = swing(rest_f, targ_f)
+        connect(mut pose, UPPER_R + e, vec(s * 0.193, 0.0, 1.465), CLAVICLE_R + e, ur)
+        connect(mut pose, FORE_R + e, vec(s * 0.272, 0.023, 1.184), UPPER_R + e, fr)
+        connect(mut pose, HAND_R + e, vec(s * 0.353, -0.03, 0.925), FORE_R + e, fr)
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_rot, rot(10.0 + 6.0 * (t * 7.0 + k.to_f32()).sin(), 0.0, 0.0)))
+        }
+    }
+    pose
+}
+
+priv fn a3_gatchi_pose_faceplant(wiggle_deg: f32, t: f32) -> GatchiPose {
+    // Comedic upside-down headplant in golden wheat (`3E`): sleek boxy upright torso, little arms tucked DOWN into grass beside buried head, compact ^ ^ kicking boots!
+    let k1 = wiggle_deg
+    let k2 = -wiggle_deg * 0.85
+    GatchiPose {
+        pelvis_offset: vec(0.0, 0.0, 0.0),
+        pelvis: vec(4.0, k1 * 0.30, 0.0),
+        spine: vec(2.0, -k1 * 0.18, 0.0),
+        chest: vec(2.0, 0.0, 0.0),
+        neck: vec(0.0, 0.0, 0.0),
+        head: vec(-4.0, 0.0, 0.0),
+        // Arms angled overhead in local Z-up (~138 deg) so when inverted 178 deg they brace gently DOWN into the golden wheat beside his cornrow crown (exact ORIG f1358!)
+        clavicle_l: vec(0.0, 12.0, 0.0),
+        upper_arm_l: vec(10.0, 132.0, 0.0),
+        forearm_l: vec(14.0, 18.0, 0.0),
+        hand_l: vec(0.0, 0.0, 0.0),
+        clavicle_r: vec(0.0, -12.0, 0.0),
+        upper_arm_r: vec(10.0, -132.0, 0.0),
+        forearm_r: vec(14.0, -18.0, 0.0),
+        hand_r: vec(0.0, 0.0, 0.0),
+        // Cute compact vertical ^ ^ kicking legs & symmetrical glossy boots sticking straight up!
+        thigh_l: vec(18.0 + k1 * 1.2, 22.0 + k1 * 0.4, 8.0),
+        shin_l: vec(-36.0 - k1 * 1.4, -12.0, 0.0),
+        boot_l: vec(16.0 + k1 * 0.5, -6.0, 0.0),
+        thigh_r: vec(18.0 + k2 * 1.2, -22.0 + k2 * 0.4, -8.0),
+        shin_r: vec(-36.0 - k2 * 1.4, 12.0, 0.0),
+        boot_r: vec(16.0 + k2 * 0.5, 6.0, 0.0),
+        hand_l_mode: GATCHI_HAND_OPEN,
+        hand_r_mode: GATCHI_HAND_OPEN,
+        sunglasses: false,
+        braid_phase: t * 3.8,
+        lens_glow: 0.0
+    }
+}
+
+priv fn a3_gatchi_pose_surf(t: f32) -> GatchiPose {
+    // Sleek rock-solid articulated rainbow-CD surfer stance (`3H`): wide athletic crouch, flat planted boots, dynamic balancing arms!
+    let p = intro_gatchi_pose_dance(t * 3.8, -8.0)
+    let sw = (t * 4.2).sin()
+    p.pelvis_offset = vec(0.012 * sw, 0.0, -0.028)
+    p.pelvis = vec(6.0, -4.0 + 4.0 * sw, -10.0)
+    p.spine = vec(5.0, 2.0, 6.0)
+    p.chest = vec(4.0, 3.0, 10.0)
+    p.neck = vec(-4.0, -2.0, -4.0)
+    p.head = vec(6.0 + 2.0 * sw, -3.0, -8.0)
+    // Cool outstretched surfer balance arms (zero stiff T-pose, zero morph!)
+    p.clavicle_l = vec(0.0, 10.0, -4.0)
+    p.upper_arm_l = vec(24.0, 66.0 + 8.0 * sw, 16.0)
+    p.forearm_l = vec(32.0 + 8.0 * sw, 14.0, -14.0)
+    p.clavicle_r = vec(0.0, -8.0, 4.0)
+    p.upper_arm_r = vec(34.0, -54.0 + 8.0 * sw, -18.0)
+    p.forearm_r = vec(46.0 - 8.0 * sw, -12.0, 14.0)
+    // Athletic wide-stance bent knees with flat boots locked firmly on the tilted rainbow CD!
+    p.thigh_l = vec(32.0 + 4.0 * sw, 18.0, 10.0)
+    p.shin_l = vec(-46.0 - 4.0 * sw, 0.0, 0.0)
+    p.boot_l = vec(14.0, -14.0, 0.0)
+    p.thigh_r = vec(26.0 - 4.0 * sw, -18.0, -10.0)
+    p.shin_r = vec(-40.0 + 4.0 * sw, 0.0, 0.0)
+    p.boot_r = vec(14.0, 14.0, 0.0)
+    p.hand_l_mode = GATCHI_HAND_OPEN
+    p.hand_r_mode = GATCHI_HAND_OPEN
+    p.sunglasses = false
+    p.braid_phase = t * 7.8
+    p.lens_glow = 0.0
+    p
+}
+
+// =============================================================================
+// REAL 3D Crimson Diamond Kite + Fluttering Cloth Bows + 3D Small Flying Guap!
+// =============================================================================
+
+priv fn a3_pose_small_guap_kite(anchors: [V], t: f32) -> Pose {
+    // Dynamic mid-air pose: right arm stretched straight up gripping the red kite tail, left arm out for balance, knees bent!
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let sway = (t * 4.5).sin()
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(12.0 + 3.0 * sway, 8.0, -14.0))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(8.0, 4.0, -8.0))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, rot(6.0, 4.0, -6.0))
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(-14.0, 0.0, 10.0))
+    let head_rot = rot(-24.0, 0.0, 16.0)
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, rot(if side == 0 { 26.0 + 5.0 * sway } else { -18.0 - 4.0 * sway }, -s * 14.0, s * 8.0))
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, rot(if side == 0 { -46.0 } else { -28.0 }, 0.0, 0.0))
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(-24.0, 0.0, 0.0))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(-24.0, 0.0, 0.0))
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, rot(0.0, 0.0, 0.0))
+        let rest_u = vec(s * 0.079, 0.023, -0.281)
+        let rest_f = vec(s * 0.081, -0.053, -0.259)
+        // Left arm (side=1, +x) stretched high gripping kite tail; Right arm stretched out left for balance!
+        let targ_u = if side == 1 { vec(0.18, -0.05, 0.25) } else { vec(-0.27, -0.04, 0.04) }
+        let targ_f = if side == 1 { vec(0.14, -0.04, 0.26) } else { vec(-0.25, -0.03, 0.06) }
+        let ur = swing(rest_u, targ_u)
+        let fr = swing(rest_f, targ_f)
+        connect(mut pose, UPPER_R + e, vec(s * 0.193, 0.0, 1.465), CLAVICLE_R + e, ur)
+        connect(mut pose, FORE_R + e, vec(s * 0.272, 0.023, 1.184), UPPER_R + e, fr)
+        connect(mut pose, HAND_R + e, vec(s * 0.353, -0.03, 0.925), FORE_R + e, fr)
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_rot, rot(16.0 + 8.0 * (t * 8.0 + k.to_f32()).sin(), 0.0, 0.0)))
+        }
+    }
+    pose
+}
+
+priv fn a3_pose_small_guap_branch(anchors: [V], t: f32) -> Pose {
+    // Wide low martial crouch planted firmly ON TOP of the oak branch (matching extra_03.png!)
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(16.0, 0.0, 8.0))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(18.0, 0.0, 4.0))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, rot(22.0, 0.0, 4.0))
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(-8.0, 0.0, -8.0))
+    let head_rot = rot(-10.0, 0.0, -14.0)
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        // Wide athletic branch stance (legs splayed left/right so both shoes grip the bark!)
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, rot(36.0, -s * 28.0, s * 16.0))
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, rot(-52.0, 0.0, 0.0))
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(10.0, 0.0, 0.0))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(0.0, 0.0, 0.0))
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, rot(0.0, 0.0, 0.0))
+        let rest_u = vec(s * 0.079, 0.023, -0.281)
+        let rest_f = vec(s * 0.081, -0.053, -0.259)
+        // Left arm (viewer right) sweeping defensively across chest/chin; right fist bracing low!
+        let targ_u = if side == 1 { vec(0.18, -0.18, -0.05) } else { vec(-0.22, -0.12, -0.20) }
+        let targ_f = if side == 1 { vec(-0.28, -0.16, 0.04) } else { vec(-0.14, -0.18, -0.20) }
+        let ur = swing(rest_u, targ_u)
+        let fr = swing(rest_f, targ_f)
+        connect(mut pose, UPPER_R + e, vec(s * 0.193, 0.0, 1.465), CLAVICLE_R + e, ur)
+        connect(mut pose, FORE_R + e, vec(s * 0.272, 0.023, 1.184), UPPER_R + e, fr)
+        connect(mut pose, HAND_R + e, vec(s * 0.353, -0.03, 0.925), FORE_R + e, fr)
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_rot, rot(12.0 + 4.0 * (t * 6.0 + k.to_f32()).sin(), 0.0, 0.0)))
+        }
+    }
+    pose
+}
+
+// Builds a HERO 3D Subdivided Billowing Crimson Diamond Kite + Bowed Bamboo Cross-Spars + 3D V-Bridle + Hourglass Origami Bow-Tie Tails!
+// Returns the world-space 3D grip point at the end of the middle ribbon tail (where Real 3D Small Flying Guap hangs!).
+priv fn a3_build_3d_kite(mut m: Mesh, center: V, rot_b: Basis, sc: f32, t: f32, str_len: f32) -> V {
+    let top = intro_xform(center, rot_b, vec(0.0, 0.66 * sc, -0.01 * sc))
+    let bot = intro_xform(center, rot_b, vec(0.0, -0.80 * sc, -0.01 * sc))
+    let lft = intro_xform(center, rot_b, vec(-0.57 * sc, 0.14 * sc, -0.055 * sc))
+    let rgt = intro_xform(center, rot_b, vec( 0.57 * sc, 0.14 * sc, -0.055 * sc))
+    let mid = intro_xform(center, rot_b, vec(0.0, 0.14 * sc, 0.095 * sc)) // aerodynamic wind-inflated 3D sail camber!
+    let fwd_n = unit(basis_mul(rot_b, vec(0.0, 0.0, 1.0)))
+
+    // 4 Subdivided 6x6 Curved Billowing Crimson Cloth Sail Quadrants (real wind-inflated belly & trailing edge ripple!)
+    let quads_v: [[V; 3]; 4] = [
+        [mid, top, lft], [mid, rgt, top], [mid, lft, bot], [mid, bot, rgt]
+    ]
+    let shades: [f32; 4] = [0.80, 1.08, 0.94, 1.04]
+    let sub_n = 6u32
+    for fi in 0u64..4u64 {
+        let p_c = quads_v[fi][0]; let p_a = quads_v[fi][1]; let p_b = quads_v[fi][2]
+        let sh_q = shades[fi]
+        let base_n = unit(cross(sub(p_a, p_c), sub(p_b, p_c)))
+        if dot(base_n, fwd_n) < 0.0 { base_n = neg(base_n) }
+        // Build barycentric grid for triangle (p_c, p_a, p_b) with smooth pillowed wind billow!
+        let pts_q: Vec<V> = Vec.with_capacity(28)
+        let nrm_q: Vec<V> = Vec.with_capacity(28)
+        for row in 0u32..(sub_n + 1) {
+            let cols = sub_n - row + 1
+            for col in 0u32..cols {
+                let u = row.to_f32() / sub_n.to_f32()
+                let v = col.to_f32() / sub_n.to_f32()
+                let w = 1.0 - u - v
+                let p0 = add(add(scale(p_c, w), scale(p_a, u)), scale(p_b, v))
+                // Smooth aerodynamic wind billow inside each sail quadrant + crisp cloth ripple near outer edge!
+                let belly = 27.0 * u * v * hi(0.0, w)
+                let edge_rip = (u + v) * (1.0 - absf(u - v)) * (t * 9.5 + u * 8.0 + v * 6.0 + fi.to_f32()).sin() * 0.012
+                let disp = (0.048 * belly + edge_rip) * sc
+                let pt = add(p0, scale(fwd_n, disp))
+                let tilt_u = (v * w - u * v) * 0.65
+                let tilt_v = (u * w - u * v) * 0.65
+                let dn = unit(add(base_n, add(scale(unit(sub(p_a, p_c)), -tilt_u * 0.35), scale(unit(sub(p_b, p_c)), -tilt_v * 0.35))))
+                pts_q.push(pt); nrm_q.push(dn)
+            }
+        }
+        // Emit subdivided triangles with subtle per-quadrant cloth highlight variation!
+        let v_start = m.points.len().to_u32()
+        for idx in 0u64..pts_q.len() {
+            let _ = a3_vtx(mut m, pts_q[idx], nrm_q[idx], pts_q[idx], A3_KITE_RED, sh_q, 0.0)
+        }
+        let row_off = 0u32
+        for row in 0u32..sub_n {
+            let len0 = sub_n - row + 1
+            let next_off = row_off + len0
+            for col in 0u32..(len0 - 1) {
+                let i0 = v_start + row_off + col
+                let i1 = i0 + 1
+                let i2 = v_start + next_off + col
+                mesh_face(mut m, i0, i1, i2, A3_KIND_WORLD)
+                if col + 1 < len0 - 1 {
+                    let i3 = i2 + 1
+                    mesh_face(mut m, i1, i3, i2, A3_KIND_WORLD)
+                }
+            }
+            row_off = next_off
+        }
+    }
+
+    // Crisp Dark Hand-Lashed Bamboo Cross-Spars standing 100% cleanly proud across the billowing front crimson sail + protruding tips!
+    let sr = 0.013 * sc
+    let spar_f = scale(fwd_n, 0.056 * sc)
+    let mid_f = add(mid, spar_f)
+    let top_tip = add(intro_xform(center, rot_b, vec(0.0, 0.70 * sc, -0.004 * sc)), scale(fwd_n, 0.018 * sc))
+    let bot_tip = add(intro_xform(center, rot_b, vec(0.0, -0.84 * sc, -0.004 * sc)), scale(fwd_n, 0.018 * sc))
+    let lft_tip = add(intro_xform(center, rot_b, vec(-0.61 * sc, 0.14 * sc, -0.052 * sc)), scale(fwd_n, 0.018 * sc))
+    let rgt_tip = add(intro_xform(center, rot_b, vec( 0.61 * sc, 0.14 * sc, -0.052 * sc)), scale(fwd_n, 0.018 * sc))
+    intro_tube(mut m, top_tip, mix(add(top, spar_f), mid_f, 0.50), mix(mid_f, add(bot, spar_f), 0.50), bot_tip, sr, 10, 6, A3_KITE_SPAR)
+    intro_tube(mut m, lft_tip, mix(add(lft, spar_f), mid_f, 0.50), mix(mid_f, add(rgt, spar_f), 0.50), rgt_tip, sr * 0.94, 10, 6, A3_KITE_SPAR)
+    // Center cross-lash binding knot
+    intro_sphere_kind(mut m, mid_f, splat(sr * 1.85), rot_b, 8, 6, A3_KITE_SPAR, 0.0, A3_KIND_WORLD)
+    // Stitched perimeter cord frame
+    intro_cyl(mut m, top, lft, sr * 0.72, sr * 0.72, 6, A3_KITE_SPAR, 0.0)
+    intro_cyl(mut m, top, rgt, sr * 0.72, sr * 0.72, 6, A3_KITE_SPAR, 0.0)
+    intro_cyl(mut m, bot, lft, sr * 0.72, sr * 0.72, 6, A3_KITE_SPAR, 0.0)
+    intro_cyl(mut m, bot, rgt, sr * 0.72, sr * 0.72, 6, A3_KITE_SPAR, 0.0)
+
+    // Real 3D V-Bridle Harness + Taut Crimson Kite String!
+    if str_len > 0.01 {
+        let bridle = intro_xform(center, rot_b, vec(0.0, -0.04 * sc, 0.36 * sc))
+        let br_r = 0.0036 * hi(0.6, sc)
+        intro_cyl(mut m, top, bridle, br_r, br_r, 4, A3_KITE_SPAR, 0.0)
+        intro_cyl(mut m, mid, bridle, br_r, br_r, 4, A3_KITE_SPAR, 0.0)
+        intro_cyl(mut m, bot, bridle, br_r, br_r, 4, A3_KITE_SPAR, 0.0)
+        let s1 = add(bridle, vec(-0.08 * str_len, -0.34 * str_len, 0.02))
+        let s2 = add(bridle, vec(-0.14 * str_len, -0.68 * str_len, 0.04))
+        let s3 = add(bridle, vec(-0.18 * str_len, -str_len, 0.05))
+        intro_tube(mut m, bridle, s1, s2, s3, 0.0048 * hi(0.6, sc), 10, 5, A3_KITE_RED)
+    }
+
+    // 3 Fluttering 3D Ribbon Tails with Double-Winged Hourglass Origami Bow-Ties (><)!
+    let anchors: [V; 3] = [lft, bot, rgt]
+    let dirs: [V; 3] = [unit(vec(-0.92, -0.34, -0.06)), unit(vec(-0.82, -0.57, -0.04)), unit(vec(-0.46, -0.88, -0.08))]
+    let lens: [f32; 3] = [1.48 * sc, 1.64 * sc, 1.28 * sc]
+    let grip_pt = bot
+    for ti in 0u64..3u64 {
+        let a0 = anchors[ti]
+        let d_v = dirs[ti]
+        let perp_v = unit(cross(d_v, vec(0.0, 0.0, 1.0)))
+        let L = lens[ti]
+        let steps = 16u32
+        let prev = a0
+        for st in 1u32..(steps + 1) {
+            let u = st.to_f32() / steps.to_f32()
+            let wave = (u * 7.8 - t * 7.2 + ti.to_f32() * 1.9).sin() * (0.062 + 0.072 * u) * sc
+            let z_wob = (u * 5.4 - t * 5.2 + ti.to_f32()).cos() * 0.045 * sc
+            let cur = add(add(a0, scale(d_v, u * L)), add(scale(perp_v, wave), vec(0.0, 0.0, z_wob)))
+            intro_cyl(mut m, prev, cur, 0.0062 * sc, 0.0052 * sc, 5, A3_KITE_RED, 0.94)
+            // Fluttering 3D Double-Winged Origami Bow-Tie (`><`) + center knot on alternating segments!
+            if (st % 2) == 1 && st < steps {
+                let knot = mix(prev, cur, 0.5)
+                let seg_d = unit(sub(cur, prev))
+                let wing_s = unit(cross(seg_d, vec(0.0, 0.0, 1.0)))
+                let fl_z = (t * 11.0 + st.to_f32() * 1.7 + ti.to_f32()).sin() * 0.024 * sc
+                let bow_w = 0.088 * sc
+                let bow_h = 0.042 * sc
+                for ws in [-1.0f32, 1.0f32] {
+                    let w_up = add(add(knot, scale(wing_s, ws * bow_w)), add(scale(seg_d,  bow_h), vec(0.0, 0.0, ws * fl_z)))
+                    let w_dn = add(add(knot, scale(wing_s, ws * bow_w)), add(scale(seg_d, -bow_h), vec(0.0, 0.0, -ws * fl_z)))
+                    let bn = unit(cross(sub(w_up, knot), sub(w_dn, knot)))
+                    let sh_b = if ws > 0.0 { 1.08f32 } else { 0.82f32 }
+                    let i0 = a3_vtx(mut m, knot, bn, knot, A3_KITE_RED, sh_b, 0.0)
+                    let i1 = a3_vtx(mut m, w_up, bn, w_up, A3_KITE_RED, sh_b, 0.0)
+                    let i2 = a3_vtx(mut m, w_dn, bn, w_dn, A3_KITE_RED, sh_b, 0.0)
+                    mesh_face(mut m, i0, i1, i2, A3_KIND_WORLD)
+                }
+                intro_sphere_kind(mut m, knot, splat(0.013 * sc), Basis {}, 6, 4, A3_KITE_SPAR, 0.0, A3_KIND_WORLD)
+            }
+            if ti == 1 && st == steps { grip_pt = cur }
+            prev = cur
+        }
+    }
+    grip_pt
+}
+
+// =============================================================================
+// REAL 3D Cinema-Grade Raytracer (`Act3WorldShot` implementing `Shader`)
+// =============================================================================
+
+struct Act3WorldShot {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    t: f32,
+    sky_mode: u32,
+    nc_dome: IntroNcSkyDome,
+    sun_dir: V,
+    sun_col: V,
+    ambient_col: V,
+    exposure: f32,
+    shadows: bool,
+    cd_spin: f32,
+    // Special 3D effects switches:
+    squint_eyes: bool,
+    glasses_lift: f32,
+    rain_veil: bool,
+    ghost_echo: f32,
+    beam_u: f32,
+    surfer_rings: bool,
+    surfer_cx: f32,
+    surfer_cy: f32,
+    sunburst_u: f32,
+    flash_u: f32,
+    spin_glow: f32
+}
+
+priv fn a3_world_default(move mesh: Mesh, camera: Lens, w: u64, h: u64, t: f32, sky_mode: u32) -> Act3WorldShot {
+    Act3WorldShot {
+        mesh: move mesh, camera, aspect: w.to_f32() / h.to_f32(), t, sky_mode,
+        nc_dome: IntroNcSkyDome {},
+        sun_dir: unit(vec(-0.42, 0.68, 0.60)),
+        sun_col: vec(1.85, 1.66, 1.38),
+        ambient_col: vec(0.42, 0.40, 0.48),
+        exposure: 0.72,
+        shadows: true,
+        cd_spin: t * 2.5,
+        squint_eyes: false, glasses_lift: 0.0, rain_veil: false, ghost_echo: 0.0,
+        beam_u: 0.0, surfer_rings: false, surfer_cx: 0.26, surfer_cy: 0.40,
+        sunburst_u: 0.0, flash_u: 0.0, spin_glow: 0.0
+    }
+}
+
+priv fn a3_shade_sil(scene: Act3WorldShot, n: V, wo: V) -> V {
+    // Crisp deep matte obsidian silhouette with luminous anime backlit grazing rim halo (silver in 3C/3G, warm champagne-gold in 3H!)
+    let nv = sat(dot(n, wo))
+    // Pure velvety anime obsidian silhouette with whisper-soft outer backlit contour (ZERO gray internal banding!)
+    let rim = p5(1.0 - nv) * smooth(0.20, 0.0, nv)
+    let rim_c = if scene.sunburst_u > 0.1 { vec(0.42, 0.32, 0.16) } else { vec(0.12, 0.11, 0.14) }
+    add(vec(0.014, 0.012, 0.014), scale(rim_c, rim * (0.035 + 0.085 * scene.sunburst_u)))
+}
+
+priv fn a3_shade_world(scene: Act3WorldShot, v: Vertex, n: V, g: V, wo: V, mut rng: Stream) -> V {
+    let id = (v.attr.x + 0.5).to_u32()
+    let p = v.p
+    if id == A3_SIL_DARK {
+        return a3_shade_sil(scene, n, wo)
+    }
+    if id == A3_BUBBLE {
+        // Translucent refractive 3D water bubble (exact extra_03.png!)
+        let nv = sat(dot(n, wo))
+        let fres = p5(1.0 - nv)
+        let rd = unit(reflect(neg(wo), n))
+        let env = a3_scene_sky(scene, rd)
+        let refr_d = unit(add(neg(wo), scale(n, -0.18)))
+        let bg_r = mix(a3_scene_sky(scene, refr_d), vec(0.68, 0.56, 0.36), smooth(0.0, -0.35, refr_d.y))
+        let sp = sat(dot(n, unit(add(scene.sun_dir, wo)))).pow(110.0)
+        return add(mix(scale(bg_r, 0.92), scale(env, 1.35), 0.18 + 0.78 * fres), splat(sp * 2.6))
+    }
+
+    let alb = vec(0.5, 0.5, 0.5)
+    let rough = 0.65f32
+    let wrap = 0.12f32
+    let emit = V {}
+    if id == A3_TERRAIN {
+        let n1 = intro_fbm(vec(p.x * 0.18, p.z * 0.18, 1.2), 3)
+        let n2 = intro_fbm(vec(p.x * 1.9, p.z * 0.95, 3.5), 2)
+        let straw = noise(vec(p.x * 26.0 + p.z * 7.0, p.z * 12.0, 2.0))
+        let cshad = 0.44 + 0.56 * smooth(-0.18, 0.22, intro_fbm(vec(p.x * 0.052 + scene.t * 0.08, p.z * 0.072, 8.1), 2))
+        let c0 = mix(vec(0.44, 0.27, 0.10), vec(0.76, 0.52, 0.21), sat(0.48 + 0.72 * n1 + 0.24 * n2))
+        alb = scale(mix(vec(0.22, 0.13, 0.055), c0, sat(0.54 + 0.52 * n2)), (0.86 + 0.26 * straw) * mixf(1.0, cshad, smooth(5.0, 22.0, -p.z)))
+        rough = 0.90; wrap = 0.22
+    } else if id == A3_GRASS {
+        let tip = sat(v.local.y)
+        let sh = hi(0.5, v.attr.y)
+        alb = scale(mix(vec(0.32, 0.19, 0.07), vec(0.95, 0.72, 0.32), tip.pow(0.82)), sh)
+        // Lush backlit sunlit golden-wheat tip translucency!
+        let sun_b = 0.45 + 0.55 * sat(dot(neg(n), scene.sun_dir))
+        emit = scale(vec(0.28, 0.18, 0.045), tip * tip * sun_b * sh * 0.40)
+        rough = 0.72; wrap = 0.48
+    } else if id == A3_OAK_BARK {
+        let bk = intro_fbm(vec(p.x * 6.5, p.y * 8.5, p.z * 6.5), 3)
+        let cr = smooth(0.15, 0.65, noise(vec(p.x * 22.0, p.y * 10.0, p.z * 22.0)))
+        alb = mix(vec(0.08, 0.05, 0.03), vec(0.28, 0.17, 0.095), sat(0.45 + 0.65 * bk + 0.22 * cr))
+        rough = 0.92
+    } else if id == A3_OAK_LEAF {
+        // Lush backlit California Live Oak anime cel-foliage: deep emerald-pine shadow pockets -> warm sunlit olive crowns!
+        let lf = intro_fbm(scale(p, 2.6), 3)
+        let sh = hi(0.38, v.attr.y)
+        let top_lit = smooth(-0.25, 0.55, n.y + lf * 0.42)
+        alb = scale(mix(vec(0.055, 0.088, 0.032), vec(0.40, 0.43, 0.13), sat(0.35 + 0.65 * top_lit)), sh)
+        let back_l = sat(dot(neg(n), scene.sun_dir)) * 0.55 + 0.45 * p5(1.0 - sat(dot(n, wo)))
+        emit = scale(vec(0.26, 0.29, 0.075), back_l * top_lit * sh * 0.36)
+        rough = 0.84; wrap = 0.34
+    } else if id == A3_KITE_RED {
+        // Luminous translucent crimson-scarlet billowing kite silk with warm backlit sun glow!
+        let sh = hi(0.65, v.attr.y)
+        let cloth_w = 0.96 + 0.06 * noise(scale(p, 18.0))
+        alb = scale(vec(0.96, 0.058, 0.048), sh * cloth_w)
+        let back_k = sat(dot(neg(n), scene.sun_dir)) * 0.55 + 0.45 * p5(1.0 - sat(dot(n, wo)))
+        emit = scale(vec(0.42, 0.038, 0.020), sh * (0.48 + 0.72 * back_k))
+        rough = 0.34; wrap = 0.38
+    } else if id == A3_KITE_SPAR {
+        alb = vec(0.06, 0.03, 0.02); rough = 0.55
+    } else if id == A3_ROCK_DARK {
+        // Faceted jagged dark volcanic/shadow basalt staying rich charcoal with crisp prismatic rim edge during beam blast!
+        let tex = 0.75 + 0.35 * noise(scale(v.local, 14.0))
+        alb = scale(vec(0.038, 0.036, 0.042), tex)
+        rough = 0.86
+        if scene.beam_u > 0.02 {
+            let to_b = unit(sub(vec(0.0, 2.4, -4.5), p))
+            let b_nl = sat(dot(n, to_b))
+            let fres = p5(1.0 - sat(dot(n, wo)))
+            let pr = a3_rainbow(p.x * 0.20 + p.y * 0.16 + scene.t)
+            emit = scale(pr, b_nl * (0.10 + 1.25 * fres) * 0.68)
+        }
+    }
+
+    let o = add(p, scale(g, 0.0015))
+    let nl = dot(n, scene.sun_dir)
+    let vis = 1.0f32
+    if scene.shadows && nl > 0.01 && id != A3_GRASS {
+        let (kt, kb) = a3_onb(scene.sun_dir)
+        let kr = 0.06 * rng.next().sqrt(); let kp = TAU * rng.next()
+        let sd = unit(add(scene.sun_dir, add(scale(kt, kr * kp.cos()), scale(kb, kr * kp.sin()))))
+        if trace(scene.mesh, Ray { o, d: sd }, SOLID_MASK, 22.0, true).id >= 0 { vis = 0.18 }
+    }
+    // 1-Bounce Hemisphere Ambient Occlusion!
+    let ao_d = a3_cosine(n, rng.next(), rng.next())
+    let ao_len = if id == A3_GRASS { 0.16f32 } else if id == A3_ROCK_DARK { 0.85f32 } else { 1.25f32 }
+    let ao_h = trace(scene.mesh, Ray { o, d: ao_d }, SOLID_MASK, ao_len, false)
+    let ao_min = if id == A3_GRASS { 0.56f32 } else { 0.26f32 }
+    let ao = if ao_h.id < 0 { 1.0f32 } else { ao_min + (1.0 - ao_min) * sat(ao_h.t / ao_len) }
+
+    let diff_u = sat((nl + wrap) / (1.0 + wrap)) * vis
+    let hemi = 0.5 + 0.5 * n.y
+    let amb = mix(vec(0.28, 0.21, 0.14), scene.ambient_col, hemi)
+    let diff = mul(alb, add(amb, scale(scene.sun_col, diff_u)))
+    let hv = unit(add(scene.sun_dir, wo))
+    let sp_p = lo(80.0, hi(6.0, 2.0 / hi(0.01, rough * rough * rough * rough) - 2.0))
+    let spec = scale(scene.sun_col, sat(dot(n, hv)).pow(sp_p) * (0.04 + 0.28 * (1.0 - rough)) * vis)
+    // Backlit rim light on rocks & foliage
+    let rim = p5(1.0 - sat(dot(n, wo))) * (if id == A3_ROCK_DARK { 0.26 } else { 0.08 })
+    add(emit, scale(add(add(diff, spec), scale(scene.ambient_col, rim)), ao))
+}
+
+// Crisp 3-band high-budget 90s anime cel shading terminator (matches V3 intro_core.blood!)
+priv fn a3_anime_cel_ramp(x: f32, sharp: f32) -> f32 {
+    let b1 = smooth(0.14, 0.22, x)
+    let b2 = smooth(0.54, 0.64, x)
+    let cel = 0.07 + 0.41 * b1 + 0.52 * b2
+    mixf(x, cel, sharp)
+}
+
+// Studio-grade 3D Character & Real 3D Guapagatchi V3 Hard-Stepped Anime Cel Shading (exact Flight9/FieldDesk look + > < eyes!)
+priv fn a3_shade_guapa_or_char(scene: Act3WorldShot, v: Vertex, n: V, g: V, wo: V, is_guapa: bool, mut rng: Stream) -> V {
+    let k = (v.attr.z + 0.5).to_i32()
+    let c = v.local
+
+    // 1. REAL 3D Guapagatchi Specular White Glasses Lenses (k == 4 in stage.p9!)
+    if is_guapa && k == 4 {
+        let diag = fract((v.p.x + v.p.y) * 5.2 + 0.25)
+        let sheen = smooth(0.14, 0.28, diag) * (1.0 - smooth(0.46, 0.58, diag))
+        let nv = sat(dot(n, wo))
+        let lens_c = mix(vec(1.52, 1.54, 1.60), vec(2.45, 2.48, 2.58), 0.32 + 0.68 * sheen + 0.22 * p5(1.0 - nv))
+        // When glasses sit cleanly OVER eyes in 3B (glasses_lift < 0.38), render crisp bold `>` `<` eyes CENTERED inside both lenses (exact strip_3B.png!)
+        if scene.squint_eyes && scene.glasses_lift < 0.40 {
+            let vis_e = 1.0 - smooth(0.14, 0.40, scene.glasses_lift)
+            let ex = v.p.x; let ey = v.p.y - 0.728
+            let d1 = a3_sd_seg(ex, ey, -0.118,  0.017, -0.068, 0.0)
+            let d2 = a3_sd_seg(ex, ey, -0.118, -0.017, -0.068, 0.0)
+            let d3 = a3_sd_seg(ex, ey,  0.118,  0.017,  0.068, 0.0)
+            let d4 = a3_sd_seg(ex, ey,  0.118, -0.017,  0.068, 0.0)
+            let de = lo(lo(d1, d2), lo(d3, d4)) - 0.0068
+            lens_c = mix(lens_c, vec(0.03, 0.025, 0.025), a3_cov(de, 0.0022) * vis_e)
+        }
+        return lens_c
+    }
+    if k == GLINT { return scale(c, 3.2) }
+    if k == STRIPE {
+        let a = v.attr.x; let ty = v.attr.y * 56.0
+        c = add(mul(c, vec(0.84, 0.83, 0.82)), scale(vec(0.088, 0.084, 0.080), bell((fract(a + 0.5) - 0.5) / 0.080)))
+        c = scale(c, 1.0 + 0.028 * (TAU * 7.0 * (a + ty)).sin() + 0.048 * noise(vec(a * 6.0, ty * 5.0, 3.0)))
+    }
+    if is_guapa && k == 0 {
+        // Warm authentic grey-taupe Guapagatchi skin (matching Flight.png & extra_02.png!)
+        c = vec(0.32, 0.30, 0.29)
+        // Expressive `>` `<` anime squinted eyes painted directly onto his real 3D face skin!
+        if scene.squint_eyes && v.p.z > 0.10 && v.p.y > 0.64 && v.p.y < 0.80 {
+            let ex = v.p.x; let ey = v.p.y - 0.718
+            let d1 = a3_sd_seg(ex, ey, -0.112, 0.018, -0.064, 0.0)
+            let d2 = a3_sd_seg(ex, ey, -0.112, -0.018, -0.064, 0.0)
+            let d3 = a3_sd_seg(ex, ey,  0.112, 0.018,  0.064, 0.0)
+            let d4 = a3_sd_seg(ex, ey,  0.112, -0.018,  0.064, 0.0)
+            let de = lo(lo(d1, d2), lo(d3, d4)) - 0.0062
+            c = mix(c, vec(0.015, 0.013, 0.012), a3_cov(de, 0.0022))
+        }
+    }
+    if k == HAIR { c = scale(c, if is_guapa { 1.45 } else { 0.80 }) }
+    if k == 10 { c = vec(0.90, 0.88, 0.86) } // crisp white shirt collar & cuffs
+    if k == 11 { c = vec(0.032, 0.030, 0.034) } // sleek jet-black silk tie
+
+    let o = add(v.p, scale(g, 0.0010))
+    let (kt, kb) = a3_onb(scene.sun_dir)
+    let kr = 0.022 * rng.next().sqrt(); let kp = TAU * rng.next()
+    let key = unit(add(scene.sun_dir, add(scale(kt, kr * kp.cos()), scale(kb, kr * kp.sin()))))
+    let nl = dot(n, key)
+    let vis = 1.0f32
+    if scene.shadows && nl > 0.0 {
+        if trace(scene.mesh, Ray { o, d: key }, SOLID_MASK, 18.0, true).id >= 0 { vis = 0.10 }
+    } else if nl <= 0.0 {
+        vis = 0.10
+    }
+    // Buttery-clean low-variance contact AO (eliminates 4-spp skin/collar grain while keeping crisp cloth/collar crevices!)
+    let ao_d = a3_cosine(n, rng.next(), rng.next())
+    let ao_len = if is_guapa { 0.20f32 } else { 0.24f32 }
+    let ao_h = trace(scene.mesh, Ray { o, d: ao_d }, SOLID_MASK, ao_len, false)
+    let is_skin = (k == SKIN) || (k == LIP)
+    let ao_floor = if is_skin || k == 10 || k == EYE || k == IRIS || (is_guapa && k == 0) { 0.80f32 } else { 0.54f32 }
+    let ao = if ao_h.id < 0 { 1.0f32 } else { ao_floor + (1.0 - ao_floor) * sat(ao_h.t / ao_len) }
+
+    let nv = sat(dot(n, wo))
+    let fres = p5(1.0 - nv)
+    if k == METAL || k == BRASS || (is_guapa && k == 14) {
+        let rd = unit(reflect(neg(wo), n))
+        let env = a3_scene_sky(scene, rd)
+        let sp = sat(dot(n, unit(add(key, wo)))).pow(48.0) * vis
+        return scale(add(mul(add(scale(c, 0.8), splat(0.2)), scale(env, 1.35)), scale(scene.sun_col, sp * 1.5)), ao)
+    }
+
+    // V3 Hard-Stepped 3-Band High-Budget 90s Anime Cel Shading + Deep Cloth-Fold Shadow Planes!
+    let is_gloss = (k == LEATHER) || (k == BUTTON) || (is_guapa && (k == 12 || k == 13))
+    let wrap = if is_skin { 0.16f32 } else if k == EYE || k == IRIS { 0.34f32 } else { 0.02f32 }
+    let raw_lit = sat((nl + wrap) / (1.0 + wrap)) * vis
+    let cel_sharp = if k == EYE || k == IRIS { 0.35f32 } else if k == STRIPE { 0.92f32 } else { 0.86f32 }
+    let diff_u = a3_anime_cel_ramp(raw_lit, cel_sharp)
+
+    let hemi = 0.5 + 0.5 * n.y
+    let shad_tint = if is_guapa && k == 0 { vec(0.26, 0.24, 0.25) }
+                    else if is_skin { vec(0.28, 0.14, 0.10) }
+                    else { vec(0.14, 0.15, 0.22) }
+    let amb = mix(shad_tint, scale(scene.ambient_col, 0.84), hemi)
+    if k == STRIPE {
+        // Crisp high-contrast anime shadow fold tone inside blazer pleats, sleeves & lapels!
+        amb = scale(amb, 0.56 + 0.44 * smooth(0.08, 0.36, raw_lit))
+    }
+    let sun_gain = if k == STRIPE { 1.30f32 } else if is_guapa && k == 0 { 1.12f32 } else { 1.20f32 }
+
+    let hv = unit(add(key, wo))
+    let sp_pow = if is_gloss { 56.0f32 } else if k == HAIR { 28.0f32 } else if is_skin { 26.0f32 } else { 20.0f32 }
+    let sp_str = if is_gloss { 0.68f32 } else if k == HAIR { 0.20f32 } else if is_skin { 0.08f32 } else { 0.028f32 }
+    let sp_base = sat(dot(n, hv)).pow(sp_pow)
+    let sp_cel = if is_gloss { mixf(sp_base, smooth(0.28, 0.46, sp_base), 0.65) } else { sp_base }
+    let spec = scale(scene.sun_col, sp_cel * sp_str * vis)
+
+    let rim_col = if scene.surfer_rings { a3_rainbow(v.p.x * 0.9 + v.p.y * 0.6 + scene.t) } else { vec(1.15, 0.98, 0.72) }
+    let rim = scale(rim_col, fres * (0.24 + 0.55 * sat(dot(n, unit(vec(0.2, 0.7, -0.6))))) * (if scene.surfer_rings { 0.95 } else { 0.38 }))
+    let wool_sheen = if k == STRIPE {
+        scale(vec(0.45, 0.48, 0.58), 0.11 * (1.0 - nv).pow(2.8) * (0.35 + 0.65 * hemi))
+    } else { V {} }
+
+    // Crisp bold hand-inked 90s anime silhouette & fold contour darkening!
+    let edge_ink = if k == EYE || k == IRIS || k == GLINT { 1.0f32 }
+                   else if is_guapa { 0.18 + 0.82 * ease(0.06, 0.26, nv) }
+                   else { 0.26 + 0.74 * ease(0.06, 0.23, nv) }
+    scale(add(mul(c, add(amb, scale(scene.sun_col, diff_u * sun_gain))), add(add(spec, rim), wool_sheen)), ao * edge_ink)
+}
+
+impl Shader for Act3WorldShot {
+    fn shade(scene: Act3WorldShot, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let ray = intro_ray_for(scene.camera, scene.aspect, u, v, s)
+        let seed = hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x3a91c5d)
+        let rng = Stream { state: seed }
+
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        let raw = V {}
+        let hit_char = false
+        let t_hit = if h.id < 0 { 1.0e5f32 } else { h.t }
+        if h.id < 0 {
+            raw = a3_scene_sky(scene, ray.d)
+        } else {
+            let pt = sample(scene.mesh, h)
+            let kind = scene.mesh.faces[h.id.to_u64()].kind
+            let g0 = geometric_normal(scene.mesh, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+            if kind == A3_KIND_CD {
+                let irid = disc10(n, pt.attr, scene.t, scene.cd_spin)
+                let nv = sat(dot(n, wo))
+                let ang = pt.attr.y.atan2(pt.attr.x)
+                let rb = a3_rainbow(ang / PI * 2.0 + scene.cd_spin * 0.45)
+                let r_d = length(vec(pt.attr.x, pt.attr.y, 0.0))
+                let hub = smooth(0.32, 0.24, r_d)
+                let cd_c = mix(mix(irid, scale(rb, 1.45), 0.52), vec(0.95, 0.97, 1.02), hub * 0.72)
+                raw = add(cd_c, splat(p5(1.0 - nv) * 0.55))
+            } else if kind == A3_KIND_GUAPA || kind == A3_KIND_CHAR {
+                hit_char = true
+                raw = a3_shade_guapa_or_char(scene, pt, n, g, wo, kind == A3_KIND_GUAPA, mut rng)
+            } else if kind == A3_KIND_SIL {
+                raw = a3_shade_sil(scene, n, wo)
+            } else {
+                raw = a3_shade_world(scene, pt, n, g, wo, mut rng)
+            }
+            // Atmospheric aerial perspective on far distant California hills!
+            let fog = smooth(16.0, 95.0, h.t)
+            if fog > 0.001 {
+                let fog_c = a3_scene_sky(scene, ray.d)
+                raw = mix(raw, fog_c, fog * 0.72)
+            }
+        }
+
+        // Delicate falling vertical dust/rain veil under the dark basalt swarm (Shots 3C & 3G!)
+        if scene.rain_veil && u > 0.46 && u < 0.80 && v > 0.16 && v < 0.86 {
+            let env = (-sq((u - 0.65) / 0.10)).exp() * smooth(0.14, 0.30, v) * smooth(0.88, 0.72, v)
+            let st1 = smooth(0.55, 0.94, noise(vec(u * 260.0, v * 9.0 - scene.t * 4.5, 2.2)) * 0.5 + 0.5)
+            let st2 = smooth(0.60, 0.95, noise(vec(u * 420.0 + 3.1, v * 14.0 - scene.t * 6.0, 5.1)) * 0.5 + 0.5)
+            raw = mix(raw, vec(0.45, 0.42, 0.46), env * (st1 * 0.22 + st2 * 0.16))
+        }
+
+        // Subtle ghostly warm atmospheric aura around ridge silhouette before beam eruption (ZERO hard bounding box!)
+        if scene.ghost_echo > 0.01 {
+            let gr = length(vec((u - 0.62) * 5.2, (v - 0.78) * 2.4, 0.0))
+            if gr < 1.8 {
+                let gm = (-gr * gr * 4.5).exp() * scene.ghost_echo * 0.18
+                raw = add(raw, scale(vec(0.45, 0.35, 0.42), gm))
+            }
+        }
+
+        // MASSIVE VOLUMETRIC PRISMATIC RAINBOW ENERGY BEAM + PLASMA RING + CORNER COMETS (Shot 3G — exact o_0203..0208!)
+        if scene.beam_u > 0.001 {
+            let p = sat(scene.beam_u)
+            let ap_x = 0.50f32; let ap_y = 0.34f32
+            // At ignition (p < 0.06, f=1510..1511), blinding wide white-magenta dome erupts right under the huge dark cloud!
+            if p < 0.07 {
+                let ig = 1.0 - smooth(0.02, 0.07, p)
+                let ig_r = length(vec((u - 0.50) * 1.15, (v - 0.92) * 2.1, 0.0))
+                let dome = (-ig_r * ig_r * 4.5).exp()
+                raw = add(raw, add(scale(vec(2.2, 1.35, 2.2), dome * ig), scale(vec(3.4, 3.3, 3.4), (-ig_r * ig_r * 14.0).exp() * ig)))
+            }
+            let b_rise = smooth(0.0, 0.06, p)
+            let tip_y = mixf(0.95, ap_y, b_rise)
+            if v >= tip_y - 0.03 {
+                let h_frac = sat((v - tip_y) / hi(0.05, 1.02 - tip_y))
+                let half_w = (0.048 + 0.375 * h_frac) * (0.96 + 0.04 * (scene.t * 28.0).sin())
+                let rel = absf(u - ap_x) / hi(0.01, half_w)
+                if rel < 1.34 {
+                    let top_clip = smooth(tip_y - 0.022, tip_y + 0.024, v)
+                    let flow = 0.88 + 0.12 * ((rel * 20.0 + v * 10.0 - scene.t * 24.0).sin())
+                    let spec_p = if u < ap_x { 0.44 + rel * 0.52 } else { 0.52 - rel * 0.54 }
+                    let pr = a3_rainbow(spec_p)
+                    let outer_e = smooth(1.28, 0.70, rel) * top_clip
+                    let core_e = smooth(0.45, 0.15, rel) * top_clip
+                    let beam_hdr = add(scale(pr, outer_e * flow * 1.65), scale(vec(2.65, 2.58, 2.72), core_e))
+                    raw = add(scale(raw, 1.0 - outer_e * 0.90), beam_hdr)
+                }
+            }
+            // Crisp expanding horizontal iridescent rainbow plasma shockwave ring!
+            if p > 0.03 {
+                let rx_r = mixf(0.28, 0.58, ease(0.03, 0.95, p))
+                let ry_r = mixf(0.068, 0.135, ease(0.03, 0.95, p))
+                let rdx = (u - ap_x) / rx_r
+                let rdy = (v - (ap_y + 0.024)) / ry_r
+                let rr = (rdx * rdx + rdy * rdy).sqrt()
+                let rang = rdy.atan2(rdx)
+                let crackle = 0.028 * (rang * 9.0 - scene.t * 11.0).sin() + 0.018 * (rang * 18.0 + scene.t * 9.0).cos()
+                let rd = absf(rr - (1.0 + crackle))
+                let rth = 0.108 * (1.0 - p * 0.18)
+                if rd < rth * 2.0 {
+                    let rc = smooth(rth * 0.46, 0.0, rd)
+                    let rg = smooth(rth * 1.9, 0.0, rd)
+                    let rcol = a3_rainbow(rang / TAU * 2.5 + scene.t * 1.2)
+                    raw = add(raw, add(scale(rcol, rg * 1.55), scale(vec(2.1, 2.1, 2.1), rc)))
+                }
+            }
+            // Crisp diagonal shooting rainbow corner comets!
+            let c_angs: [f32; 4] = [-2.52, -0.58, 0.34, 2.78]
+            for ci in 0u64..4u64 {
+                let ang = c_angs[ci]; let ca = ang.cos(); let sa = ang.sin()
+                let qx = (u - ap_x) * scene.aspect; let qy = v - ap_y
+                let al = qx * ca + qy * sa; let pd = absf(-qx * sa + qy * ca)
+                let hd = 0.24 + p * (0.95 + 0.14 * (ci % 2).to_f32())
+                if al > 0.18 && al < hd + 0.22 {
+                    let tm = smooth(hd + 0.20, hd - 0.16, al) * smooth(0.16, 0.36, al)
+                    let wid = 0.009 + 0.015 * sat((al - 0.20) / 0.80)
+                    let rm = smooth(wid * 1.9, 0.0, pd) * tm
+                    if rm > 0.01 {
+                        let rc = a3_rainbow(pd / hi(0.005, wid) * 0.65 + ci.to_f32() * 0.31)
+                        let core = smooth(wid * 0.45, 0.0, pd) * tm
+                        raw = add(raw, add(scale(rc, rm * 1.60), scale(vec(1.95, 1.95, 1.95), core)))
+                    }
+                }
+            }
+            let ap_r = length(vec((u - ap_x) * scene.aspect, (v - ap_y) * 2.2, 0.0))
+            raw = add(raw, scale(vec(1.95, 1.88, 1.80), (-ap_r * ap_r * 46.0).exp()))
+        }
+
+        // CRISP VOLUMETRIC GOLDEN SUNBURST SHAFT + SWIRLING PRISMATIC RAINBOW SURFER RINGS (Shot 3H — exact key_11.png!)
+        if scene.sunburst_u > 0.01 {
+            let sun_x = 0.715f32; let sun_y = 0.205f32
+            let sr = length(vec((u - sun_x) * scene.aspect, v - sun_y, 0.0))
+            let sg = (-sr * sr * 44.0).exp() * 1.05 + (-sr * sr * 11.0).exp() * 0.28
+            raw = add(raw, scale(vec(1.22, 1.04, 0.66), sg * scene.sunburst_u))
+            if v > sun_y - 0.015 {
+                let ch = sat((v - sun_y) / 0.80)
+                let cw = 0.022 + 0.108 * ch
+                let bm = smooth(cw * 1.28, 0.0, absf(u - sun_x)) * smooth(sun_y - 0.015, sun_y + 0.07, v)
+                // Keep backlit silhouette crisp deep obsidian inside the golden sunbeam shaft!
+                let fig_mask = if h.id >= 0 && t_hit < 12.0 && u > 0.60 && v > 0.52 && v < 0.90 { 0.08f32 } else { 1.0f32 }
+                raw = add(raw, scale(vec(1.12, 0.96, 0.58), bm * 0.36 * scene.sunburst_u * fig_mask))
+            }
+            // Crisp dissipating overhead rainbow plasma arc + pointed upper-right streaks (exact key_11.png!)
+            let adx = (u - 0.64) / 0.36; let ady = (v - 0.29) / 0.095
+            let ar = (adx * adx + ady * ady).sqrt(); let aang = ady.atan2(adx)
+            if ady < 0.22 {
+                let wob = 0.028 * (aang * 13.0 - scene.t * 9.0).sin()
+                let ad = absf(ar - (1.0 + wob))
+                let am = smooth(0.11, 0.0, ad) * smooth(0.20, -0.15, ady) * smooth(0.40, 0.52, u)
+                if am > 0.005 {
+                    let rc = a3_rainbow(u * 4.5 + scene.t * 0.8)
+                    raw = add(raw, add(scale(rc, am * 1.35), scale(vec(1.6, 1.5, 1.4), smooth(0.04, 0.0, ad) * am)))
+                }
+            }
+            let s1 = a3_sd_seg(u, v, 0.84, 0.16, 1.04, -0.02)
+            let s2 = a3_sd_seg(u, v, 0.86, 0.32, 1.06, 0.44)
+            let tu = smooth(0.82, 0.98, u)
+            let ds = lo(s1, s2); let sw = 0.004 + 0.019 * tu
+            if ds < sw && u > 0.82 {
+                let sm = smooth(sw, 0.0, ds) * tu
+                let rc = a3_rainbow((u + v) * 6.0)
+                raw = add(raw, add(scale(rc, sm * 1.45), scale(vec(1.6, 1.6, 1.6), smooth(sw * 0.35, 0.0, ds) * sm)))
+            }
+        }
+        if scene.surfer_rings && !hit_char {
+            // Sleek concentric swirling prismatic rainbow rings tightly hugging the tilted 3D rainbow CD!
+            let (dx_r, dy_r) = a3_rot2((u - scene.surfer_cx) * scene.aspect, v - scene.surfer_cy, -0.28)
+            let ring_r = ((dx_r / 0.38) * (dx_r / 0.38) + (dy_r / 0.115) * (dy_r / 0.115)).sqrt()
+            let ring_ang = (dy_r / 0.115).atan2(dx_r / 0.38)
+            let out_d = absf(ring_r - 1.16)
+            if out_d < 0.22 {
+                let sw = 0.62 + 0.38 * (ring_ang * 2.0 - scene.t * 7.0).sin()
+                let rm = smooth(0.20, 0.0, out_d) * sw
+                let rc = a3_rainbow(ring_r * 3.8 + ring_ang / TAU + scene.t * 0.6)
+                raw = add(raw, add(scale(rc, rm * 1.45), scale(vec(1.5, 1.5, 1.5), smooth(0.042, 0.0, out_d) * rm)))
+            }
+            let in_d = absf(ring_r - 0.72)
+            if in_d < 0.14 {
+                let sw2 = 0.56 + 0.44 * (ring_ang * 3.0 + scene.t * 11.0).cos()
+                let im = smooth(0.13, 0.0, in_d) * sw2
+                let rc2 = a3_rainbow(ring_ang / TAU * 2.0 - scene.t)
+                raw = add(raw, add(scale(rc2, im * 1.25), scale(vec(1.6, 1.6, 1.6), smooth(0.036, 0.0, in_d) * im)))
+            }
+            let shard_a: [f32; 7] = [-2.05, -1.65, -1.20, -0.68, 0.38, 1.12, 2.35]
+            for si in 0u64..7u64 {
+                let ang = shard_a[si] + 0.04 * (scene.t * 3.0 + si.to_f32()).sin()
+                let ca = ang.cos(); let sa = ang.sin()
+                let qx = (u - scene.surfer_cx) * scene.aspect; let qy = v - scene.surfer_cy
+                let al = qx * ca + qy * sa; let pd = absf(-qx * sa + qy * ca)
+                if al > 0.16 && al < 0.50 {
+                    let sm = smooth(0.012, 0.0, pd) * smooth(0.16, 0.25, al) * smooth(0.50, 0.32, al)
+                    if sm > 0.01 {
+                        let rc = a3_rainbow(pd * 32.0 + si.to_f32() * 0.27)
+                        raw = add(raw, add(scale(rc, sm * 1.45), scale(vec(1.6, 1.6, 1.6), smooth(0.004, 0.0, pd) * sm)))
+                    }
+                }
+            }
+        }
+        if scene.flash_u > 0.005 {
+            let fl_d = length(vec((u - 0.50) * scene.aspect, (v - 0.96) * 1.4, 0.0))
+            let fl = (-fl_d * fl_d * 5.2).exp() * scene.flash_u
+            let pr_f = mix(a3_rainbow(u * 3.0 + scene.t), vec(1.0, 1.0, 1.0), sat(fl * 1.2))
+            raw = add(raw, scale(pr_f, fl * 2.8))
+        }
+        if scene.spin_glow > 0.01 {
+            let gl = (-sq((v - 0.38) / 0.085)).exp() * (-sq((u - 0.50) / 0.30)).exp()
+            raw = add(raw, splat(gl * scene.spin_glow * 2.4))
+        }
+
+        // Clean Linear HDR output into print_channel's smooth 0.56->1.0 filmic shoulder (full 0..255 dynamic range!)
+        let vig = 1.0 - 0.14 * (sq(u * 2.0 - 1.0) + sq(v * 2.0 - 1.0)) * 0.5
+        scale(vmin(vmax(raw, V {}), splat(9.0)), scene.exposure * vig)
+    }
+}
+
+// =============================================================================
+// SHOT 3A (frames 1091..1192): Studio-Grade 3D Ray-Traced Lilac Tamagotchi Toy!
+// =============================================================================
+
+priv fn a3_lcd_icon_bit(icon: u32, rx: i32, ry: i32) -> bool {
+    if rx < 0 || rx >= 8 || ry < 0 || ry >= 8 { return false }
+    let rows: [u8; 8] = if icon == 0 {
+        [0x30, 0x70, 0x60, 0x70, 0x38, 0x1e, 0x0e, 0x00]
+    } else if icon == 1 {
+        [0x00, 0x66, 0xff, 0xff, 0x7e, 0x3c, 0x18, 0x00]
+    } else if icon == 2 {
+        [0x0e, 0x1a, 0x1c, 0x38, 0x70, 0xe0, 0xc0, 0x00]
+    } else if icon == 3 {
+        [0x3c, 0x66, 0xc3, 0xdb, 0xdb, 0xc3, 0x66, 0x3c]
+    } else {
+        [0x18, 0x18, 0xff, 0x7e, 0x3c, 0x66, 0x42, 0x00]
+    }
+    ((rows[ry.to_u64()] >> (7 - rx).to_u8()) & 1) != 0
+}
+
+priv fn a3_lcd_pixel(gx: i32, gy: i32, anim_u: f32, t: f32) -> f32 {
+    if gx < 0 || gx >= 52 || gy < 0 || gy >= 52 { return 0.0 }
+    if gy == 10 || gy == 41 { return 0.42 }
+    if (gy >= 1 && gy <= 8) || (gy >= 43 && gy <= 50) {
+        let ry = if gy <= 8 { gy - 1 } else { gy - 43 }
+        for k in 0i32..5i32 {
+            let ix0 = 3 + k * 9 + (if k >= 3 { 1 } else { 0 })
+            if gx >= ix0 && gx < ix0 + 8 && a3_lcd_icon_bit(k.to_u32(), gx - ix0, ry) { return 0.96 }
+        }
+        return 0.0
+    }
+    // 8-ray pulsing pixel sun top-left
+    {
+        let sx = gx - 7; let sy = gy - 17
+        if sx * sx + sy * sy <= 5 { return 0.96 }
+        let ray_d = if ((t * 4.5).floor().to_i32() & 1) == 0 { 4i32 } else { 3i32 }
+        if (sx == 0 && (sy == -ray_d || sy == ray_d)) ||
+           (sy == 0 && (sx == -ray_d || sx == ray_d)) ||
+           ((sx == -3 || sx == 3) && (sy == -3 || sy == 3)) { return 0.94 }
+    }
+    // Pixel raincloud + animated rain dashes top-right
+    {
+        let cx = gx - 38; let cy = gy - 12
+        if cx >= 0 && cx < 12 && cy >= 0 && cy < 7 {
+            let crow: [u16; 7] = [0x01e0, 0x0210, 0x0c08, 0x1004, 0x1002, 0x0802, 0x07fc]
+            if ((crow[cy.to_u64()] >> (11 - cx).to_u16()) & 1) != 0 { return 0.96 }
+        }
+        let rp = (t * 6.0).floor().to_i32()
+        if gy >= 20 && gy <= 29 && (gx == 40 || gx == 42 || gx == 45 || gx == 47) {
+            let drop = (gy - 20 - rp + gx * 3) % 3
+            if (drop == 0 || drop == 1) && !(gx == 47 && gy > 26) && !(gx == 40 && gy > 27) { return 0.88 }
+        }
+    }
+    // Pixel desk + rotary telephone on right edge
+    if gy == 35 && gx >= 12 && gx <= 39 { return 0.98 }
+    if gy == 37 && gx >= 12 && gx <= 39 { return 0.96 }
+    if gy == 36 && (gx == 12 || gx == 39) { return 0.98 }
+    if gy >= 38 && gy <= 40 && (gx == 13 || gx == 16 || gx == 34 || gx == 37) { return 0.98 }
+    if gx >= 32 && gx <= 38 && gy >= 31 && gy <= 34 {
+        if (gx == 34 || gx == 36) && (gy == 32 || gy == 33) { return 0.0 }
+        if gy == 31 && (gx == 32 || gx == 38) { return 0.0 }
+        return 0.98
+    }
+    if (gx == 31 && gy == 32) || (gx == 31 && gy == 31) || (gx == 30 && gy == 30) { return 0.92 }
+
+    // Crisp forward-facing Pixel Guapagatchi at mini desk holding handset to ear (exact diag_3_act3_full.png!)
+    let phone_bob = if anim_u > 0.18 && ((t * 5.0).floor().to_i32() & 1) == 1 { -1i32 } else { 0i32 }
+    let lx = gx - 16; let ly = gy - 17
+    if lx >= 0 && lx < 20 && ly >= 0 && ly < 18 {
+        // Rounded domed skull with crisp vertical cornrow braid stripes across crown (ly = 0..4)
+        if ly == 0 && lx >= 5 && lx <= 12 { return 0.96 }
+        if ly == 1 && lx >= 3 && lx <= 14 { return if lx == 5 || lx == 7 || lx == 10 || lx == 12 { 0.0 } else { 0.96 } }
+        if ly == 2 && lx >= 2 && lx <= 15 { return if lx == 4 || lx == 6 || lx == 9 || lx == 11 || lx == 13 { 0.0 } else { 0.96 } }
+        if ly == 3 && lx >= 2 && lx <= 15 { return if lx == 4 || lx == 6 || lx == 9 || lx == 11 || lx == 13 { 0.0 } else { 0.96 } }
+        if ly == 4 && lx >= 2 && lx <= 15 { return if lx == 3 || lx == 14 { 0.96 } else if lx == 5 || lx == 8 || lx == 10 || lx == 12 { 0.0 } else { 0.96 } }
+        // Crisp symmetrical face outline + cute ears (ly = 5..11)
+        if (ly >= 5 && ly <= 8 && (lx == 1 || lx == 2 || lx == 15 || lx == 16)) ||
+           (ly == 9 && (lx == 2 || lx == 15)) ||
+           (ly == 10 && (lx == 3 || lx == 14)) ||
+           (ly == 11 && lx >= 4 && lx <= 13) { return 0.96 }
+        // Clean open symmetrical rectangular pixel glasses with neat center bridge (ly = 5..8)
+        if (ly == 5 || ly == 8) && ((lx >= 3 && lx <= 7) || (lx >= 10 && lx <= 14)) { return 0.98 }
+        if (ly == 6 || ly == 7) && (lx == 3 || lx == 7 || lx == 10 || lx == 14) { return 0.98 }
+        if ly == 6 && (lx == 8 || lx == 9) { return 0.98 }
+        // Crisp dot-eyes centered inside open white lenses + neat straight mouth (ly = 6..10)
+        if ly == 6 && (lx == 5 || lx == 12) { return 0.92 }
+        if ly == 10 && lx >= 7 && lx <= 10 { return 0.98 }
+        // Tailored boxy pixel pinstripe suit torso with crisp white shirt collar & black tie V (ly = 12..17)
+        if ly >= 12 && ly <= 17 && lx >= 4 && lx <= 13 {
+            if (ly == 12 || ly == 13) && (lx == 7 || lx == 10) { return 0.0 }
+            if ly >= 15 && (lx == 4 || lx == 13) { return 0.0 }
+            return 0.98
+        }
+        // Left resting arm + raised right arm holding curved handset cleanly to ear!
+        if lx == 3 && ly >= 13 && ly <= 16 { return 0.96 }
+        let pa = ly - phone_bob
+        if (pa >= 12 && pa <= 14 && lx >= 14 && lx <= 15) ||
+           (pa >= 8 && pa <= 12 && lx >= 15 && lx <= 16) ||
+           (pa >= 6 && pa <= 8 && lx >= 16 && lx <= 17) { return 0.98 }
+    }
+    // 3 sequentially popping pixel hearts
+    let hearts_n = if anim_u < 0.22 { 0i32 } else if anim_u < 0.44 { 1i32 } else if anim_u < 0.65 { 2i32 } else { 3i32 }
+    let h_bob = ((t * 3.5).sin() * 0.8).round().to_i32()
+    let hx_arr: [i32; 3] = [33, 30, 27]
+    let hy_arr: [i32; 3] = [23, 18, 13]
+    let ha_arr: [f32; 3] = [0.96, 0.84, 0.62]
+    for hi_i in 0i32..3i32 {
+        if hi_i >= hearts_n { break }
+        let hx = gx - hx_arr[hi_i.to_u64()]
+        let hy = gy - (hy_arr[hi_i.to_u64()] + h_bob)
+        if hx >= 0 && hx < 5 && hy >= 0 && hy < 4 {
+            let hrows: [u8; 4] = [0x1b, 0x1f, 0x0e, 0x04]
+            if ((hrows[hy.to_u64()] >> (4 - hx).to_u8()) & 1) != 0 { return ha_arr[hi_i.to_u64()] }
+        }
+    }
+    0.0
+}
+
+@derive(Copy)
+struct Act3TamagotchiShot {
+    aspect: f32,
+    zoom: f32,
+    anim_u: f32,
+    t: f32,
+    white_fade: f32
+}
+
+impl Shader for Act3TamagotchiShot {
+    fn shade(scene: Act3TamagotchiShot, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let aa = 1.3 / size.to_f32()
+
+        let sx = ((u - 0.5) * scene.aspect) / scene.zoom
+        let sy = (v - 0.495) / scene.zoom
+        let z_shift = sat((scene.zoom - 0.92) / 0.95) * 0.068
+        let y_egg = sy - z_shift
+
+        // Photographic warm-white cyclorama studio backdrop with realistic dual-layer contact drop shadow & soft AO!
+        let bg = mix(vec(0.985, 0.982, 0.988), vec(0.958, 0.952, 0.964), smooth(0.55, 1.0, v))
+        let sh_near = (-sq(sx / 0.24) - sq((y_egg - 0.485) / 0.042)).exp() * 0.32
+        let sh_wide = (-sq(sx / 0.44) - sq((y_egg - 0.495) / 0.115)).exp() * 0.14
+        let col = sub(bg, vec((sh_near + sh_wide) * 0.90, (sh_near + sh_wide) * 0.96, (sh_near + sh_wide) * 0.86))
+
+        // Glossy Clearcoat 3D Lilac Egg Shell
+        let y_norm = y_egg / 0.478
+        let taper = 1.0 + 0.16 * sat((y_norm + 0.85) * 0.55) - 0.088 * smooth(-0.95, -0.1, -y_norm)
+        let rx_egg = 0.368 * taper
+        let ex = sx / rx_egg; let ey = y_norm
+        let r2 = ex * ex + ey * ey
+        let r_egg = r2.sqrt()
+        let egg_cov = a3_cov((r_egg - 1.0) * 0.42, aa / scene.zoom)
+
+        if egg_cov > 0.001 {
+            let nz = hi(0.02, 1.0 - lo(0.996, r2)).sqrt()
+            let n = unit(vec(ex * 0.84, -ey * 0.80, nz))
+            let light1 = unit(vec(-0.36, 0.64, 0.68))
+            let light2 = unit(vec(0.56, 0.44, 0.70))
+            let view_d = vec(0.0, 0.0, 1.0)
+            let ndl1 = sat(dot(n, light1)); let ndl2 = sat(dot(n, light2))
+            let fres = p5(1.0 - sat(n.z))
+
+            let base_lilac = mix(vec(0.64, 0.47, 0.88), vec(0.87, 0.73, 0.99), 0.32 + 0.68 * ndl1)
+            base_lilac = mix(base_lilac, vec(0.97, 0.92, 1.0), fres * 0.68 + smooth(0.58, 0.98, r_egg) * 0.14)
+            base_lilac = add(base_lilac, scale(vec(0.14, 0.11, 0.18), ndl2))
+
+            // Dual-layer clearcoat studio softbox reflections (crisp white overhead arch + side strip-boxes!)
+            let h1 = unit(add(light1, view_d)); let h2 = unit(add(light2, view_d))
+            let cc1 = sat(dot(n, h1)).pow(72.0) * 0.62 + sat(dot(n, h1)).pow(18.0) * 0.20
+            let cc2 = sat(dot(n, h2)).pow(96.0) * 0.48
+            let arc_l = smooth(0.70, 0.86, r_egg) * (1.0 - smooth(0.89, 0.95, r_egg)) * smooth(-0.08, -0.60, ey) * smooth(0.05, -0.35, ex)
+            let arc_r = smooth(0.72, 0.88, r_egg) * (1.0 - smooth(0.90, 0.96, r_egg)) * smooth(0.32, -0.54, ey) * smooth(-0.05, 0.45, ex)
+            let side_sb = smooth(0.78, 0.87, r_egg) * (1.0 - smooth(0.91, 0.96, r_egg)) * bell((ey - 0.10) / 0.26) * smooth(0.52, 0.86, absf(ex))
+            let shell = add(base_lilac, splat(cc1 + cc2 + arc_l * 0.66 + arc_r * 0.56 + side_sb * 0.46))
+            shell = mix(shell, vec(0.46, 0.32, 0.68), smooth(0.72, 0.99, ey) * 0.54)
+
+            // 3 Smooth Molded Glossy Lilac Buttons in arc beneath screen
+            let bxs: [f32; 3] = [-0.145, 0.0, 0.145]
+            let bys: [f32; 3] = [0.308, 0.338, 0.308]
+            for bi in 0u64..3u64 {
+                let bx = sx - bxs[bi]; let by = y_egg - bys[bi]
+                let br = (bx * bx + by * by).sqrt()
+                let sock = a3_cov(absf(br - 0.049) - 0.006, aa / scene.zoom)
+                if sock > 0.001 {
+                    let gc = mix(vec(0.36, 0.22, 0.56), vec(0.96, 0.91, 1.0), smooth(-0.032, 0.032, by))
+                    shell = a3_over(shell, gc, sock * 0.82)
+                }
+                let cap_c = a3_cov(br - 0.045, aa / scene.zoom)
+                if cap_c > 0.001 {
+                    let bnx = bx / 0.052; let bny = -by / 0.052
+                    let bnz = hi(0.08, 1.0 - lo(0.95, bnx * bnx + bny * bny)).sqrt()
+                    let bn = unit(vec(bnx * 0.68, bny * 0.68, bnz))
+                    let b_col = add(mix(vec(0.60, 0.42, 0.85), vec(0.88, 0.74, 0.99), sat(dot(bn, light1))), splat(sat(dot(bn, h1)).pow(48.0) * 0.36))
+                    b_col = mix(b_col, vec(0.38, 0.24, 0.58), smooth(0.036, 0.045, br) * 0.64)
+                    shell = a3_over(shell, b_col, cap_c)
+                }
+            }
+
+            // Deeply Recessed 3D Molded Glass LCD Cavity + Inner Bevel Wall Shadows!
+            let lx = sx; let ly = y_egg + 0.042
+            let d_outer_lip = a3_sd_rbox(lx, ly, 0.264, 0.258, 0.042)
+            let d_cavity = a3_sd_rbox(lx, ly, 0.248, 0.242, 0.032)
+            let d_lcd = a3_sd_rbox(lx, ly, 0.236, 0.230, 0.024)
+
+            let lip_cov = a3_cov(d_outer_lip, aa / scene.zoom)
+            if lip_cov > 0.001 && d_cavity > -aa / scene.zoom {
+                // Rounded glossy molded outer lip transition
+                let lip_c = mix(vec(0.96, 0.92, 1.0), vec(0.52, 0.38, 0.72), smooth(0.16, -0.22, ly) * 0.72)
+                shell = a3_over(shell, lip_c, lip_cov * 0.85)
+            }
+            let cav_cov = a3_cov(d_cavity, aa / scene.zoom)
+            if cav_cov > 0.001 && d_lcd > -aa / scene.zoom {
+                // Deep dark recessed inner bezel wall casting depth around the glass!
+                let wall_lit = smooth(-0.22, 0.22, ly) * 0.55 + smooth(-0.22, 0.22, lx) * 0.20
+                let wall_c = mix(vec(0.24, 0.21, 0.27), vec(0.76, 0.66, 0.86), wall_lit)
+                shell = a3_over(shell, wall_c, cav_cov * 0.94)
+            }
+
+            let lcd_cov = a3_cov(d_lcd, aa / scene.zoom)
+            if lcd_cov > 0.001 {
+                let lu = (lx + 0.236) / 0.472
+                let lv = (ly + 0.230) / 0.460
+                // Deep realistic inner cast shadow from recessed lilac plastic bezel onto the LCD reflector!
+                let sh_top = smooth(0.0, 0.14, lv)
+                let sh_left = smooth(0.0, 0.11, lu)
+                let sh_right = smooth(0.0, 0.09, 1.0 - lu)
+                let sh_bot = smooth(0.0, 0.08, 1.0 - lv)
+                let ao_lcd = (0.58 + 0.42 * sh_top) * (0.68 + 0.32 * sh_left) * (0.76 + 0.24 * sh_right) * (0.84 + 0.16 * sh_bot)
+                let lcd_bg = scale(vec(0.72, 0.77, 0.60), ao_lcd)
+
+                let fx = lu * 52.0; let fy = lv * 52.0
+                let gx = fx.floor().to_i32(); let gy = fy.floor().to_i32()
+                let cell_m = smooth(0.03, 0.14, fract(fx)) * smooth(0.03, 0.14, 1.0 - fract(fx))
+                    * smooth(0.03, 0.14, fract(fy)) * smooth(0.03, 0.14, 1.0 - fract(fy))
+                let lcd_c = scale(lcd_bg, 0.96 + 0.04 * cell_m)
+
+                // Physical LCD depth shadow cast by dark liquid-crystal segments onto olive backplate!
+                let sh_val = a3_lcd_pixel(gx - 1, gy - 1, scene.anim_u, scene.t)
+                if sh_val > 0.05 { lcd_c = mix(lcd_c, scale(lcd_bg, 0.78), sh_val * 0.48 * cell_m) }
+                let px_val = a3_lcd_pixel(gx, gy, scene.anim_u, scene.t)
+                if px_val > 0.01 { lcd_c = mix(lcd_c, vec(0.14, 0.17, 0.13), px_val * (0.25 + 0.75 * cell_m)) }
+
+                // Subtle protective curved acrylic glass specular reflection across upper-left corner!
+                let glass_g = (-sq((lu * 0.85 + lv * 0.75 - 0.32) / 0.19)).exp() * 0.11
+                let edge_spec = smooth(-0.012, -0.001, d_lcd) * 0.22 * smooth(0.18, -0.20, ly)
+                lcd_c = add(lcd_c, splat(glass_g + edge_spec))
+                shell = a3_over(shell, lcd_c, lcd_cov)
+            }
+            col = a3_over(col, shell, egg_cov)
+        }
+        if scene.white_fade > 0.001 { col = mix(col, vec(1.0, 1.0, 1.0), sat(scene.white_fade)) }
+        col
+    }
+}
+
+// =============================================================================
+// SHOT 3F (frames 1379..1446): ALL-3D SEINEN MANGA 3-PANEL SHOCK TRIPTYCH!
+// Builds FULL-DETAIL (stage=false, crowd=false) 3D Anime Guap with 3D shock face
+// sculpting (furrowed brow, widened eyelids, parted mouth + teeth!) and renders
+// ALL THREE PANELS FROM REAL 3D CAMERAS with gritty pen-and-ink crosshatching &
+// Ben-Day halftone screentones! (ZERO 2D circles or flat ovals!)
+// =============================================================================
+
+priv fn a3_build_full_shock_guap(shock_amt: f32, macro_wide: f32) -> Model {
+    let m = model_new()
+    m.stage = false
+    m.crowd = false
+    face(mut m)
+    intro_tailor_boxy(mut m, false)
+    carry_hand(mut m, -1.0)
+    carry_hand(mut m, 1.0)
+    hair(mut m)
+
+    if shock_amt > 0.01 {
+        let eye_open = 1.0 + 0.95 * macro_wide
+        for i in 0u64..m.points.len() {
+            let v = m.points[i]
+            let p = v.p
+            if p.z > 1.56 && p.y < -0.05 {
+                let fx = p.x / 0.075
+                let fz = (p.z - 1.693) / 0.075
+                let a = absf(fx)
+                let k = (v.attr.z + 0.5).to_i32()
+                // Furrowed inner brow depression (fz in [0.06..0.34], a < 0.45)
+                let brow_w = bell((fz - 0.18) / 0.14) * bell(a / 0.34)
+                p.z -= 0.0075 * brow_w * shock_amt
+                p.y -= 0.0032 * brow_w * shock_amt
+                // Outer brow sharp angled tension arch up
+                let ob_w = bell((fz - 0.24) / 0.12) * bell((a - 0.64) / 0.24)
+                p.z += 0.0062 * ob_w * shock_amt
+                // Wide-open eyelids! Don't distort eyeball sclera itself — lift upper orbital skin & drop lower rim!
+                if k != EYE && k != IRIS && k != GLINT {
+                    let eye_x = bell((a - 0.47) / 0.26)
+                    let ulid = eye_x * bell((fz - 0.075) / 0.065)
+                    let llid = eye_x * bell((fz + 0.065) / 0.060)
+                    p.z += (0.0072 * ulid - 0.0064 * llid) * shock_amt * eye_open
+                }
+                // Part lower lip downward in raw gasp revealing white upper teeth!
+                let lip_x = bell(a / 0.34)
+                let low_lip = lip_x * bell((fz + 1.06) / 0.12)
+                p.z -= 0.0075 * low_lip * shock_amt
+                v.p = p
+                m.points.items.set(i, v)
+            }
+        }
+    }
+    m
+}
+
+priv fn a3_manga_pose_lookup(anchors: [V], giant: bool, t: f32) -> Pose {
+    let pose = intro_pose_cool(anchors, giant, t)
+    // Giant Guap (+46 deg body) & Anime Guap (+24 deg body -> ~38 deg camera-relative 3/4 chest showing white collar+tie + crisp 3/4 upward profile!)
+    let head_up = if giant { rot(-30.0, 0.0, -8.0) } else { rot(-32.0, 0.0, -16.0) }
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(-14.0, 0.0, if giant { -4.0 } else { -8.0 }))
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_up)
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_up, rot(-8.0, 0.0, 0.0)))
+        }
+    }
+    pose
+}
+
+priv fn a3_manga_pose_shock(anchors: [V], tilt_deg: f32, t: f32) -> Pose {
+    let pose = intro_pose_cool(anchors, false, t)
+    let head_up = rot(tilt_deg, 0.0, 0.0)
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(0.0, 0.0, 0.0))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(0.0, 0.0, 0.0))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, rot(0.0, 0.0, 0.0))
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(tilt_deg * 0.3, 0.0, 0.0))
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_up)
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_up, rot(-4.0, 0.0, 0.0)))
+        }
+    }
+    pose
+}
+
+priv fn a3_manga_tone(luma: f32) -> V {
+    let g = sat(luma)
+    let ink = vec(0.038, 0.036, 0.034)
+    let mid = vec(0.55, 0.50, 0.46)
+    let paper = vec(0.97, 0.96, 0.94)
+    if g < 0.54 { mix(ink, mid, g / 0.54) } else { mix(mid, paper, (g - 0.54) / 0.46) }
+}
+
+// Gritty authentic seinen manga pen-and-ink crosshatch + Ben-Day screentone shading on REAL 3D mesh!
+priv fn a3_seinen_shade(pt: Vertex, n: V, wo: V, sun_d: V, is_giant: bool, is_macro: bool,
+                        i: u64, j: u64) -> f32 {
+    let k = (pt.attr.z + 0.5).to_i32()
+    let nl = sat(dot(n, sun_d))
+    let nv = sat(dot(n, wo))
+    // Multi-angle fine pen-and-ink crosshatching in object+screen space!
+    let px = i.to_f32(); let py = j.to_f32()
+    let h1 = ((px * 0.85 + py * 0.52 + noise(scale(pt.p, 38.0)) * 3.2).sin()) * 0.5 + 0.5
+    let h2 = ((px * 0.52 - py * 0.85 + noise(scale(pt.p, 42.0)) * 3.0).sin()) * 0.5 + 0.5
+    let h3 = ((px * 0.15 + py * 1.15).sin()) * 0.5 + 0.5
+    let ben_day = (((i & 3).to_f32() - 1.5).abs() + ((j & 3).to_f32() - 1.5).abs()) * 0.16
+
+    if is_giant && (k == SKIN || k == LIP || k == EYE || k == IRIS || k == HAIR || k == TATTOO || k == INK) {
+        let rim = smooth(0.30, 0.08, nv) * sat(dot(n, unit(vec(0.6, 0.7, 0.2))))
+        return 0.025 + rim * 0.45
+    }
+    if k == MAT_SHIRT.to_i32() {
+        return (if nl > 0.20 { 0.97f32 } else { 0.60f32 }) * smooth(0.08, 0.24, nv)
+    }
+    if k == TIE {
+        // Crisp jet-black silk tie contrasting sharply against the white collar (exact ORIG 3F Panel 1!)
+        return sat(0.025 + 0.12 * a3_anime_cel_ramp(nl, 0.85)) * smooth(0.08, 0.24, nv)
+    }
+    if k == STRIPE {
+        let st = bell((fract(pt.attr.x + 0.5) - 0.5) / 0.090)
+        let cel_s = a3_anime_cel_ramp(nl, 0.90)
+        let fold_sh = smooth(0.50, 0.14, cel_s)
+        let suit_l = sat(0.055 + 0.26 * cel_s + st * (0.34 + 0.16 * cel_s) - (1.0 - h1) * (0.06 + 0.14 * fold_sh))
+        return suit_l * smooth(0.10, 0.26, nv)
+    }
+    if k == HAIR {
+        let hair_l = sat(0.04 + 0.44 * nl * nl - (1.0 - h2) * 0.14)
+        return hair_l * smooth(0.08, 0.22, nv)
+    }
+    if k == INK { return 0.03 }
+
+    if k == EYE || k == IRIS || k == GLINT {
+        // Real 3D eye sclera + razor-sharp shocked iris & pinpoint pupil (accounts for -24 deg head-up pitch in Panel 2!)
+        let eye_cx = if pt.p.x < 0.0 { -0.0345f32 } else { 0.0345f32 }
+        let eye_cy = if is_macro { 1.694f32 } else { 1.728f32 }
+        let dx = pt.p.x - eye_cx
+        let dy = pt.p.y - eye_cy
+        let r = (dx * dx + dy * dy).sqrt()
+        let ang = dy.atan2(dx)
+        if is_macro {
+            // Right Panel Macro: FIERCE wide-open terrified 3D eyeball + dense radial bloodshot capillary ink veins + heavy lash rim + TINY PINPOINT PUPIL!
+            let cap1 = smooth(0.42, 0.90, (ang * 36.0 + r * 280.0).sin() * 0.55 + (ang * 73.0 - r * 210.0).cos() * 0.45)
+            let cap2 = smooth(0.58, 0.96, (ang * 108.0 + 2.1).sin())
+            let rim_c = smooth(0.0052, 0.0150, r)
+            let lash_rim = smooth(0.0128, 0.0168, r)
+            let eye_l = 0.99 - (cap1 * 0.54 + cap2 * 0.32) * rim_c - lash_rim * 0.46
+            if r < 0.0019 { return 0.015 } // tiny trembling pinpoint black pupil!
+            return sat(eye_l)
+        }
+        // Center Panel: intense upward-gazing tiny shocked iris + pinpoint pupil + white highlight glint clearly centered under upper lid (exact key_08.png!)
+        let ir_d = length(vec(dx, (dy - 0.0018) * 1.12, 0.0))
+        if ir_d < 0.0062 {
+            let ir_l = mixf(0.025, 0.56, smooth(0.0020, 0.0049, ir_d))
+            if ir_d > 0.0049 { ir_l = 0.03 }
+            if length(vec(dx + 0.0015, dy - 0.0032, 0.0)) < 0.0014 { ir_l = 1.0 }
+            return ir_l
+        }
+        let c_cap = smooth(0.62, 0.95, (ang * 48.0).sin()) * smooth(0.010, 0.016, r) * 0.24
+        return sat(0.98 - smooth(0.012, 0.018, r) * 0.18 - c_cap)
+    }
+
+    if k == LIP {
+        // Parted shocked lips showing crisp white upper teeth strip + dark interior mouth gasp (exact key_08.png!)
+        if !is_macro && pt.p.y > 1.612 && pt.p.y < 1.630 && absf(pt.p.x) < 0.026 {
+            let gap = absf(pt.p.y - 1.621)
+            if gap < 0.0058 { return if pt.p.y > 1.6212 { 0.98f32 } else { 0.03f32 } }
+        }
+        return sat(0.22 + 0.48 * nl - (1.0 - h3) * 0.22) * smooth(0.10, 0.28, nv)
+    }
+
+    // Gritty Seinen Manga Skin: sharp directional pen-and-ink crosshatching across forehead, cheekbones & brow!
+    let base_l = sat(0.32 + 0.64 * nl)
+    let shadow_w = smooth(0.66, 0.14, nl)
+    let deep_w = smooth(0.38, 0.04, nl)
+    let pen1 = smooth(0.35, 0.72, h1)
+    let pen2 = smooth(0.35, 0.72, h2)
+    let hatch_cut = shadow_w * (1.0 - pen1) * 0.36 + deep_w * (1.0 - pen2) * 0.40 + ben_day * shadow_w * 0.26
+    let luma = sat(base_l - hatch_cut)
+    // Sharp organic V-shaped shock furrow creases ABOVE the glabella (fierce seinen dread lines!)
+    let gy_f = pt.p.y - (if is_macro { 1.706 } else { 1.720 })
+    if gy_f > 0.0 && gy_f < 0.024 && absf(pt.p.x) < 0.022 {
+        let v_curve1 = absf(absf(pt.p.x) - (0.0038 + gy_f * 0.40))
+        let v_curve2 = absf(absf(pt.p.x) - (0.0095 + gy_f * 0.55))
+        let f_ink = hi(smooth(0.0020, 0.0004, v_curve1), smooth(0.0016, 0.0004, v_curve2) * 0.75) * smooth(0.024, 0.003, gy_f)
+        luma = mixf(luma, 0.03, f_ink * 0.90)
+    }
+    // Crisp dark ink silhouette & deep sculptural crease contour!
+    let contour = smooth(0.14, 0.38, nv)
+    luma * contour
+}
+
+// Full-frame 3D Shocked Manga Face Shader for the Iconic 3G Double-Exposure Dissolve (frames 1453..1458, exact o_0195!)
+struct Act3MangaGhostFaceShot {
+    mesh: Mesh,
+    cam: Lens,
+    aspect: f32
+}
+
+impl Shader for Act3MangaGhostFaceShot {
+    fn shade(scene: Act3MangaGhostFaceShot, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let ray = intro_ray_for(scene.cam, scene.aspect, u, v, s)
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        if h.id < 0 { return vec(0.92, 0.90, 0.88) }
+        let pt = sample(scene.mesh, h)
+        let g0 = geometric_normal(scene.mesh, h)
+        let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+        let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+        let luma = a3_seinen_shade(pt, n, neg(ray.d), unit(vec(0.16, 0.68, 0.71)), false, false, i, j)
+        a3_manga_tone(luma)
+    }
+}
+
+// Smooth 24-thread chromatic double-vision ghost echo post-pass (for Shot 3G 1487..1497 — ZERO box edge!)
+priv fn a3_post_double_vision(rgb: [u8], w: u64, h: u64, dx_px: i64, dy_px: i64, alpha: f32) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } {
+    let out = Vec.filled(w * h * 3, 0u8)
+    let row_b = w * 3
+    let wi = w.to_i64(); let hi_i = h.to_i64()
+    let a = sat(alpha)
+    std.tasks.par_for_chunks_mut<u8>(mut out, row_b * 16, |band: u64, mut part: [u8]| {
+        let rows = part.len() / row_b
+        for r in 0u64..rows {
+            let y = (band * 16 + r).to_i64()
+            let ys = if y - dy_px < 0 { 0i64 } else if y - dy_px >= hi_i { hi_i - 1 } else { y - dy_px }
+            let drow = r * row_b
+            let srow = y.to_u64() * row_b
+            let srow_s = ys.to_u64() * row_b
+            for x in 0i64..wi {
+                let xs = if x - dx_px < 0 { 0i64 } else if x - dx_px >= wi { wi - 1 } else { x - dx_px }
+                let xs_b = if x - dx_px - 4 < 0 { 0i64 } else if x - dx_px - 4 >= wi { wi - 1 } else { x - dx_px - 4 }
+                let xo = (x * 3).to_u64()
+                let xso = (xs * 3).to_u64()
+                let xsbo = (xs_b * 3).to_u64()
+                let r0 = rgb[srow + xo].to_f32(); let g0 = rgb[srow + xo + 1].to_f32(); let b0 = rgb[srow + xo + 2].to_f32()
+                let r1 = rgb[srow_s + xso].to_f32() * 1.06
+                let g1 = rgb[srow_s + xso + 1].to_f32() * 0.96
+                let b1 = rgb[srow_s + xsbo + 2].to_f32() * 0.92
+                part[drow + xo] = lo(255.0, hi(0.0, mixf(r0, r1, a) + 0.5)).to_u8()
+                part[drow + xo + 1] = lo(255.0, hi(0.0, mixf(g0, g1, a) + 0.5)).to_u8()
+                part[drow + xo + 2] = lo(255.0, hi(0.0, mixf(b0, b1, a) + 0.5)).to_u8()
+            }
+        }
+    })
+    intro_vec_to_bytes(out)
+}
+
+struct Act3MangaTriptychShot {
+    mesh_left: Mesh,
+    mesh_center: Mesh,
+    mesh_right: Mesh,
+    cam_left: Lens,
+    cam_center: Lens,
+    cam_right: Lens,
+    aspect: f32,
+    u_shot: f32,
+    t: f32
+}
+
+impl Shader for Act3MangaTriptychShot {
+    fn shade(scene: Act3MangaTriptychShot, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let aa = 1.4 / size.to_f32()
+
+        let g1_l = 0.324f32; let g1_r = 0.338f32
+        let g2_l = 0.662f32; let g2_r = 0.676f32
+        let brd = 0.0042f32
+        if (u >= g1_l && u <= g1_r) || (u >= g2_l && u <= g2_r) { return vec(0.98, 0.97, 0.95) }
+        if (u > g1_l - brd && u < g1_l) || (u > g1_r && u < g1_r + brd) ||
+           (u > g2_l - brd && u < g2_l) || (u > g2_r && u < g2_r + brd) { return vec(0.03, 0.03, 0.03) }
+
+        // PANEL 1 (LEFT): Real 3D Giant Guap (shadowed) + Real 3D Full-Detail Anime Guap looking skyward!
+        if u < g1_l {
+            let lu = u / g1_l
+            let ray = intro_ray_for(scene.cam_left, scene.aspect * g1_l, lu, v, s)
+            let h = trace(scene.mesh_left, ray, VISIBLE, 1.0e15, false)
+            if h.id < 0 {
+                let n1 = intro_fbm(vec(lu * 3.8 + 0.5, v * 5.5 - scene.u_shot * 0.15, 2.3), 3)
+                let n2 = noise(vec(lu * 12.0, v * 15.0, 5.1))
+                let dot_g = (((i & 3).to_f32() - 1.5).abs() + ((j & 3).to_f32() - 1.5).abs()) * 0.16
+                let cloud = smooth(-0.18, 0.24, n1 * 0.70 + n2 * 0.30 + (dot_g - 0.24) * 0.38)
+                let ang = (v - 0.78).atan2(lu - 0.25)
+                let spoke = smooth(0.68, 0.96, (ang * 54.0).sin()) * 0.22
+                return a3_manga_tone(mixf(0.40, 0.98, sat(cloud + spoke)))
+            }
+            let pt = sample(scene.mesh_left, h)
+            let kind = scene.mesh_left.faces[h.id.to_u64()].kind
+            let g0 = geometric_normal(scene.mesh_left, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            let luma = a3_seinen_shade(pt, n, neg(ray.d), unit(vec(0.42, 0.84, 0.34)), kind == A3_KIND_GIANT, false, i, j)
+            return a3_manga_tone(luma)
+        }
+
+        // PANEL 2 (CENTER): Real 3D Full-Detail Shocked Anime Guap close-up + Sliding Sweat Drop + Blazing Speedlines!
+        if u < g2_l {
+            let lu = (u - g1_r) / (g2_l - g1_r)
+            let panel_asp = scene.aspect * (g2_l - g1_r)
+            let ray = intro_ray_for(scene.cam_center, panel_asp, lu, v, s)
+            let h = trace(scene.mesh_center, ray, VISIBLE, 1.0e15, false)
+            if h.id < 0 {
+                let px = lu - 0.50; let py = v - 0.52
+                let ang = py.atan2(px); let dist = (px * px + py * py).sqrt()
+                let sp1 = (ang * 60.0).sin()
+                let sp2 = (ang * 117.0 + 1.4).cos()
+                let sp3 = noise(vec(ang * 24.0, dist * 2.5, 3.1))
+                let halo = (-sq(px / 0.24) - sq((v - 0.16) / 0.22)).exp()
+                let bg_l = smooth(-0.22, 0.34, sp1 * 0.45 + sp2 * 0.35 + sp3 * 0.40 + halo * 1.35 - smooth(0.32, 0.62, dist) * 0.32)
+                return a3_manga_tone(bg_l)
+            }
+            let pt = sample(scene.mesh_center, h)
+            let g0 = geometric_normal(scene.mesh_center, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            let luma = a3_seinen_shade(pt, n, neg(ray.d), unit(vec(0.16, 0.72, 0.67)), false, false, i, j)
+            // Glistening white anime sweat drop sliding slowly down his right cheekbone (exact key_08.png!)
+            let sw_x = 0.855f32; let sw_y = mixf(0.58, 0.67, scene.u_shot)
+            let sw_dx = (lu - sw_x) * panel_asp; let sw_dy = v - sw_y
+            let d_sw = lo(length(vec(sw_dx * 1.55, sw_dy, 0.0)) - 0.015,
+                          a3_sd_tri(sw_dx, sw_dy, 0.0, -0.044, -0.011, -0.002, 0.011, -0.002))
+            if d_sw < 0.008 {
+                let sw_c = a3_cov(d_sw - 0.0045, aa)
+                let sw_in = a3_cov(d_sw, aa)
+                luma = mixf(luma, mixf(0.03, 0.99, sw_in), sw_c)
+            }
+            return a3_manga_tone(luma)
+        }
+
+        // PANEL 3 (RIGHT): REAL 3D ULTRA-TIGHT MACRO CAMERA ON ANIME GUAP'S FURROWED BROW, NOSE BRIDGE & WIDE-EYED STARE!
+        let lu = (u - g2_r) / (1.0 - g2_r)
+        let panel_asp = scene.aspect * (1.0 - g2_r)
+        // Subtle trembling terror micro-shake
+        let sh_x = (scene.t * 47.0).sin() * 0.0035
+        let sh_y = (scene.t * 63.0).cos() * 0.0035
+        let ray = intro_ray_for(scene.cam_right, panel_asp, sat(lu + sh_x), sat(v + sh_y), s)
+        let h = trace(scene.mesh_right, ray, VISIBLE, 1.0e15, false)
+        let luma = 0.08f32
+        let is_eye_hit = false
+        if h.id >= 0 {
+            let pt = sample(scene.mesh_right, h)
+            let k = (pt.attr.z + 0.5).to_i32()
+            is_eye_hit = (k == EYE || k == IRIS || k == GLINT)
+            let g0 = geometric_normal(scene.mesh_right, h)
+            let g = if dot(ray.d, g0) < 0.0 { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            luma = a3_seinen_shade(pt, n, neg(ray.d), unit(vec(0.08, 0.35, 0.93)), false, true, i, j)
+        }
+        // Dense vertical/fanning seinen manga dread speedlines pouring down over the upper forehead & brow (NEVER covering eyeballs!)
+        if !is_eye_hit {
+            let fan_x = (lu - 0.50) / hi(0.32, 1.0 - v * 0.48)
+            let sp1 = noise(vec(fan_x * 115.0, v * 2.2, 1.7)) * 0.5 + 0.5
+            let sp2 = noise(vec(fan_x * 240.0, v * 3.8, 4.3)) * 0.5 + 0.5
+            let line_v = smooth(0.34, 0.72, sp1 * 0.62 + sp2 * 0.38)
+            let dread_w = smooth(0.82, 0.10, v)
+            luma = sat(luma * mixf(1.0, 0.38, dread_w) - (1.0 - line_v) * (0.25 + 0.42 * dread_w))
+        }
+        a3_manga_tone(luma)
+    }
+}
+
+// =============================================================================
+// Act 3 Master Entrypoint (frames 1091..1598, 508 frames, 36.367s..53.267s)
+// =============================================================================
+
+fn intro_render_act3(frame: u64, t: f32, w: u64, h: u64, spp: u32, assets: IntroAssets) -> std.bytes.Bytes
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let aspect = w.to_f32() / h.to_f32()
+    let seed = (frame ^ 0x3a303).to_u32()
+
+    // -------------------------------------------------------------------------
+    // Shot 3A (1091..1192): Studio-Grade Glossy 3D Lilac Tamagotchi & Pixel LCD
+    // -------------------------------------------------------------------------
+    if frame <= 1192 {
+        let u = intro_shot_u(frame, 1091, 1192)
+        let zoom = mixf(0.92, 1.86, ease(0.0, 0.94, u))
+        let white_fade = smooth(0.92, 1.0, u) * 0.78
+        let shot = Act3TamagotchiShot { aspect, zoom, anim_u: u, t, white_fade }
+        let raw = intro_render_srgb_shader(shot, w, h, spp, seed)?
+        if frame >= 1164 && frame <= 1178 {
+            let wu = intro_shot_u(frame, 1164, 1178)
+            let dx = w.to_f32() * 0.14 * (wu * PI).sin()
+            let p1 = intro_post_whip_blur(raw.view_of(), w, h, dx * 0.65, 28)
+            return intro_post_whip_blur(p1.view_of(), w, h, dx * 0.45, 24)
+        }
+        if frame >= 1189 {
+            let wu = intro_shot_u(frame, 1189, 1192)
+            let dx = w.to_f32() * 0.18 * wu * wu
+            let p1 = intro_post_whip_blur(raw.view_of(), w, h, dx * 0.65, 28)
+            return intro_post_whip_blur(p1.view_of(), w, h, dx * 0.45, 24)
+        }
+        return raw
+    }
+
+    // -------------------------------------------------------------------------
+    // Shot 3B (1193..1246): REAL 3D Guapagatchi Centered Glasses Push-Up + Continuous Smooth Arm Arc + Golden Grass Bokeh!
+    // Exact strip_3B.png & diag_3CD_kite_fine.png Row 1 timing!
+    // -------------------------------------------------------------------------
+    if frame <= 1246 {
+        let glasses_lift = 0.0f32
+        let arm_u = 0.0f32
+        let head_y_off = 0.0f32
+        let spin_glow = 0.0f32
+        let blur_dx = 0.0f32
+
+        if frame <= 1206 {
+            let eu = intro_shot_u(frame, 1193, 1206)
+            head_y_off = mixf(-0.42, 0.0, ease(0.12, 1.0, eu))
+            blur_dx = w.to_f32() * 0.25 * (1.0 - ease(0.0, 1.0, eu))
+            spin_glow = 0.65 * (1.0 - eu)
+            arm_u = ease(0.0, 1.0, intro_shot_u(frame, 1204, 1212))
+        } else if frame <= 1211 {
+            // Crisp straight-on beat with glasses centered over eyes (> < visible inside lenses!) as left hand rises fluidly!
+            arm_u = ease(0.0, 1.0, intro_shot_u(frame, 1204, 1212))
+            glasses_lift = 0.0
+        } else if frame <= 1222 {
+            // Left hand pushes glasses fluidly UP onto lower brow!
+            let pu = intro_shot_u(frame, 1212, 1222)
+            arm_u = 1.0
+            glasses_lift = ease(0.0, 0.48, pu) * 0.80
+        } else if frame <= 1238 {
+            // Fast horizontal whip-spin blur with bright white streak across lenses as glasses settle smoothly back over eyes!
+            let su = intro_shot_u(frame, 1223, 1238)
+            let bell_s = (su * PI).sin()
+            arm_u = 1.0
+            glasses_lift = mixf(0.80, 0.0, ease(0.0, 0.88, su))
+            spin_glow = bell_s * 1.15
+            blur_dx = w.to_f32() * 0.26 * bell_s
+        } else {
+            // Crisp final hold (1239..1246 — diag_3CD_kite_fine.png Row 1!): glasses squarely centered over eyes, continuous zero-pop rim grip!
+            let hu = intro_shot_u(frame, 1239, 1246)
+            arm_u = 1.0 - 0.012 * ease(0.0, 1.0, hu)
+            glasses_lift = 0.0
+        }
+
+        let m = mesh_new()
+        a3_build_hill_terrain(mut m, -0.025, 1.5, -55.0, false, false)
+        // 18,000 REAL 3D sunlit warm amber-golden California grass blades melting into creamy shallow-DOF bokeh!
+        a3_build_grass_field(mut m, -0.025, -3.5, 3.5, -8.5, -0.85, 18000, 0.48, 0.96, 1.0, t, 0x3b01)
+        let gp_pos = vec(0.0, head_y_off, 0.0)
+        // REAL 3D Guapagatchi with straightened head, centered glasses, continuous sculpted arms (ZERO 1-frame arm pop!)
+        a3_append_guapagatchi_3d(mut m, assets, gp_pos, 0.0, 0.0, 0.0, 1.0, true, glasses_lift, true, true, 0.0, 0.0)
+        a3_build_3d_relaxed_r_arm(mut m, gp_pos, 1.0, Basis {})
+        a3_build_3d_push_arm(mut m, gp_pos, 1.0, arm_u, glasses_lift)
+        if !build(mut m) { fail std.Malformed { at: 1 } }
+
+        let cam = intro_camera(vec(0.0, 0.72, 1.16), vec(0.0, 0.70, 0.0), 33.5, 0.015, 0.0)?
+        let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_OVERCAST)
+        shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_OVERCAST, t, 256, 144, 44)
+        shot.squint_eyes = true
+        shot.glasses_lift = glasses_lift
+        shot.spin_glow = spin_glow
+        shot.sun_dir = unit(vec(-0.35, 0.65, 0.67))
+        shot.sun_col = vec(2.05, 1.78, 1.32)
+        shot.exposure = 0.78
+        let raw = intro_render_shader(shot, w, h, spp, seed)?
+
+        if blur_dx > 1.5 {
+            let p1 = intro_post_whip_blur(raw.view_of(), w, h, blur_dx * 0.62, 30)
+            let blurred = intro_post_whip_blur(p1.view_of(), w, h, blur_dx * 0.46, 26)
+            if frame <= 1199 {
+                let wu = intro_shot_u(frame, 1193, 1199)
+                let wf = intro_vec_to_bytes(intro_blank_rgb(w, h, vec(0.99, 0.99, 0.98)))
+                return intro_post_lerp(wf.view_of(), blurred.view_of(), w, h, smooth(0.0, 1.0, wu))
+            }
+            return blurred
+        }
+        return raw
+    }
+
+    // -------------------------------------------------------------------------
+    // Shot 3C (1247..1249): 3-Frame Tease — 3D Golden Grass Ridge + 3D Silhouette + HUGE 340-Rock Dark Basalt-Soot Cloud!
+    // -------------------------------------------------------------------------
+    if frame <= 1249 {
+        let m = mesh_new()
+        let slope_x = -0.28f32
+        a3_build_hill_terrain(mut m, slope_x, 4.5, -75.0, false, true)
+        a3_build_grass_field(mut m, slope_x, -4.2, 4.2, -4.5, 3.2, 22000, 0.28, 0.74, 1.0, t, 0x3c01)
+        let fx = 1.35f32; let fz = -3.8f32
+        a3_build_3d_ridge_figure(mut m, vec(fx, a3_hill_y(fx, fz, slope_x) + 0.04, fz), 1.86, 0.0, t)
+        a3_build_basalt_swarm(mut m, vec(1.05, 4.20, -4.8), 2.55, 1.32, 1.45, 0.0, 1.25, t)
+        if !build(mut m) { fail std.Malformed { at: 1 } }
+
+        let cam = intro_camera(vec(-0.35, 1.48, 3.85), vec(0.45, 2.05, -4.2), 42.0, 0.008, -2.5)?
+        let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_OVERCAST)
+        shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_OVERCAST, t, 384, 216, 60)
+        shot.rain_veil = true
+        shot.exposure = 0.76
+        return intro_render_shader(shot, w, h, spp, seed)?
+    }
+
+    // -------------------------------------------------------------------------
+    // Shot 3D (1250..1338): Fierce Chibi Oak Launch -> HUGE Lush Oak Canopy + Red Kite & Chibi Guap -> 3D Ridge Leap!
+    // -------------------------------------------------------------------------
+    if frame <= 1338 {
+        if frame <= 1253 {
+            // 3D-1 (1250..1253): Craggy gnarled 3D oak trunk/branch + lush oak foliage crowns + fierce CHIBI 3D Small Flying Guap + bubble + red kite!
+            let u = intro_shot_u(frame, 1250, 1253)
+            let m = mesh_new()
+            a3_build_hill_terrain(mut m, 0.24, 2.0, -65.0, true, false)
+            a3_build_grass_field(mut m, 0.24, -1.0, 6.5, -14.0, -3.5, 11000, 0.24, 0.58, -1.0, t, 0x3d11)
+            // Massive craggy gnarled 3D oak trunk + tapering hero limb + broken background snag!
+            a3_tapered_branch(mut m, vec(-2.5, -1.3, -0.45), vec(-1.6, 0.55, -0.55), vec(-0.95, 2.1, -0.82), vec(-0.25, 3.8, -1.1), 0.62, 0.36, 18, 14, 0.18)
+            a3_tapered_branch(mut m, vec(-1.55, 0.78, -0.58), vec(-0.55, 0.90, -0.62), vec(0.32, 1.06, -0.68), vec(1.22, 1.28, -0.74), 0.24, 0.022, 18, 12, 0.18)
+            a3_tapered_branch(mut m, vec(1.65, -0.4, -3.2), vec(1.45, 0.85, -3.1), vec(1.15, 1.65, -2.9), vec(0.65, 2.15, -2.7), 0.26, 0.032, 12, 10, 0.16)
+            // Dense solid-core + serrated-leaf California oak clusters framing upper-left & lower-left corners!
+            let rng = Stream { state: 0x918273 }
+            let leaf_c: [[f32; 4]; 10] = [
+                [-1.75, 2.38, -0.15, 0.92], [-0.72, 2.66, -0.25, 0.85], [0.22, 2.60, -0.45, 0.72],
+                [-1.90, 0.26, 0.32, 0.98], [-1.18, 0.04, 0.44, 0.92], [-0.45, 0.16, 0.30, 0.76],
+                [0.14, 0.68, -0.80, 0.48], [-1.52, 1.56, -0.98, 0.72], [-2.28, 1.32, 0.08, 0.92], [0.78, 2.52, -0.68, 0.60]
+            ]
+            for lc in leaf_c {
+                a3_oak_crown_lush(mut m, vec(lc[0], lc[1], lc[2]), lc[3], 28, mut rng)
+            }
+            // Translucent refractive 3D water bubble floating beneath branch!
+            intro_sphere_kind(mut m, vec(0.18, 0.86, -0.22), splat(0.115), Basis {}, 18, 14, A3_BUBBLE, 0.0, A3_KIND_WORLD)
+            // FIERCE CHIBI 3D Small Flying Guap planted DEAD-FLUSH ON TOP of the gnarled oak limb (0.000m hover, ZERO bark clip + ThreadFit wind!)
+            let b_pose = a3_pose_small_guap_branch(assets.guap_full.anchors, t)
+            a3_append_chibi_guap(mut m, assets, b_pose, vec(-0.58 + u * 0.04, 0.962, -0.62), 26.0, 0.0, -3.0, 0.56, vec(-1.2, 0.4, 0.2), t)
+            // Agile silhouetted kid braced on sunlit golden hill flying the red kite!
+            let kx = 2.65f32; let kz = -6.8f32
+            a3_build_3d_kite_flyer_sil(mut m, vec(kx, a3_hill_y(kx, kz, 0.24) - 0.02, kz), 1.04, t)
+            let _ = a3_build_3d_kite(mut m, vec(2.45, 3.05, -5.6), euler(rad(6.0), rad(-18.0), rad(-16.0)), 0.92, t, 4.4)
+            if !build(mut m) { fail std.Malformed { at: 1 } }
+
+            let cam = intro_camera(vec(0.18, 1.32, 2.55), vec(0.18, 1.25, -1.2), 42.0, 0.008, 0.0)?
+            let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_OVERCAST)
+            shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_OVERCAST, t, 320, 180, 52)
+            shot.exposure = 0.78
+            return intro_render_shader(shot, w, h, spp, seed)?
+        }
+
+        if frame <= 1302 {
+            // 3D-2 (1254..1302): HUGE LUSH DARK-GREEN CALIFORNIA OAK TREE CANOPY FILLING LEFT HALF + SMOOTH UPWARD PAN TRACKING RED KITE & CHIBI GUAP!
+            let p = intro_shot_u(frame, 1254, 1302)
+            let m = mesh_new()
+            let rng = Stream { state: 0x4b71a29 }
+            // 52 Compact multi-lobe dark-olive California oak crowns sloping down from upper-left to bottom-center!
+            for k in 0u32..52u32 {
+                let col = (k % 8).to_f32()
+                let row = (k / 8).to_f32()
+                let fx = -5.6 + col * 0.88 + (rng.next() - 0.5) * 0.50
+                let fy = -1.75 - fx * 0.58 + row * 0.36 - 1.35 + (rng.next() - 0.5) * 0.38
+                let fz = -4.9 - (row * 0.45) - rng.next() * 2.2
+                let r_cr = 0.72 + 0.40 * rng.next()
+                a3_oak_crown_lush(mut m, vec(fx, fy, fz), r_cr, 20, mut rng)
+            }
+            // REAL 3D Crimson Diamond Kite: large over oak canopy at f=1254..1260, climbing cleanly into open overcast sky!
+            let k_sc = mixf(1.62, 0.98, ease(0.0, 0.85, p))
+            let k_pos = vec(mixf(-0.35, 1.55, ease(0.0, 1.0, p)), mixf(1.45, 6.25, ease(0.0, 1.0, p)), mixf(-2.6, -4.6, ease(0.0, 1.0, p)))
+            let k_rot = euler(rad(8.0 + 4.0 * (t * 3.5).sin()), rad(-15.0), rad(-16.0 + 4.0 * (t * 4.0).cos()))
+            let grip_pt = a3_build_3d_kite(mut m, k_pos, k_rot, k_sc, t, 10.5)
+            // CHIBI 3D SMALL FLYING GUAP continuously present (ZERO pop-in!), raised HAND_L locked at 0.000m onto crimson ribbon tail grip_pt!
+            let s_pose = a3_pose_small_guap_kite(assets.guap_full.anchors, t)
+            let g_sc = 0.44f32 * mixf(1.06, 0.92, p)
+            let g_roll = -38.0 + 5.0 * (t * 4.5).sin()
+            let hj = s_pose.joints[(HAND_R + 8).to_u64()].pos
+            let h_zup = vec(hj.x * 1.15, hj.y, hj.z)
+            let h_rot = euler(rad(-8.0), rad(18.0), rad(g_roll))
+            let hand_off = intro_zup_to_world(h_zup, V {}, h_rot, g_sc)
+            let guap_pos = sub(grip_pt, hand_off)
+            a3_append_chibi_guap(mut m, assets, s_pose, guap_pos, 18.0, -8.0, g_roll, g_sc, vec(-2.6, 0.6, -1.8), t)
+            if !build(mut m) { fail std.Malformed { at: 1 } }
+
+            // Faster smooth upward & rightward camera pan so lush oak canopy clears Chibi Guap by f=1264..1272 and drops into corner by f=1280..1292!
+            let pan_y = mixf(0.65, 5.25, ease(0.0, 0.90, p))
+            let pan_x = mixf(-0.30, 0.55, ease(0.0, 1.0, p))
+            let cam = intro_camera(vec(pan_x * 0.35, pan_y - 0.15, 2.2), vec(pan_x, pan_y + 0.35, -3.5), 42.0, 0.008, 0.0)?
+            let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_OVERCAST)
+            shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_OVERCAST, t, 384, 216, 60)
+            shot.sun_dir = unit(vec(-0.32, 0.72, 0.62))
+            shot.exposure = 0.76
+            return intro_render_shader(shot, w, h, spp, seed)?
+        }
+
+        // 3D-3 (1303..1338): Real 3D Sunlit Golden California Grass Ridge + Real 3D Crimson Kite + Dynamic Leaping 3D Guapagatchi Silhouette!
+        let p = intro_shot_u(frame, 1303, 1338)
+        let m = mesh_new()
+        let slope_x = 0.34f32
+        a3_build_hill_terrain(mut m, slope_x, 4.0, -42.0, false, true)
+        a3_build_grass_field(mut m, slope_x, -4.5, 4.5, -3.5, 3.2, 26000, 0.30, 0.82, -1.0, t, 0x3d31)
+        let k_pos = vec(mixf(-0.9, 1.15, p), mixf(4.6, 5.2, p) + 0.12 * (t * 3.5).sin(), -6.8)
+        let _ = a3_build_3d_kite(mut m, k_pos, euler(rad(10.0), rad(-12.0), rad(-12.0)), 0.76, t, 2.5)
+
+        let jump_u = smooth(0.22, 0.92, p)
+        let jump_arc = 4.0 * jump_u * (1.0 - jump_u)
+        let gx = mixf(-0.22, -0.05, p)
+        let gz = -2.2f32
+        let gy = a3_hill_y(gx, gz, slope_x) + 0.14 + jump_arc * 1.18
+        let arm_r = smooth(0.10, 0.44, p)
+        let gpos = vec(gx, gy, gz)
+        // Athletic dynamic leaping silhouette (`assets.guap_full`, exact ORIG f1326 long triumphant V-arms reaching skyward for red kite!)
+        let l_pose = a3_pose_leap_sil(assets.guap_full.anchors, jump_arc, arm_r, t)
+        let l_mesh = intro_pose_model(assets.guap_full, l_pose)
+        intro_append_zup_mesh(mut m, l_mesh, gpos, 0.0, 0.0, 0.0, 0.56, V {}, A3_KIND_SIL, false)
+        if !build(mut m) { fail std.Malformed { at: 1 } }
+
+        let cam = intro_camera(vec(-0.12, 0.95, 3.15), vec(0.05, 1.98, -3.0), 42.0, 0.008, 2.0)?
+        let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_OVERCAST)
+        shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_OVERCAST, t, 320, 180, 52)
+        shot.exposure = 0.78
+        return intro_render_shader(shot, w, h, spp, seed)?
+    }
+
+    // -------------------------------------------------------------------------
+    // Shot 3E (1339..1378): Head Buried Naturally Into Golden Grass + Cute Upright Boxy Torso + Vertical ^ ^ Legs + Tilted Round Rainbow CD!
+    // -------------------------------------------------------------------------
+    if frame <= 1378 {
+        let drop_u = intro_shot_u(frame, 1339, 1344)
+        let settle_u = intro_shot_u(frame, 1345, 1378)
+        let wiggle = if frame < 1344 { 0.0f32 } else { (settle_u * 22.0).sin() * (-settle_u * 2.2).exp() * 0.12 }
+
+        let m = mesh_new()
+        a3_build_hill_terrain(mut m, -0.015, 3.8, -85.0, true, false)
+        // 24,000 REAL 3D arched sunlit golden California grass blades surrounding Guapagatchi & the Rainbow CD!
+        a3_build_grass_field(mut m, -0.015, -3.4, 3.4, -7.5, 2.4, 24000, 0.22, 0.56, 0.6, t, 0x3e01)
+
+        // V6 FULL 19-BONE ARTICULATED GUAPAGATCHI planted HEADFIRST UPSIDE-DOWN (yaw=0, pitch=178):
+        // cornrow dome nestled snugly half-buried in golden wheat, sleek boxy upright torso, cute compact kicking boots (ZERO weird morph!)
+        let gy_ground = a3_hill_y(-0.22, 0.0, -0.015)
+        let y_drop = mixf(2.2, 0.0, ease(0.0, 1.0, drop_u))
+        let gp_pos = vec(-0.22, gy_ground + 0.85 + y_drop, 0.0)
+        let fp_pose = a3_gatchi_pose_faceplant(wiggle * 52.0, t)
+        intro_add_gatchi_rigged(mut m, assets, fp_pose, gp_pos, 0.0, 178.0, 0.0, 1.22, A3_KIND_GUAPA)
+
+        // BIG BOLD ROUND TILTED 3D IRIDESCENT RAINBOW CD facing camera cleanly at f=1345..1362 (66 deg!) -> wobbling flat onto grass tips by f=1370..1378!
+        let flop_u = intro_shot_u(frame, 1362, 1375)
+        let cd_tilt_deg = mixf(68.0, 9.0, ease(0.0, 1.0, flop_u))
+            + 8.0 * (settle_u * 16.0).sin() * (1.0 - flop_u)
+        let cd_roll_deg = mixf(-18.0, 3.0, ease(0.0, 1.0, flop_u))
+            + 12.0 * (settle_u * 12.0).sin() * (1.0 - flop_u)
+        let cd_x = mixf(0.84, 0.94, ease(0.0, 1.0, flop_u))
+        let cd_rad = 0.58f32
+        let flat_lift = 0.22 * (1.0 - rad(cd_tilt_deg).sin())
+        let cd_ground = a3_hill_y(cd_x, 0.10, -0.015)
+        let cd_min_y = cd_ground + cd_rad * absf(rad(cd_tilt_deg).sin()) * 0.80 + 0.10
+        let bounce_y = if frame >= 1344 && frame <= 1350 { 0.055 * (intro_shot_u(frame, 1344, 1350) * PI).sin() } else { 0.0 }
+        let cd_y = hi(cd_min_y, cd_ground + 0.20 + flat_lift + cd_rad * rad(cd_tilt_deg).sin() * 0.72) + y_drop + bounce_y
+        let cd_rot = euler(rad(cd_tilt_deg), rad(-12.0 + t * mixf(110.0, 16.0, flop_u)), rad(cd_roll_deg))
+        intro_append_rainbow_cd(mut m, vec(cd_x, cd_y, 0.10), cd_rot, cd_rad, 0.014)
+        // Frame left & right edges with foreground golden wheat while keeping center of his braided cornrow dome crisp & visible!
+        a3_build_grass_field(mut m, -0.015, -1.7, -0.58, 0.25, 1.55, 1800, 0.18, 0.34, 0.4, t, 0x3e98)
+        a3_build_grass_field(mut m, -0.015,  0.15,  1.6, 0.35, 1.55, 1600, 0.16, 0.30, 0.4, t, 0x3e99)
+        if !build(mut m) { fail std.Malformed { at: 1 } }
+
+        let cam = intro_camera(vec(0.14, 0.98, 3.05), vec(0.14, 0.52, 0.0), 38.0, 0.008, 0.0)?
+        let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_OVERCAST)
+        shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_OVERCAST, t, 320, 180, 48)
+        shot.sun_dir = unit(vec(-0.46, 0.68, 0.57))
+        shot.sun_col = vec(1.98, 1.76, 1.36)
+        shot.cd_spin = t * mixf(5.5, 0.8, flop_u)
+        shot.exposure = 0.78
+        return intro_render_shader(shot, w, h, spp, seed)?
+    }
+
+    // -------------------------------------------------------------------------
+    // Shot 3F (1379..1445): ALL-3D SEINEN MANGA 3-PANEL SHOCK TRIPTYCH! (TELEPHOTO CHISELED ANATOMY — ZERO FISH-EYE!)
+    // -------------------------------------------------------------------------
+    if frame <= 1445 {
+        let u = intro_shot_u(frame, 1379, 1445)
+        let full_shock = a3_build_full_shock_guap(1.0, 0.0)
+        let macro_shock = a3_build_full_shock_guap(1.0, 1.0)
+
+        // Panel 1 (Left) BVH: BOTH Sculptural Wide Boxy Giant Guap (`assets.guap_giant`, +46 deg) AND Anime Guap (`assets.guap_full`, +24 deg -> ~38 deg camera-relative 3/4!)
+        // cleanly showing angled boxy chests, crisp white collars + black ties, and chiseled 3/4 upward profiles inside panel!
+        let ml = mesh_new()
+        let g_pose = a3_manga_pose_lookup(assets.guap_giant.anchors, true, t)
+        let g_mesh = intro_pose_model(assets.guap_giant, g_pose)
+        intro_threadfit_sim_suit(mut g_mesh, assets.guap_giant, g_pose, vec(0.6, 0.4, 0.2), V {}, t, INTRO_TF_WOOL)
+        intro_threadfit_sim_tie(mut g_mesh, assets.guap_giant, g_pose, vec(0.6, 0.4, 0.2), V {}, t)
+        intro_append_zup_mesh(mut ml, g_mesh, vec(-0.36, -0.34, -0.38), 46.0, 0.0, 0.0, 1.28, V {}, A3_KIND_GIANT, true)
+        let h_pose = a3_manga_pose_lookup(assets.guap_full.anchors, false, t)
+        let h_mesh = intro_pose_model(assets.guap_full, h_pose)
+        intro_threadfit_sim_suit(mut h_mesh, assets.guap_full, h_pose, vec(0.6, 0.4, 0.2), V {}, t, INTRO_TF_WOOL)
+        intro_threadfit_sim_tie(mut h_mesh, assets.guap_full, h_pose, vec(0.6, 0.4, 0.2), V {}, t)
+        intro_append_zup_mesh(mut ml, h_mesh, vec(0.08, -0.52, 0.18), 22.0, 0.0, 0.0, 1.06, V {}, A3_KIND_CHAR, false)
+        if !build(mut ml) { fail std.Malformed { at: 1 } }
+        let cam_left = intro_camera(vec(-0.08, 0.74, mixf(1.54, 1.40, u)), vec(-0.04, 1.28, -0.10), 38.5, 0.0, -2.0)?
+
+        // Panel 2 (Center) BVH: TELEPHOTO LOW-ANGLE UPWARD PORTRAIT (head tilted up -24 deg, chiseled jawline + nostrils + furrowed brow + eyes!)
+        let mc = mesh_new()
+        let c_pose = a3_manga_pose_shock(full_shock.anchors, -24.0, t)
+        let c_mesh = intro_pose_model(full_shock, c_pose)
+        intro_append_zup_mesh(mut mc, c_mesh, vec(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, 1.0, V {}, A3_KIND_CHAR, false)
+        if !build(mut mc) { fail std.Malformed { at: 2 } }
+        let cam_center = intro_camera(vec(0.0, 1.48, mixf(1.06, 0.96, u)), vec(0.0, 1.718, 0.0), 13.8, 0.0, 0.0)?
+
+        // Panel 3 (Right) BVH: TELEPHOTO MACRO (nostrils 100% cropped out, BOTH fierce bloodshot-veined 3D eyes in lower half + heavy vertical dread speedlines!)
+        let mr = mesh_new()
+        let r_pose = a3_manga_pose_shock(macro_shock.anchors, 0.0, t)
+        let r_mesh = intro_pose_model(macro_shock, r_pose)
+        intro_append_zup_mesh(mut mr, r_mesh, vec(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, 1.0, V {}, A3_KIND_CHAR, false)
+        if !build(mut mr) { fail std.Malformed { at: 3 } }
+        let cam_right = intro_camera(vec(0.0, 1.724, mixf(0.92, 0.86, u)), vec(0.0, 1.718, 0.0), 9.0, 0.0, 0.0)?
+
+        let shot = Act3MangaTriptychShot {
+            mesh_left: move ml, mesh_center: move mc, mesh_right: move mr,
+            cam_left, cam_center, cam_right, aspect, u_shot: u, t
+        }
+        return intro_render_srgb_shader(shot, w, h, spp, seed)?
+    }
+
+    // -------------------------------------------------------------------------
+    // Shot 3G (1446..1559): EXACT orig4fps_3G.png & #64 TIMING!
+    // - 1446..1452: Crisp wide ridge + HUGE 3x denser 340-rock basalt-soot cloud
+    // - 1453..1458: Ghostly blurred 3D manga-face double-exposure dissolve over ridge!
+    // - 1461..1466: First rack-focus whip-zoom shock past silhouette & cloud base!
+    // - 1476..1482: Second rack-focus shock zoom + shake + chromatic fringing!
+    // - 1487..1497: Ghostly double-vision silhouette & cloud chromatic echo!
+    // - 1506..1509: Tight skyward zoom on massive brooding dark cloud!
+    // - 1510..1559: EXACT f=1510 RAINBOW BEAM IGNITION + WIDE CONE SHATTERING 340 HUGE DARK BASALT-SOOT BOULDERS!
+    // -------------------------------------------------------------------------
+    if frame <= 1559 {
+        if frame <= 1509 {
+            let slope_x = -0.28f32
+            let m = mesh_new()
+            let tight_cloud = frame >= 1506
+            if !tight_cloud {
+                a3_build_hill_terrain(mut m, slope_x, 4.5, -75.0, false, true)
+                a3_build_grass_field(mut m, slope_x, -4.2, 4.2, -4.5, 3.2, 22000, 0.28, 0.74, 1.0, t, 0x3701)
+                let fx = 1.35f32; let fz = -3.8f32
+                a3_build_3d_ridge_figure(mut m, vec(fx, a3_hill_y(fx, fz, slope_x) + 0.04, fz), 1.86, 0.0, t)
+                a3_build_basalt_swarm(mut m, vec(1.05, 4.20, -4.8), 2.55, 1.32, 1.45, 0.0, 1.25, t)
+            } else {
+                // Tight skyward zoom straight onto the colossal menacing dark rock-soot cloud (1506..1509, exact o_0202!)
+                a3_build_basalt_swarm(mut m, vec(0.0, 2.95, -5.0), 3.25, 1.72, 1.65, 0.0, 1.88, t)
+            }
+            if !build(mut m) { fail std.Malformed { at: 1 } }
+
+            let eye = vec(-0.35, 1.48, 3.85)
+            let targ = vec(0.45, 2.05, -4.2)
+            let fov = 42.0f32
+            let ap = 0.008f32
+            let roll_c = -2.5f32
+            let rad_blur = 0.0f32
+            let shock_chroma = 0.0f32
+
+            if tight_cloud {
+                eye = vec(0.0, 1.65, 2.35)
+                targ = vec(0.0, 2.65, -5.0)
+                fov = 40.0
+                ap = 0.0
+                roll_c = 0.0
+            } else if frame >= 1461 && frame <= 1466 {
+                // First dramatic rack-focus whip-zoom shock framing BOTH blurred ridge silhouette (lower-right) AND dark cloud base (upper-right)!
+                let su = intro_shot_u(frame, 1461, 1466)
+                let shx = (t * 62.0).sin() * 0.06
+                let shy = (t * 77.0).cos() * 0.05
+                eye = vec(0.18 + shx, 1.38 + shy, 0.95)
+                targ = vec(0.85, 1.68, -3.8)
+                fov = mixf(29.0, 26.0, su)
+                ap = 0.090
+                rad_blur = 0.080
+            } else if frame >= 1476 && frame <= 1482 {
+                // Second dramatic rack-focus shock zoom + shake + chromatic fringing framing silhouette + dark cloud base!
+                let su = intro_shot_u(frame, 1476, 1482)
+                let shx = (t * 68.0).cos() * 0.07
+                let shy = (t * 81.0).sin() * 0.05
+                eye = vec(0.24 + shx, 1.42 + shy, 1.05)
+                targ = vec(0.92, 1.74, -3.8)
+                fov = mixf(30.0, 27.0, su)
+                ap = 0.070
+                rad_blur = 0.065
+                shock_chroma = 6.5
+            }
+
+            let cam = intro_camera(eye, targ, fov, ap, roll_c)?
+            let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_BEAM)
+            shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_STORM, t, 384, 216, 60)
+            shot.rain_veil = !tight_cloud
+            shot.exposure = 0.76
+            let raw = intro_render_shader(shot, w, h, spp, seed)?
+
+            // GHOSTLY MANGA-FACE DOUBLE-EXPOSURE DISSOLVE OVER GOLDEN HILLSIDE & DARK CLOUD (1453..1458, exact o_0195!)
+            if frame >= 1453 && frame <= 1458 {
+                let du = intro_shot_u(frame, 1453, 1458)
+                let d_alpha = (du * PI).sin().pow(0.65) * 0.60
+                let full_shock = a3_build_full_shock_guap(1.0, 0.0)
+                let mg = mesh_new()
+                let g_pose = a3_manga_pose_shock(full_shock.anchors, -14.0, t)
+                let g_mesh = intro_pose_model(full_shock, g_pose)
+                intro_append_zup_mesh(mut mg, g_mesh, vec(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, 1.0, V {}, A3_KIND_CHAR, false)
+                if !build(mut mg) { fail std.Malformed { at: 4 } }
+                let g_cam = intro_camera(vec(0.02, 1.62, 0.86), vec(0.02, 1.70, 0.0), 17.5, 0.0, 0.0)?
+                let g_shot = Act3MangaGhostFaceShot { mesh: move mg, cam: g_cam, aspect }
+                let face_raw = intro_render_srgb_shader(g_shot, w, h, 2, seed ^ 0x55aa)?
+                let face_blur = intro_post_whip_blur(face_raw.view_of(), w, h, w.to_f32() * 0.048, 22)
+                return intro_post_lerp(raw.view_of(), face_blur.view_of(), w, h, d_alpha)
+            }
+            if rad_blur > 0.005 {
+                let blurred = intro_post_radial_blur(raw.view_of(), w, h, 0.72, 0.68, rad_blur, 16)
+                if shock_chroma > 0.5 {
+                    return intro_post_vhs_glitch(blurred.view_of(), w, h, t, 0.0, shock_chroma, 0.0)
+                }
+                return blurred
+            }
+            // GHOSTLY DOUBLE-VISION SILHOUETTE & CLOUD ECHO (1487..1497, exact o_0200 f=1492!)
+            if frame >= 1487 && frame <= 1497 {
+                let eu = intro_shot_u(frame, 1487, 1497)
+                let amp = (eu * PI).sin()
+                let dx_sh = (w.to_f32() * 0.078 * (0.65 + 0.35 * amp)).to_i64()
+                let dy_sh = (h.to_f32() * 0.018 * amp).to_i64()
+                return a3_post_double_vision(raw.view_of(), w, h, dx_sh, dy_sh, 0.38 * amp)
+            }
+            return raw
+        }
+
+        // Sub-beat 3G-5 (1510..1559 — EXACT #64 f=1510 IGNITION!):
+        // MASSIVE WIDE BLINDING PRISMATIC RAINBOW CONE + HORIZONTAL PLASMA RING SHATTERING 340 HUGE DARK BASALT-SOOT BOULDERS!
+        let bu = intro_shot_u(frame, 1510, 1559)
+        let m = mesh_new()
+        a3_build_basalt_swarm(mut m, vec(0.0, 2.98, -5.0), 3.25, 1.72, 1.65, bu, 1.92, t)
+        if !build(mut m) { fail std.Malformed { at: 1 } }
+
+        let cam = intro_camera(vec(0.0, 1.55, 2.4), vec(0.0, 2.45, -5.2), 42.0, 0.0, 0.0)?
+        let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_BEAM)
+        shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_STORM, t, 384, 216, 60)
+        shot.beam_u = hi(0.01, bu)
+        shot.exposure = 0.74
+        let raw = intro_render_shader(shot, w, h, spp, seed)?
+        return intro_post_bloom(raw.view_of(), w, h, 0.84, 0.32, 2)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shot 3H (1560..1598): LARGER, SHARPER REAL 3D Guapagatchi Surfing Real 3D Rainbow CD + Vivid Rings + Warm Golden Sunbeam!
+    // -------------------------------------------------------------------------
+    let u = intro_shot_u(frame, 1560, 1598)
+    let slope_x = -0.30f32
+    let m = mesh_new()
+    a3_build_hill_terrain(mut m, slope_x, 4.5, -75.0, false, true)
+    a3_build_grass_field(mut m, slope_x, -4.4, 4.4, -4.5, 3.2, 26000, 0.32, 0.84, 1.0, t, 0x3801)
+
+    // Real 3D sculpted silhouetted figure on right ridge raising both arms cleanly from 1560 -> 1572 inside warm golden sunbeam!
+    let fx = 1.55f32; let fz = -3.8f32
+    a3_build_3d_ridge_figure(mut m, vec(fx, a3_hill_y(fx, fz, slope_x) + 0.04, fz), 1.86, smooth(0.0, 0.28, u), t)
+
+    // V6 FULL 19-BONE ARTICULATED CANONICAL GUAPAGATCHI surfing atop rock-solid tilted spinning rainbow CD (ZERO wobble, Oxfords locked flat ON TOP!)
+    let surf_pos = vec(mixf(-1.38, -1.16, ease(0.0, 1.0, u)), 2.22 + 0.07 * (t * 4.2).sin(), -2.18)
+    let cd_tilt = euler(rad(16.0), 0.0, rad(-15.0))
+    let cd_rot = compose(cd_tilt, euler(0.0, rad(t * 210.0), 0.0))
+    intro_append_rainbow_cd(mut m, surf_pos, cd_rot, 1.02, 0.018)
+    let cd_up = unit(basis_mul(cd_tilt, vec(0.0, 1.0, 0.0)))
+    let gp_surf_pos = add(surf_pos, scale(cd_up, 0.055))
+    let surf_pose = a3_gatchi_pose_surf(t)
+    intro_add_gatchi_rigged(mut m, assets, surf_pose, gp_surf_pos, 18.0, 16.0, -15.0, 1.24, A3_KIND_GUAPA)
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+
+    let cam = intro_camera(vec(-0.32, 1.52, 3.85), vec(0.32, 2.08, -4.0), 42.0, 0.008, -2.5)?
+    let shot = a3_world_default(move m, cam, w, h, t, A3_SKY_SUNBURST)
+    shot.nc_dome = intro_nc_bake_camera_sky(assets.neural_clouds, cam, aspect, INTRO_NC_GOLDEN, t, 384, 216, 60)
+    shot.sunburst_u = 1.0
+    shot.surfer_rings = true
+    shot.surfer_cx = mixf(0.245, 0.278, ease(0.0, 1.0, u))
+    shot.surfer_cy = 0.425 - 0.012 * (t * 4.2).sin()
+    shot.exposure = 0.74
+    let raw = intro_render_shader(shot, w, h, spp, seed)?
+    intro_post_bloom(raw.view_of(), w, h, 0.88, 0.24, 2)
+}

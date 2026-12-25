@@ -1,0 +1,129 @@
+namespace plasma
+
+fn pinstripe() -> Model {
+    let m=model_new()
+    face(mut m)
+    tailor(mut m)
+    carry(mut m)
+    hair(mut m)
+    m
+}
+fn native_shot(time:f32,yaw:f32,lens:str) -> Shot fails {std.Malformed} {
+    if !time.is_finite() || !yaw.is_finite() || absf(time)>1000000.0 || absf(yaw)>36000.0 {fail std.Malformed {at:2}}
+    let model=pinstripe()
+    let pose=walk_pose(model.anchors,time)
+    let camera=camera_for(pose,lens,yaw)?
+    let mesh=pose_mesh(move model,pose)
+    Shot {mesh:move mesh,camera:move camera}
+}
+fn help() needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("Plasma 1.0 | native Blood scene editor and real-time renderer\n  plasma scene.pflight                                       (live 60 fps Flight viewport)\n  plasma flight scene.pflight live [--width W] [--full] [--clean] [--pause] [--start S]\n  plasma flight scene.pflight bench|trial [FRAMES [WIDTH [START]]] [--ui|--clean] [--full]\n  plasma flight scene.pflight snap FRAME image.png [WIDTH] [--ui|--clean] [--full]\n  plasma flight scene.pflight still FRAME image.png [WIDTH SS]\n  plasma flight scene.pflight movie WIDTH SS [FIRST COUNT]  (RGB24 stdout)\n  plasma flight scene.pflight sample WIDTH SS | audit | mesh FRAME pose.obj\n  plasma gpu\n  plasma viewport8|live60 scene.p4 frames.png [--ui|--face|--director|--character|--materials]\n  plasma cast N full|stage|crowd out.p4  (max 8 / 37 / 96)\n  plasma detail scene.p4 full|stage|crowd out.p4\n  plasma cinema|cinema60 scene.p4 image.png [width height spp [aperture [focus]]]\n  plasma audit scene.p4\n  plasma bench5|live5 scene.p4 [frames]\n  plasma play60|cycle60 scene.p4 loop.png [--ui]\n  plasma skin60 scene.p4 motion.glb\n  plasma edit [scene.p4] [--play] [--materials|--character|--face|--director]\n  The same final workspace flag works on bench5, live5 and snapshot.\n  plasma turn60|sweep60 scene.p4 loop.png [square-size]\n  plasma new pinstripe|mannequin|preset scene.p4\n  plasma fit model.obj scene.p4 [custom.rig4]\n  plasma snapshot|playblast scene.p4 image.png [--ui]\n  plasma skin scene.p4 motion.glb\n  plasma bones scene.p4 skeleton.rig4\n  plasma bake scene.p4 model.obj\n  plasma trace scene.p4 image.png [size spp]\n  plasma bench4 scene.p4\n\n  plasma catalog\n  plasma studio model.obj glaze image.png --yaw 25\n  plasma spin model.obj gel rotation.png --frames 48\n  Imported finishes include glaze, gel and glass.\n  plasma still perfume bottle.png --label PLASMA --size 640 --spp 8 --yaw 19\n  plasma animate pinstripe walk.png --lens full --frames 32 --fps 25\n  plasma mesh strawberry fruit.glb\n  plasma rig pinstripe walk.glb\n  plasma points water hit.ply --time 10\n  plasma validate shots.plasma\n  plasma run shots.plasma NEW_DIRECTORY\n  plasma sheet gallery.plasma grid.png 4\n  plasma verify controls.plasma REFERENCE_DIRECTORY\n  plasma compare reference.ppm candidate.ppm\n  plasma depth-bench\nPresets and available controls are listed by catalog. Use --turn 360 for a revolution, --sweep 360 for lights, --advance 1 for simulation or gait.\n\nClassic commands\n  plasma pinstripe image.ppm pose yaw lens size spp workers\n  plasma sequence new_folder pose yaw lens size spp workers frames yaw_step pose_step\n  plasma glb character.glb\n  plasma freeze scene.pbp pose yaw lens\n  plasma render scene.pbp image.ppm size spp workers\n  plasma obj scene.pbp mesh.obj\n  plasma knot|glass image.ppm size spp workers\n  plasma --self-check\nPose -1 is rest. Walk frames 0 to 31 loop. Lenses include full, bust, head, weave, case and grip.\n")?
+}
+pub fn main() needs {std.sys.Net,std.sys.Poll,std.sys.Unix,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    let args=std.os.args()
+    if args.len()==0 {
+        if std.sys.Env.var_non_empty("DISPLAY") is .Some(_) {
+            let _=provide {std.tasks.PoolTasks,Driver8,std.Unsafe} {commands4(["edit"])?}
+        } else {help()?}
+        return
+    }
+    if args.len()==1 && args[0]=="gpu" {provide {Driver8,std.Unsafe,std.tasks.PoolTasks} {probe_device8()?};return}
+    if args.len()==1 && std.text.ends_with(args[0],".pflight") {
+        let _=provide {std.tasks.PoolTasks} {flight_live_command10(["flight",args[0].clone(),"live"])?}
+        return
+    }
+    if args[0]=="flight" {
+        let live=provide {std.tasks.PoolTasks} {flight_live_command10(args)?}
+        if !live {provide {std.tasks.PoolTasks} {flight_command9(args)?}}
+        return
+    }
+    if args[0]=="fielddesk" {
+        let _=provide {std.tasks.PoolTasks} {field_desk_command(args)?}
+        return
+    }
+    if args[0]=="eclipse" {
+        let _=provide {std.tasks.PoolTasks} {eclipse_command(args)?}
+        return
+    }
+    if args[0]=="intro" {
+        let _=provide {std.tasks.PoolTasks} {intro_command(args)?}
+        return
+    }
+    if args[0]=="guap-flight" {
+        let _=provide {std.tasks.PoolTasks} {guap_flight_command(args)?}
+        return
+    }
+    if args[0]=="--help" {help()?;return}
+    if args.len()==1 && std.text.ends_with(args[0],".p4") {
+        let _=provide {std.tasks.PoolTasks,Driver8,std.Unsafe} {commands4(["edit",args[0].clone()])?}
+        return
+    }
+    let used=provide {std.tasks.PoolTasks,Driver8,std.Unsafe} {commands4(args)?}
+    if used {return}
+    let handled=provide {std.tasks.PoolTasks} {job_command(args)?}
+    if handled {return}
+    if args.len()==1 && args[0]=="--self-check" {
+        if !probe_mesh() {fail std.Malformed {at:1}}
+        std.sys.Stdio.write_out("PASS Plasma mesh, BVH, normals, segment length, material masks\n")?
+        return
+    }
+    if args.len()==11 && args[0]=="sequence" {
+        let opt=RenderOptions {size:std.num.parse_u64(args[5])?,spp:std.num.parse_u32(args[6])?,
+                              workers:std.num.parse_u64(args[7])?,tolerance:0.28}
+        provide {std.tasks.PoolTasks} {
+            sequence(args[1],std.num.parse_f32(args[2])?,std.num.parse_f32(args[3])?,args[4],opt,
+                     std.num.parse_u64(args[8])?,std.num.parse_f32(args[9])?,std.num.parse_f32(args[10])?)?
+        }
+        return
+    }
+    if args.len()==2 && args[0]=="glb" {
+        let data=export_glb(pinstripe())?
+        std.sys.Fs.write(args[1],std.bytes.Bytes.into_vec(move data))?
+        return
+    }
+    if args.len()==3 && args[0]=="obj" && args[1]!=args[2] {
+        let unbuilt=read_shot(args[1])?
+        let geometry=obj(unbuilt.mesh)?
+        std.sys.Fs.write(args[2],std.bytes.of_str(geometry))?
+        return
+    }
+    if args.len()==5 && args[0]=="freeze" {
+        let shot=native_shot(std.num.parse_f32(args[2])?,std.num.parse_f32(args[3])?,args[4])?
+        let data=freeze_shot(shot,args[4])
+        std.sys.Fs.write(args[1],std.bytes.Bytes.into_vec(move data))?
+        return
+    }
+    let native=args.len()==8 && args[0]=="pinstripe"
+    let frozen=args.len()==6 && args[0]=="render" && args[1]!=args[2]
+    let legacy=args.len()==5 && args[0]!=args[1]
+    if !(native || frozen || legacy) {help()?; fail std.Malformed {at:0}}
+    let k=args.len()-3
+    let opt=RenderOptions {size:std.num.parse_u64(args[k])?,spp:std.num.parse_u32(args[k+1])?,
+                        workers:std.num.parse_u64(args[k+2])?,tolerance:0.28}
+    if legacy && (args[0]=="knot" || args[0]=="glass") {
+        opt.tolerance=0.0
+        let demo=provide {std.tasks.PoolTasks} {demo_frame(opt,args[0]=="glass")?}
+        let buffer=ppm(demo,opt.size,opt.size)?
+        std.sys.Fs.write(args[1],std.bytes.Bytes.into_vec(move buffer))?
+        return
+    }
+    let start=std.sys.Clock.now()
+    let head=if frozen {1u64} else {0u64}
+    let shot=if native {native_shot(std.num.parse_f32(args[2])?,std.num.parse_f32(args[3])?,args[4])?}
+             else {read_shot(args[head])?}
+    let loaded=std.sys.Clock.now()
+    if !build(mut shot.mesh) {fail std.Malformed {at:0}}
+    let built=std.sys.Clock.now()
+    let frame=provide {std.tasks.PoolTasks} {integrate_ppm(shot,opt)?}
+    let rendered=std.sys.Clock.now()
+    let image=std.mem.replace(mut frame.data,std.bytes.Bytes.with_capacity(0))
+    std.sys.Fs.write(args[head+1],std.bytes.Bytes.into_vec(move image))?
+    let saved=std.sys.Clock.now()
+    let read_ns=loaded-start
+    let build_ns=built-loaded
+    let trace_ns=rendered-built
+    let save_ns=saved-rendered
+    let count=frame.samples
+    std.sys.Stdio.write_out("$read_ns $build_ns $trace_ns $save_ns $count\n")?
+}

@@ -1,0 +1,91 @@
+namespace plasma
+
+fn layered_mesh() -> Mesh {
+    let m = mesh_new()
+    for layer in 0u32..8u32 {
+        let z = 1.0f32-layer.to_f32()
+        let i = put(mut m,Vertex {p: vec(-0.7,-0.7,z)})
+        let j = put(mut m,Vertex {p: vec( 0.7,-0.7,z)})
+        let k = put(mut m,Vertex {p: vec(0.0,0.7,z)})
+        mesh_face(mut m,i,j,k,if layer == 0 { AIR } else { SOLID })
+    }
+    m
+}
+
+test "mesh rejects empty, out-of-range and non-finite inputs" {
+    let m = mesh_new()
+    assert !build(mut m)
+    let a = put(mut m,Vertex {})
+    mesh_face(mut m,a,a,a,SOLID)
+    assert m.faces.len() == 0
+    m.faces.push(Face { a, b: 1, c: 2, kind: SOLID })
+    assert !build(mut m)
+    let b = put(mut m,Vertex {p: vec(1.0,0.0,0.0)})
+    let c = put(mut m,Vertex {p: vec(0.0,1.0,0.0)})
+    assert build(mut m)
+    m.faces.push(Face { a, b, c, kind: 32 })
+    assert !build(mut m)
+    m.faces.truncate(1)
+    m.points.items.set(0,Vertex { p: vec(0.0,0.0,std.f32.NAN) })
+    assert !build(mut m)
+}
+
+test "mesh BVH, masks, any hit, normal fallback, bounded ray and miss" {
+    let m = layered_mesh()
+    assert build(mut m)
+    assert m.nodes.len() > 1
+    assert bounds(m).lo.z == -6.0 && bounds(m).hi.z == 1.0
+    let ray = Ray {o: vec(0.0,0.0,2.0),d: vec(0.0,0.0,-1.0)}
+    let hit = trace(m,ray,VISIBLE,1.0e15,false)
+    assert hit.id >= 0 && m.faces[hit.id.to_u64()].kind == SOLID
+    assert absf(hit.t-2.0) < 0.00001
+    assert absf(sample(m,hit).n.z-1.0) < 0.00001
+    assert trace(m,ray,1u32 << AIR,1.0e15,false).t < hit.t
+    assert trace(m,ray,SOLID_MASK,1.5,false).id < 0
+    assert trace(m,Ray { o: vec(3.0,3.0,2.0), d: ray.d },VISIBLE,1.0e15,false).id < 0
+    assert trace(m,ray,VISIBLE,2.1,true).id >= 0
+    assert trace(m,ray,VISIBLE,1.9,true).id < 0
+    assert trace(m,ray,0,1.0e15,true).id < 0
+    assert build(mut m)
+    assert trace(m,ray,VISIBLE,1.0e15,false).t == hit.t
+}
+
+test "mesh interpolation of normal, color and local attributes" {
+    let m = mesh_new()
+    let x = vec(1.0,0.0,0.0)
+    let y = vec(0.0,1.0,0.0)
+    let z = vec(0.0,0.0,1.0)
+    let a = put(mut m,Vertex { n: x, local: x, attr: z })
+    let b = put(mut m,Vertex { p: x, n: y, local: y, attr: y })
+    let c = put(mut m,Vertex { p: y, n: z, local: z, attr: x })
+    mesh_face(mut m,a,b,c,CRYSTAL)
+    assert build(mut m)
+    let ray = Ray { o: vec(0.25,0.5,1.0), d: neg(z) }
+    assert trace(m,ray,SOLID_MASK,4.0,false).id < 0
+    let h = trace(m,ray,VISIBLE,4.0,false)
+    assert h.id == 0 && h.u == 0.25 && h.v == 0.5
+    let v = sample(m,h)
+    assert v.local.x == 0.25 && v.local.y == 0.25 && v.local.z == 0.5
+    assert v.attr.x == 0.5 && v.attr.y == 0.25 && v.attr.z == 0.25
+    assert length(sub(v.n,unit(v.local))) < 0.00001
+    assert geometric_normal(m,h).z == 1.0
+}
+
+test "mesh winding on capped rings and split order" {
+    let m = mesh_new()
+    for j in 0u32..2u32 {
+        let y = j.to_f32()
+        m.points.push(Vertex { p: vec(1.0,y,0.0) })
+        m.points.push(Vertex { p: vec(0.0,y,1.0) })
+        m.points.push(Vertex { p: vec(-1.0,y,0.0) })
+        m.points.push(Vertex { p: vec(0.0,y,-1.0) })
+    }
+    rings(mut m,0,4,2,ACCENT)
+    assert m.faces.len() == 12 && m.points[0].n.x == 1.0
+    assert build(mut m)
+    let ray = Ray { o: vec(0.2,2.0,0.3), d: vec(0.0,-1.0,0.0) }
+    let h = trace(m,ray,VISIBLE,1.0e15,false)
+    assert h.id >= 0 && geometric_normal(m,h).y > 0.99
+    let bottom = trace(m,Ray { o: vec(0.2,-1.0,0.3), d: neg(ray.d) },VISIBLE,1.0e15,false)
+    assert bottom.id >= 0 && geometric_normal(m,bottom).y < -0.99
+}

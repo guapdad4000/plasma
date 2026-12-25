@@ -1,0 +1,76 @@
+# Per-shot Prisma controls. Render with verify and the matching Proof/Prisma folder.
+still triangle triangle.ppm --size 256 --spp 4 --workers 4
+still knot knot0.ppm --size 256 --spp 4 --workers 4 --yaw 0
+still knot knot1.ppm --size 256 --spp 4 --workers 4 --yaw 90
+still knot knot2.ppm --size 256 --spp 4 --workers 4 --yaw 180
+still knot knot3.ppm --size 256 --spp 4 --workers 4 --yaw 270
+still raspberry raspberry.ppm --size 384 --spp 8 --workers 4
+still strawberry strawberry.ppm --size 384 --spp 8 --workers 4
+still coins coins.ppm --size 384 --spp 8 --workers 4
+still strip strip.ppm --size 384 --spp 8 --workers 4
+still clear clear.ppm --size 384 --spp 8 --workers 4
+still crown crown.ppm --size 256 --spp 4 --workers 4
+still ruby ruby.ppm --size 256 --spp 4 --workers 4
+still front front.ppm --size 256 --spp 4 --workers 4
+still smooth smooth.ppm --size 256 --spp 4 --workers 4
+still macro macro.ppm --size 256 --spp 4 --workers 4
+still velvet velvet.ppm --size 256 --spp 4 --workers 4
+still perfume perfume.ppm --size 256 --spp 12 --workers 4
+still marine marine.ppm --size 256 --spp 12 --workers 4
+still alloy alloy.ppm --size 256 --spp 12 --workers 4
+still lens lens.ppm --size 256 --spp 12 --workers 4
+still mist mist00.ppm --size 540 --time 0
+still mist mist01.ppm --size 540 --time 1
+still mist mist02.ppm --size 540 --time 2
+still mist mist03.ppm --size 540 --time 3
+still mist mist04.ppm --size 540 --time 4
+still mist mist05.ppm --size 540 --time 5
+still mist mist06.ppm --size 540 --time 6
+still mist mist07.ppm --size 540 --time 7
+still mist mist08.ppm --size 540 --time 8
+still mist mist09.ppm --size 540 --time 9
+still mist mist10.ppm --size 540 --time 10
+still mist mist11.ppm --size 540 --time 11
+still mist mist12.ppm --size 540 --time 12
+still mist mist13.ppm --size 540 --time 13
+still mist mist14.ppm --size 540 --time 14
+still mist mist15.ppm --size 540 --time 15
+still mist mist16.ppm --size 540 --time 16
+still mist mist17.ppm --size 540 --time 17
+still mist mist18.ppm --size 540 --time 18
+still mist mist19.ppm --size 540 --time 19
+still mist mist20.ppm --size 540 --time 20
+still mist mist21.ppm --size 540 --time 21
+still mist mist22.ppm --size 540 --time 22
+still mist mist23.ppm --size 540 --time 23
+still flow flow00.ppm --size 540 --time 0
+still flow flow01.ppm --size 540 --time 1
+still flow flow02.ppm --size 540 --time 2
+still flow flow03.ppm --size 540 --time 3
+still flow flow04.ppm --size 540 --time 4
+still flow flow05.ppm --size 540 --time 5
+still flow flow06.ppm --size 540 --time 6
+still flow flow07.ppm --size 540 --time 7
+still flow flow08.ppm --size 540 --time 8
+still flow flow09.ppm --size 540 --time 9
+still flow flow10.ppm --size 540 --time 10
+still flow flow11.ppm --size 540 --time 11
+still flow flow12.ppm --size 540 --time 12
+still flow flow13.ppm --size 540 --time 13
+still flow flow14.ppm --size 540 --time 14
+still flow flow15.ppm --size 540 --time 15
+still flow flow16.ppm --size 540 --time 16
+still flow flow17.ppm --size 540 --time 17
+still flow flow18.ppm --size 540 --time 18
+still flow flow19.ppm --size 540 --time 19
+still flow flow20.ppm --size 540 --time 20
+still flow flow21.ppm --size 540 --time 21
+still flow flow22.ppm --size 540 --time 22
+still flow flow23.ppm --size 540 --time 23
+still pinstripe look.ppm --size 1080 --spp 24 --workers 12 --pose -1 --yaw -27 --lens bust
+still pinstripe step.ppm --size 1400 --spp 24 --workers 12 --pose 16 --yaw -36 --lens full
+still pinstripe braid.ppm --size 960 --spp 16 --workers 12 --pose 7 --yaw -148 --lens weave
+still pinstripe case.ppm --size 960 --spp 16 --workers 12 --pose -1 --yaw -37 --lens grip
+still nectar pinhole.ppm --size 256 --spp 8 --workers 4 --elevation 33 --scale 1.7 --offset -0.118 0.321 --focus 0.412 --aperture 0
+still nectar camera.ppm --size 256 --spp 8 --workers 4 --elevation 33 --scale 1.7 --offset -0.118 0.321 --focus 0.412 --aperture 0.053
+still nectar nectar.ppm --size 1080 --spp 24 --workers 12

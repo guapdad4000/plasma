@@ -1,0 +1,4 @@
+namespace plasma
+
+@derive(Copy)
+struct Input {kind:u32,x:i32=0,y:i32=0,button:u32=0,key:u32=0,mods:u32=0}

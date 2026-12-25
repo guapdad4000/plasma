@@ -1,0 +1,527 @@
+{
+  "schema_version": "1.0.0",
+  "timestamp_utc": "2026-12-25T07:05:43Z",
+  "host": {
+    "cpu_model": "AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M",
+    "logical_cpus": 24,
+    "ram_gib": 26.5,
+    "os": "Linux 7.0.0-48-generic (x86_64)",
+    "compilers": {
+      "blood": "blood 0.0.20 (#46d1449e, store vintage #c0ae8ad1)",
+      "blood_flags": "blood build --release --opt 3 --lto full",
+      "cpp": "g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+      "cpp_strict_flags": "g++ -O3 -march=native -pthread -std=c++20",
+      "cpp_fastmath_flags": "g++ -O3 -march=native -ffast-math -pthread -std=c++20",
+      "rust": "rustc 1.95.0 (59807616e 2026-04-14)",
+      "rust_flags": "rustc -C opt-level=3 -C target-cpu=native -C lto=fat",
+      "blender": "Blender 5.2.3 LTS"
+    }
+  },
+  "pre_run_loadavg": [
+    3.49,
+    8.14,
+    8.32
+  ],
+  "benchmarks": {
+    "flight_vs_prisma": {
+      "name": "Plasma 1.0 Pure Blood vs. Prisma C++ (Flight Full Pipeline)",
+      "controlled_10frame_1080p_3x3": {
+        "source": "Proof/Flight/Matched/summary.json",
+        "protocol": "Sequential A/B/B/A (Prisma, Plasma, Plasma, Prisma), 10 frames (5 motion pairs) at 1920x1080 3x3 SS, byte-identical repeat verification",
+        "prisma_cpp_mean_s": 7.5,
+        "prisma_cpp_runs_s": [
+          7.82,
+          7.18
+        ],
+        "prisma_cpp_peak_rss_mib": 1732.9,
+        "plasma_blood_mean_s": 2.955,
+        "plasma_blood_runs_s": [
+          3.01,
+          2.9
+        ],
+        "plasma_blood_peak_rss_mib": 640.3,
+        "speedup_x": 2.54,
+        "rss_reduction_pct": 63.1
+      },
+      "full_804frame_1080p24_delivery": {
+        "prisma_cpp_elapsed_s": 582.46,
+        "prisma_cpp_fps": 1.38,
+        "prisma_cpp_peak_rss_mib": 1733.0,
+        "plasma_09_blood_elapsed_s": 175.66,
+        "plasma_09_blood_fps": 4.58,
+        "plasma_09_blood_peak_rss_mib": 718.6,
+        "speedup_x": 3.32,
+        "rss_reduction_pct": 58.5
+      },
+      "plasma_10_live_60fps_x11_trial": {
+        "source": "Proof/Flight10/trial-full.json",
+        "resolution": "1280x720",
+        "triangles": 328280,
+        "frames": 2010,
+        "duration_s": 33.5,
+        "measured_fps": 60.0,
+        "mean_ms": 14.73,
+        "p50_ms": 14.73,
+        "p95_ms": 16.65,
+        "present_mean_ms": 1.37,
+        "slots_skipped": 0,
+        "repeated_slots": 0,
+        "peak_rss_mib": 547.4,
+        "acts_auto_uncapped_fps_range": [
+          63.5,
+          74.2
+        ],
+        "acts_auto_mean_ms_range": [
+          13.48,
+          15.74
+        ],
+        "acts_full954k_uncapped_fps_range": [
+          55.3,
+          68.2
+        ],
+        "vs_plasma_09_offline_ms_range": [
+          56.1,
+          126.1
+        ]
+      },
+      "plasma_10_1080p60_master_2010f": {
+        "source": "Masters/Flight-Plasma-1.0-1080p60.time",
+        "resolution": "1920x1080",
+        "triangles": 954024,
+        "frames": 2010,
+        "elapsed_s": 105.28,
+        "delivered_fps": 19.09,
+        "peak_rss_mib": 828.1
+      },
+      "fresh_live_verification_act1": {
+        "command": "./Engine/bin/plasma flight scene/Flight.pflight bench 60 1280 0.0 --ui",
+        "trials": 3,
+        "median_fps": 52.03,
+        "median_mean_ms": 19.22,
+        "median_peak_rss_mib": 523.2,
+        "raw_trials": [
+          {
+            "mode": "flight_bench10",
+            "width": 1280,
+            "height": 720,
+            "triangles": 328280,
+            "cloth": 1,
+            "fx": 1,
+            "frames": 60,
+            "elapsed_ns": 1228119513,
+            "fps": 48.85518,
+            "mean_ns": 20467491,
+            "p50_ns": 20512593,
+            "p95_ns": 23477293,
+            "p99_ns": 24809546,
+            "max_ns": 24809546,
+            "work_over_16ms67": 57,
+            "stages_ms": {
+              "cloth": 1.95839,
+              "pose": 1.386584,
+              "rast": 6.060057,
+              "sky": 5.286047,
+              "shutter": 1.827639,
+              "fx": 0.345294,
+              "post": 2.002098,
+              "ui": 1.600408
+            },
+            "wall_s": 1.77,
+            "peak_rss_mib": 523.16
+          },
+          {
+            "mode": "flight_bench10",
+            "width": 1280,
+            "height": 720,
+            "triangles": 328280,
+            "cloth": 1,
+            "fx": 1,
+            "frames": 60,
+            "elapsed_ns": 1153189861,
+            "fps": 52.029594,
+            "mean_ns": 19218641,
+            "p50_ns": 19735620,
+            "p95_ns": 23019181,
+            "p99_ns": 28633979,
+            "max_ns": 28633979,
+            "work_over_16ms67": 47,
+            "stages_ms": {
+              "cloth": 1.881977,
+              "pose": 1.226719,
+              "rast": 5.139483,
+              "sky": 5.497531,
+              "shutter": 1.876457,
+              "fx": 0.175752,
+              "post": 2.016956,
+              "ui": 1.402663
+            },
+            "wall_s": 1.67,
+            "peak_rss_mib": 523.21
+          },
+          {
+            "mode": "flight_bench10",
+            "width": 1280,
+            "height": 720,
+            "triangles": 328280,
+            "cloth": 1,
+            "fx": 1,
+            "frames": 60,
+            "elapsed_ns": 1066352435,
+            "fps": 56.26658,
+            "mean_ns": 17771243,
+            "p50_ns": 17322975,
+            "p95_ns": 24867449,
+            "p99_ns": 28110890,
+            "max_ns": 28110890,
+            "work_over_16ms67": 31,
+            "stages_ms": {
+              "cloth": 1.796321,
+              "pose": 1.325526,
+              "rast": 5.092351,
+              "sky": 4.847908,
+              "shutter": 1.557019,
+              "fx": 0.162624,
+              "post": 1.702858,
+              "ui": 1.285687
+            },
+            "wall_s": 1.58,
+            "peak_rss_mib": 522.99
+          }
+        ]
+      }
+    },
+    "neural_clouds": {
+      "name": "Volumetric Neural Clouds (4-Level Periodic Instant-NGP HashDensityNet + 8-Wide AVX2 ScatterNet)",
+      "workload": {
+        "resolution": "640x360",
+        "raymarch_steps": 48,
+        "warmup_frames": 1,
+        "timed_frames": 10,
+        "threads": 24,
+        "weights_file": "Assets/NeuralClouds.pnc",
+        "parameters": {
+          "hash_density_net": 16794,
+          "scatter_net": 1012,
+          "total": 17806
+        },
+        "post_fx": "16-step crepuscular god-rays + quarter-res 2-pass bloom + AgX filmic tonemap"
+      },
+      "parity": {
+        "blood_vs_cpp_strict": {
+          "mad_255": 0.00125,
+          "psnr_db": 68.74,
+          "max_diff_255": 26
+        },
+        "blood_vs_cpp_fastmath": {
+          "mad_255": 0.00213,
+          "psnr_db": 65.93,
+          "max_diff_255": 48
+        },
+        "blood_vs_rust": {
+          "mad_255": 3e-05,
+          "psnr_db": 93.97,
+          "max_diff_255": 1
+        }
+      },
+      "engines": {
+        "blood": {
+          "label": "Pure Blood 0.0.20 (AVX2 FMA, strict IEEE-754)",
+          "median_ms_per_frame": 569.82,
+          "median_fps": 1.755,
+          "median_million_neural_evals_per_sec": 1.806,
+          "median_wall_s": 6.23,
+          "median_peak_rss_mib": 10.92,
+          "trial_ms_per_frame": [
+            532.92,
+            569.82,
+            582.99
+          ]
+        },
+        "cpp_strict": {
+          "label": "C++20 g++ 15.2 (-O3 -march=native, AVX2 FMA, strict IEEE-754)",
+          "median_ms_per_frame": 403.1,
+          "median_fps": 2.481,
+          "median_million_neural_evals_per_sec": 2.553,
+          "median_wall_s": 4.49,
+          "median_peak_rss_mib": 12.33,
+          "trial_ms_per_frame": [
+            433.57,
+            403.1,
+            396.4
+          ]
+        },
+        "cpp_fastmath": {
+          "label": "C++20 g++ 15.2 (-O3 -march=native -ffast-math, AVX2 FMA)",
+          "median_ms_per_frame": 366.26,
+          "median_fps": 2.73,
+          "median_million_neural_evals_per_sec": 2.809,
+          "median_wall_s": 4.05,
+          "median_peak_rss_mib": 12.17,
+          "trial_ms_per_frame": [
+            366.26,
+            364.61,
+            388.48
+          ]
+        },
+        "rust": {
+          "label": "Rust 1.95.0 (-C opt-level=3 -C target-cpu=native -C lto=fat, AVX2 FMA)",
+          "median_ms_per_frame": 511.68,
+          "median_fps": 1.954,
+          "median_million_neural_evals_per_sec": 2.011,
+          "median_wall_s": 5.63,
+          "median_peak_rss_mib": 10.25,
+          "trial_ms_per_frame": [
+            511.68,
+            518.04,
+            490.79
+          ]
+        }
+      },
+      "ratios_vs_blood": {
+        "blood_pct_of_rust_speed": 89.8,
+        "blood_pct_of_cpp_strict_speed": 70.7,
+        "blood_vs_cpp_strict_ratio": 0.707,
+        "blood_vs_cpp_fastmath_ratio": 0.643,
+        "blood_vs_rust_ratio": 0.898
+      }
+    },
+    "xpbd_cloth": {
+      "name": "XPBD Cloth Physics (50-Garment Parallel AVX2 8-Wide Disjoint-Batch Solver)",
+      "workload": {
+        "garments": 50,
+        "mesh_per_garment": "33x21 (693 particles, 3,851 active XPBD constraints)",
+        "total_particles": 34650,
+        "total_constraints": 192550,
+        "warmup_ticks": 10,
+        "timed_ticks": 120,
+        "substeps_per_tick": 4,
+        "iterations_per_substep": 8,
+        "total_constraint_evals": 739392000,
+        "threads": 24
+      },
+      "physics_parity_max_rms_diff_mm": 0.02,
+      "engines": {
+        "blood": {
+          "label": "Pure Blood 0.0.20 (AVX2 8-wide EightBatch, 100% bounds-checked safe, strict IEEE-754)",
+          "median_elapsed_ms": 452.05,
+          "median_ms_per_tick": 3.767,
+          "median_ms_per_substep": 0.942,
+          "median_substeps_per_sec": 1061.8,
+          "median_million_constraint_evals_per_sec": 1635.6,
+          "median_peak_rss_mib": 12.93,
+          "rms_disp_m": 0.187571,
+          "trial_ms_per_tick": [
+            3.767,
+            2.926,
+            4.213
+          ]
+        },
+        "cpp_strict": {
+          "label": "C++20 g++ 15.2 (-O3 -march=native, AVX2 8-wide, unchecked pointers, strict IEEE-754)",
+          "median_elapsed_ms": 459.6,
+          "median_ms_per_tick": 3.83,
+          "median_ms_per_substep": 0.957,
+          "median_substeps_per_sec": 1044.4,
+          "median_million_constraint_evals_per_sec": 1608.8,
+          "median_peak_rss_mib": 12.69,
+          "rms_disp_m": 0.187591,
+          "trial_ms_per_tick": [
+            3.776,
+            3.85,
+            3.83
+          ]
+        },
+        "cpp_fastmath": {
+          "label": "C++20 g++ 15.2 (-O3 -march=native -ffast-math, AVX2 8-wide, unchecked pointers)",
+          "median_elapsed_ms": 419.59,
+          "median_ms_per_tick": 3.497,
+          "median_ms_per_substep": 0.874,
+          "median_substeps_per_sec": 1144.0,
+          "median_million_constraint_evals_per_sec": 1762.2,
+          "median_peak_rss_mib": 12.58,
+          "rms_disp_m": 0.187574,
+          "trial_ms_per_tick": [
+            3.736,
+            3.497,
+            3.463
+          ]
+        },
+        "rust": {
+          "label": "Rust 1.95.0 (-C opt-level=3 -C target-cpu=native -C lto=fat, AVX2 8-wide, get_unchecked)",
+          "median_elapsed_ms": 397.27,
+          "median_ms_per_tick": 3.311,
+          "median_ms_per_substep": 0.828,
+          "median_substeps_per_sec": 1208.3,
+          "median_million_constraint_evals_per_sec": 1861.2,
+          "median_peak_rss_mib": 13.93,
+          "rms_disp_m": 0.187567,
+          "trial_ms_per_tick": [
+            2.297,
+            3.311,
+            3.395
+          ]
+        }
+      },
+      "ratios_vs_blood": {
+        "blood_vs_cpp_strict_ratio": 1.017,
+        "blood_vs_cpp_fastmath_ratio": 0.928,
+        "blood_vs_rust_ratio": 0.879,
+        "blood_rss_vs_rust_pct": 7.2
+      },
+      "production_plasma_threadfit_suite": {
+        "command": "./Engine/bin/plasma-threadfit check --bench",
+        "status": "PASS",
+        "materials_verified": 9,
+        "avx2_vs_scalar_mm": 0.0,
+        "courier_2layer_ms_per_tick": 1.708,
+        "crowd50_full_ms_per_tick": 5.085,
+        "crowd50_full_hz": 196.6,
+        "crowd50_lod_ms_per_tick": 3.803,
+        "crowd50_lod_hz": 262.9,
+        "crowd50_priority_err_m": 0.0,
+        "cut_area_err": 1.7763568394002505e-15,
+        "peak_rss_mib": 85.96,
+        "total_suite_wall_s": 8.64
+      }
+    },
+    "blender_vs_plasma": {
+      "name": "Blender 5.2.3 LTS (C++ Cycles CPU 24T) vs. Plasma 1.0 Pure Blood (1080p)",
+      "resolution": "1920x1080",
+      "threads": 24,
+      "blender_cycles_4spp": {
+        "samples": 4,
+        "triangles": 614529,
+        "vertices": 336446,
+        "median_render_s": 3.188,
+        "median_setup_s": 1.244,
+        "median_wall_s": 4.89,
+        "median_peak_rss_mib": 972.8,
+        "trial_wall_s": [
+          4.66,
+          4.89,
+          5.1
+        ],
+        "trial_render_s": [
+          2.9755,
+          3.1875,
+          3.3136
+        ]
+      },
+      "blender_cycles_64spp": {
+        "samples": 64,
+        "triangles": 614529,
+        "vertices": 336446,
+        "median_render_s": 41.072,
+        "median_setup_s": 1.223,
+        "median_wall_s": 42.83,
+        "median_peak_rss_mib": 971.5,
+        "trial_wall_s": [
+          42.83
+        ],
+        "trial_render_s": [
+          41.0716
+        ]
+      },
+      "plasma_eclipse_4spp": {
+        "name": "Plasma 1.0 Eclipse (1080p 4-spp BVH Path Tracer + 3D Volumetric Fire + Bloom)",
+        "triangles": 596462,
+        "median_wall_s": 3.68,
+        "median_peak_rss_mib": 80.0,
+        "trial_wall_s": [
+          2.21,
+          3.76,
+          3.68
+        ]
+      },
+      "plasma_fielddesk_4spp": {
+        "name": "Plasma 1.0 Field Desk (1080p 4-spp BVH Path Tracer + 1-Bounce GI + 56k Grass + Cast)",
+        "triangles": 1162415,
+        "median_wall_s": 4.06,
+        "median_peak_rss_mib": 308.0,
+        "trial_wall_s": [
+          5.46,
+          4.06,
+          3.82
+        ]
+      },
+      "plasma_flight_realtime_1080p": {
+        "name": "Plasma 1.0 Flight Real-Time Engine (1080p Full 954k tris + 120Hz Cloth + Volumetric Clouds + FX)",
+        "triangles": 954024,
+        "median_wall_s": 0.96,
+        "median_peak_rss_mib": 634.7,
+        "trial_wall_s": [
+          1.03,
+          0.82,
+          0.96
+        ],
+        "median_frame_ms": 60.38,
+        "effective_fps": 16.6
+      },
+      "speedups": {
+        "plasma_eclipse_4spp_vs_blender_4spp_wall_x": 1.33,
+        "plasma_eclipse_4spp_vs_blender_4spp_render_x": 0.87,
+        "plasma_eclipse_rss_reduction_vs_blender_pct": 91.8,
+        "plasma_fielddesk_4spp_vs_blender_4spp_wall_x": 1.2,
+        "plasma_fielddesk_rss_reduction_vs_blender_pct": 68.3,
+        "plasma_flight_1080p_frame_vs_blender_4spp_render_x": 52.8,
+        "plasma_flight_1080p_wall_vs_blender_64spp_wall_x": 44.6,
+        "plasma_eclipse_4spp_vs_blender_64spp_wall_x": 11.6
+      }
+    },
+    "plasma_evolution": {
+      "name": "Plasma Generational Evolution (0.8 -> 0.9 -> 1.0)",
+      "versions": [
+        {
+          "version": "Plasma 0.8",
+          "headline": "Live .p4 Studio Portraits + 24-Actor Crowd + EGL Depth",
+          "portrait8_613k_x11_fps": 60.005,
+          "portrait8_mean_ms": 14.29,
+          "portrait8_peak_rss_mib": 200.8,
+          "headliner8_uncapped_fps": 71.784,
+          "company8_24actors_x11_fps": 60.002,
+          "company8_peak_rss_mib": 239.6,
+          "tests_passing": 173
+        },
+        {
+          "version": "Plasma 0.9",
+          "headline": "Offline 1080p24 Flight Film + 120 Hz Blood XPBD Cloth",
+          "flight_1080p_3x3_median_ms": 185.2,
+          "flight_720p_1x1_hero_ms_range": [
+            56.1,
+            126.1
+          ],
+          "flight_full_804f_delivered_fps": 4.58,
+          "flight_full_peak_rss_mib": 718.6,
+          "vs_prisma_cpp_speedup_x": 2.54,
+          "vs_prisma_cpp_rss_reduction_pct": 63.1,
+          "tests_passing": 192
+        },
+        {
+          "version": "Plasma 1.0",
+          "headline": "Live 60 fps Flight + Vascular UI + NeuralClouds + ThreadFit",
+          "flight_720p_x11_2010f_fps": 60.0,
+          "flight_720p_x11_mean_ms": 14.73,
+          "flight_720p_x11_p95_ms": 16.65,
+          "flight_720p_x11_skipped_slots": 0,
+          "flight_720p_x11_peak_rss_mib": 547.4,
+          "flight_720p_uncapped_auto_fps_range": [
+            63.5,
+            74.2
+          ],
+          "flight_720p_uncapped_full954k_fps_range": [
+            55.3,
+            68.2
+          ],
+          "flight_1080p60_master_2010f_delivered_fps": 19.09,
+          "flight_1080p60_master_peak_rss_mib": 828.1,
+          "per_frame_speedup_over_09_x_range": [
+            4.1,
+            9.3
+          ],
+          "master_fps_speedup_over_09_x": 4.17,
+          "tests_passing": 197
+        }
+      ]
+    }
+  }
+}

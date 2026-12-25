@@ -1,0 +1,47 @@
+namespace plasma
+
+// C++ bind-pose samples. Tolerances allow sub-micrometre trig drift.
+test "Pinstripe keeps the orbital surface, iris pigment and goatee tips" {
+    let model=model_new()
+    face(mut model)
+    assert model.parts.len()==204
+    assert model.points.len()==57485
+    assert model.binds.len()==model.points.len()
+    let eye=model.points[37984]
+    assert length(sub(eye.p,vec(-0.03540000,-0.13498983,1.69161248)))<0.000001
+    assert length(sub(eye.local,vec(0.00651209,0.00367651,0.00334654)))<0.000001
+    assert length(sub(model.points[57484].p,vec(0.03251180,-0.11754735,1.59681785)))<0.000001
+    for b in model.binds {
+        assert b.ids[0].to_u32()==HEAD && b.weights[0]==1.0
+    }
+}
+
+test "Pinstripe braid hinges remain ordered and all 36 joints influence the hair" {
+    let model=model_new()
+    hair(mut model)
+    assert model.parts.len()==273
+    assert model.points.len()==182817
+    assert model.binds.len()==model.points.len()
+    let used=[false;59]
+    for b in model.binds {
+        let total:f32=0.0
+        for i in 0u64..4u64 {
+            assert b.weights[i]>=0.0
+            if b.weights[i]>0.0 {used[b.ids[i].to_u64()]=true}
+            total+=b.weights[i]
+        }
+        assert absf(total-1.0)<0.000001
+    }
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let p=model.anchors[k*3+j]
+            assert used[plait(k,j).to_u64()]
+            if k>0 {assert p.x>model.anchors[k*3+j-3].x}
+            if j>0 {assert p.z<model.anchors[k*3+j-1].z}
+        }
+    }
+    let b=model.binds[175895]
+    assert b.ids[0].to_u32()==HEAD
+    assert b.ids[1].to_u32()==plait(11,0)
+    assert absf(b.weights[1]-0.55953693)<0.00002
+}

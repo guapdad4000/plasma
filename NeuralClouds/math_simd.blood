@@ -1,0 +1,357 @@
+namespace plasma_clouds
+
+// =============================================================================
+// Plasma Neural Cloud Shader — Pure-Blood Math, 8-Wide AVX2 SIMD & 3D Worley
+// Zero C++, zero GLSL, zero external ML or graphics libraries.
+// =============================================================================
+
+const PI: f32 = 3.14159265359
+const TAU: f32 = 6.28318530718
+
+@derive(Copy)
+@repr(C)
+struct V { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0 }
+
+@derive(Copy)
+struct Basis { x: V = V { x: 1.0 }, y: V = V { y: 1.0 }, z: V = V { z: 1.0 } }
+
+@derive(Copy)
+struct Rng { state: u32 = 0x12345678 }
+
+@inline(always) fn lo(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+@inline(always) fn hi(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
+@inline(always) fn absf(a: f32) -> f32 { a.abs() }
+@inline(always) fn sq(x: f32) -> f32 { x * x }
+@inline(always) fn sat(x: f32) -> f32 { lo(hi(x, 0.0), 1.0) }
+@inline(always) fn fract(x: f32) -> f32 { x - x.floor() }
+@inline(always) fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@inline(always) fn rangef(a: f32, b: f32, x: f32) -> f32 { sat((x - a) / (b - a)) }
+@inline(always) fn ease(a: f32, b: f32, x: f32) -> f32 {
+    let u = rangef(a, b, x)
+    u * u * (3.0 - 2.0 * u)
+}
+@inline(always) fn smooth5(a: f32, b: f32, x: f32) -> f32 {
+    let u = rangef(a, b, x)
+    u * u * u * (10.0 + u * (6.0 * u - 15.0))
+}
+@inline(always) fn remap(v: f32, lo0: f32, hi0: f32, lo1: f32, hi1: f32) -> f32 {
+    lo1 + (hi1 - lo1) * rangef(lo0, hi0, v)
+}
+
+@inline(always) fn vec(x: f32, y: f32, z: f32) -> V { V { x, y, z } }
+@inline(always) fn splat(f: f32) -> V { V { x: f, y: f, z: f } }
+@inline(always) fn add(a: V, b: V) -> V { V { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always) fn sub(a: V, b: V) -> V { V { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always) fn mul(a: V, b: V) -> V { V { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline(always) fn scale(a: V, f: f32) -> V { V { x: a.x * f, y: a.y * f, z: a.z * f } }
+@inline(always) fn mix(a: V, b: V, t: f32) -> V { add(a, scale(sub(b, a), t)) }
+@inline(always) fn vmax(a: V, b: V) -> V { V { x: hi(a.x, b.x), y: hi(a.y, b.y), z: hi(a.z, b.z) } }
+@inline(always) fn dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always) fn cross(a: V, b: V) -> V {
+    V { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+@inline(always) fn length(a: V) -> f32 { dot(a, a).sqrt() }
+@inline(always) fn unit(a: V) -> V { scale(a, 1.0 / hi(length(a), 1.0e-12)) }
+
+// Deterministic PCG / Murmur32 hash and RNG stream
+@overflow(wrap)
+@inline(always)
+fn hash32(h: u32) -> u32 {
+    let a = (h ^ (h >> 16)) * 0x7feb352du32
+    let b = (a ^ (a >> 15)) * 0x846ca68bu32
+    b ^ (b >> 16)
+}
+
+@inline(always)
+fn u01(h: u32) -> f32 { (h >> 8).to_f32() * (1.0 / 16777216.0) }
+
+@overflow(wrap)
+@inline(always)
+fn rng_next(mut r: Rng) -> f32 {
+    r.state = r.state + 0x9e3779b9u32
+    u01(hash32(r.state))
+}
+
+@inline(always)
+fn rng_between(mut r: Rng, a: f32, b: f32) -> f32 { mixf(a, b, rng_next(mut r)) }
+
+// Smooth scalar neural activations & fast approximations
+@inline(always)
+fn fast_exp_neg(x: f32) -> f32 {
+    if x <= 0.0 { return 1.0 }
+    if x >= 11.0 { return 0.0 }
+    let z = x * 0.125
+    let h = z * 0.5
+    let c = 1.0 + z * z * 0.083333336
+    let r = (c - h) / (c + h)
+    let r2 = r * r
+    let r4 = r2 * r2
+    r4 * r4
+}
+
+@inline(always)
+fn sigmoid(x: f32) -> f32 {
+    let xc = lo(hi(x, -12.0), 12.0)
+    1.0 / (1.0 + (-xc).exp())
+}
+
+@inline(always)
+fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+@inline(always)
+fn silu_grad(x: f32) -> f32 {
+    let s = sigmoid(x)
+    s * (1.0 + x * (1.0 - s))
+}
+
+// LeakyReLU (alpha = 0.05) — fast, dead-neuron-free activation used in real-time neural cloud MLPs!
+@inline(always)
+fn lrelu(x: f32) -> f32 {
+    if x >= 0.0 { x } else { 0.05 * x }
+}
+
+@inline(always)
+fn lrelu_grad(x: f32) -> f32 {
+    if x >= 0.0 { 1.0 } else { 0.05 }
+}
+
+// Numerically stable Softplus: beta * ln(1 + exp(x / beta)) with smooth positivity for HDR radiance
+@inline(always)
+fn softplus(x: f32) -> f32 {
+    let b = 3.0f32
+    let bx = b * x
+    if bx > 14.0 { return x }
+    if bx < -14.0 { return 0.0 }
+    // ln(1 + e^bx) / b using native log? Compute via safe Taylor/exact exp!
+    let e = bx.exp()
+    // Exact ln(1 + e) via (1+e).ln()
+    (1.0 + e).ln() / b
+}
+
+@inline(always)
+fn softplus_grad(x: f32) -> f32 {
+    sigmoid(3.0 * x)
+}
+
+// Interleaved Gradient Noise (Jimenez 2014) for artifact-free raymarch jitter
+@inline(always)
+fn ign(x: u64, y: u64) -> f32 {
+    fract(52.9829189 * fract(0.06711056 * x.to_f32() + 0.00583715 * y.to_f32()))
+}
+
+// =============================================================================
+// 8-Wide AVX2 SIMD Primitives (Neural Activations + Noise + Worley)
+// =============================================================================
+
+@inline(always) fn splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) fn sat_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.min(std.simd.f32x8.max(x, splat8(0.0)), splat8(1.0))
+}
+@inline(always) fn mix_x8(a: simd<f32, 8>, b: simd<f32, 8>, t: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(b - a, t, a)
+}
+@inline(always) fn ease_x8(a: f32, b: f32, x: simd<f32, 8>) -> simd<f32, 8> {
+    let u = sat_x8((x - splat8(a)) * splat8(1.0 / (b - a)))
+    u * u * std.simd.f32x8.fma(splat8(-2.0), u, splat8(3.0))
+}
+
+@inline(always)
+fn floor_x8(x: simd<f32, 8>) -> simd<i32, 8> {
+    let i = std.simd.f32x8.to_i32(x)
+    let f = std.simd.i32x8.to_f32(i)
+    std.simd.i32x8.wrapping_sub(i, std.simd.i32x8.select(f > x, std.simd.i32x8.splat(1), std.simd.i32x8.splat(0)))
+}
+
+// High-accuracy Pade [2/2] with 3 squarings for exp(-x), x >= 0 (max error < 1e-5 on [0, 11])
+@inline(always)
+fn exp_neg_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let y = std.simd.f32x8.min(std.simd.f32x8.max(x, splat8(0.0)), splat8(11.0))
+    let z = y * splat8(0.125)
+    let half = z * splat8(0.5)
+    let c = std.simd.f32x8.fma(z * z, splat8(0.083333336), splat8(1.0))
+    let r = (c - half) / (c + half)
+    let r2 = r * r
+    let r4 = r2 * r2
+    let r8 = r4 * r4
+    std.simd.f32x8.select(x >= splat8(11.0), splat8(0.0), r8)
+}
+
+// 8-wide SIMD LeakyReLU (alpha = 0.05): single branchless max(x, 0.05*x) — blazingly fast!
+@inline(always)
+fn lrelu_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.max(x, x * splat8(0.05))
+}
+
+// Smooth non-negative Softplus approximation in 8-wide SIMD matching softplus(x) (beta=3)
+// Exact formula: max(x, 0) + ln(1 + exp(-3*|x|)) / 3
+// Since u = exp(-3*|x|) in [0, 1], ln(1 + u) = u * (1 + u * (-0.5 + u * (0.333333 - 0.140186 * u)))
+// Max error vs exact softplus(x) is < 0.0002 across ALL real numbers!
+@inline(always)
+fn softplus_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let ax = std.simd.f32x8.abs(x)
+    let u = exp_neg_x8(ax * splat8(3.0))
+    // Minimax polynomial for ln(1 + u) on [0, 1]: exact at u=0 and u=1 (ln 2 = 0.693147)
+    let p = std.simd.f32x8.fma(u, splat8(-0.12352), splat8(0.31667))
+    let q = std.simd.f32x8.fma(u, p, splat8(-0.5))
+    let ln1u = u * std.simd.f32x8.fma(u, q, splat8(1.0))
+    std.simd.f32x8.max(x, splat8(0.0)) + ln1u * splat8(0.33333334)
+}
+
+@overflow(wrap)
+@inline(always)
+fn floor_u32_x8(fl_f: simd<f32, 8>) -> simd<u32, 8> {
+    let shifted = fl_f + splat8(1048576.0)
+    std.simd.u32x8.wrapping_sub(std.simd.f32x8.to_u32(shifted), std.simd.u32x8.splat(1048576))
+}
+
+@overflow(wrap)
+@inline(always)
+fn hash_u01_x8(h: simd<u32, 8>) -> simd<f32, 8> {
+    let a = (h ^ (h >> std.simd.u32x8.splat(16))) * std.simd.u32x8.splat(0x7feb352d)
+    let b = (a ^ (a >> std.simd.u32x8.splat(15))) * std.simd.u32x8.splat(0x846ca68b)
+    let c = b ^ (b >> std.simd.u32x8.splat(16))
+    std.simd.u32x8.to_f32(c >> std.simd.u32x8.splat(8)) * splat8(1.0 / 16777216.0)
+}
+
+// 3D Smooth Value Noise (scalar, [-1, 1])
+@overflow(wrap)
+@inline(always)
+fn grid_hash3(x: i32, y: i32, z: i32) -> u32 {
+    let ux = (x.to_i64() + 4294967296).to_u32() * 73856093u32
+    let uy = (y.to_i64() + 4294967296).to_u32() * 19349663u32
+    let uz = (z.to_i64() + 4294967296).to_u32() * 83492791u32
+    ux + uy + uz
+}
+
+@inline(always)
+fn corner3(x: i32, y: i32, z: i32) -> f32 {
+    u01(hash32(grid_hash3(x, y, z))) * 2.0 - 1.0
+}
+
+fn noise3(p: V) -> f32 {
+    let fx = p.x.floor(); let fy = p.y.floor(); let fz = p.z.floor()
+    let ix = fx.to_i32(); let iy = fy.to_i32(); let iz = fz.to_i32()
+    let dx = p.x - fx; let dy = p.y - fy; let dz = p.z - fz
+    let tx = dx * dx * (3.0 - 2.0 * dx)
+    let ty = dy * dy * (3.0 - 2.0 * dy)
+    let tz = dz * dz * (3.0 - 2.0 * dz)
+    let a = corner3(ix, iy, iz); let b = corner3(ix + 1, iy, iz)
+    let c = corner3(ix, iy + 1, iz); let e = corner3(ix + 1, iy + 1, iz)
+    let f = corner3(ix, iy, iz + 1); let g = corner3(ix + 1, iy, iz + 1)
+    let h = corner3(ix, iy + 1, iz + 1); let l = corner3(ix + 1, iy + 1, iz + 1)
+    let ab = mixf(a, b, tx); let ce = mixf(c, e, tx)
+    let fg = mixf(f, g, tx); let hl = mixf(h, l, tx)
+    mixf(mixf(ab, ce, ty), mixf(fg, hl, ty), tz)
+}
+
+fn fbm3(p: V, octaves: u64) -> f32 {
+    let sum = 0.0f32
+    let amp = 0.5f32
+    let norm = 0.0f32
+    let q = p
+    for _ in 0u64..octaves {
+        sum += amp * (0.5 + 0.5 * noise3(q))
+        norm += amp
+        // Orthogonal rotation matrix prevents axis-aligned noise streaking
+        let nx = (0.80 * q.x + 0.60 * q.z) * 2.03 + 13.7
+        let ny = (0.80 * q.y - 0.60 * q.x) * 2.03 + 29.1
+        let nz = (0.80 * q.z + 0.60 * q.y) * 2.03 + 47.3
+        q = vec(nx, ny, nz)
+        amp *= 0.50
+    }
+    sum / norm
+}
+
+// =============================================================================
+// 3D Inverted Cellular Worley Noise (Scalar) — Crisp Cumulus Cauliflower Billows!
+// Returns 1.0 at spherical puff centers, tapering cleanly to 0.0 at cell seams!
+// =============================================================================
+@overflow(wrap)
+fn worley_billow3(p: V) -> f32 {
+    let fx = p.x.floor(); let fy = p.y.floor(); let fz = p.z.floor()
+    let ix = fx.to_i32(); let iy = fy.to_i32(); let iz = fz.to_i32()
+    let lx = p.x - fx; let ly = p.y - fy; let lz = p.z - fz
+    let min_d2 = 4.0f32
+    for dz in -1i32..2i32 {
+        let cz = iz + dz
+        let fdz = dz.to_f32()
+        for dy in -1i32..2i32 {
+            let cy = iy + dy
+            let fdy = dy.to_f32()
+            for dx in -1i32..2i32 {
+                let cx = ix + dx
+                let h0 = hash32(grid_hash3(cx, cy, cz))
+                let h1 = hash32(h0 ^ 0x27d4eb2du32)
+                let h2 = hash32(h1 ^ 0x165667b1u32)
+                let px = dx.to_f32() + 0.14 + 0.72 * u01(h0) - lx
+                let py = fdy + 0.14 + 0.72 * u01(h1) - ly
+                let pz = fdz + 0.14 + 0.72 * u01(h2) - lz
+                let d2 = px * px + py * py + pz * pz
+                if d2 < min_d2 { min_d2 = d2 }
+            }
+        }
+    }
+    // True 3D spherical puff profile: sqrt(max(0, 1 - d^2 / R^2)) gives plump rounded
+    // cotton-ball cumulus domes with crisp crevices between adjacent puffs!
+    sat(1.0 - min_d2 * 1.12).sqrt()
+}
+
+// Multi-octave Worley FBM for billowing cloud edges
+fn worley_fbm3(p: V) -> f32 {
+    let w0 = worley_billow3(p)
+    let w1 = worley_billow3(add(scale(p, 2.04), vec(11.3, 5.7, 19.1)))
+    let w2 = worley_billow3(add(scale(p, 4.12), vec(27.9, 14.2, 8.6)))
+    w0 * 0.625 + w1 * 0.25 + w2 * 0.125
+}
+
+// 8-Wide AVX2 SIMD Value Noise ([-1, 1]) for blazing-fast sky cirrus & micro-wisps
+@overflow(wrap)
+@inline(always)
+fn noise_x8(px: simd<f32, 8>, py: simd<f32, 8>, pz: simd<f32, 8>) -> simd<f32, 8> {
+    let ix = floor_x8(px); let iy = floor_x8(py); let iz = floor_x8(pz)
+    let fx = std.simd.i32x8.to_f32(ix)
+    let fy = std.simd.i32x8.to_f32(iy)
+    let fz = std.simd.i32x8.to_f32(iz)
+    let dx = px - fx; let dy = py - fy; let dz = pz - fz
+    let tx = dx * dx * std.simd.f32x8.fma(splat8(-2.0), dx, splat8(3.0))
+    let ty = dy * dy * std.simd.f32x8.fma(splat8(-2.0), dy, splat8(3.0))
+    let tz = dz * dz * std.simd.f32x8.fma(splat8(-2.0), dz, splat8(3.0))
+    let kx = std.simd.u32x8.splat(73856093)
+    let ky = std.simd.u32x8.splat(19349663)
+    let kz = std.simd.u32x8.splat(83492791)
+    let ux = floor_u32_x8(fx) * kx; let vx = ux + kx
+    let uy = floor_u32_x8(fy) * ky; let vy = uy + ky
+    let uz = floor_u32_x8(fz) * kz; let vz = uz + kz
+    let uyz = uy + uz; let vyz = vy + uz; let uyv = uy + vz; let vyv = vy + vz
+    let a = std.simd.f32x8.fma(hash_u01_x8(ux + uyz), splat8(2.0), splat8(-1.0))
+    let b = std.simd.f32x8.fma(hash_u01_x8(vx + uyz), splat8(2.0), splat8(-1.0))
+    let c = std.simd.f32x8.fma(hash_u01_x8(ux + vyz), splat8(2.0), splat8(-1.0))
+    let e = std.simd.f32x8.fma(hash_u01_x8(vx + vyz), splat8(2.0), splat8(-1.0))
+    let f = std.simd.f32x8.fma(hash_u01_x8(ux + uyv), splat8(2.0), splat8(-1.0))
+    let g = std.simd.f32x8.fma(hash_u01_x8(vx + uyv), splat8(2.0), splat8(-1.0))
+    let h = std.simd.f32x8.fma(hash_u01_x8(ux + vyv), splat8(2.0), splat8(-1.0))
+    let l = std.simd.f32x8.fma(hash_u01_x8(vx + vyv), splat8(2.0), splat8(-1.0))
+    let base = mix_x8(mix_x8(a, b, tx), mix_x8(c, e, tx), ty)
+    let top = mix_x8(mix_x8(f, g, tx), mix_x8(h, l, tx), ty)
+    mix_x8(base, top, tz)
+}
+
+@inline(always)
+fn fbm_x8(px: simd<f32, 8>, py: simd<f32, 8>, pz: simd<f32, 8>, octaves: u64) -> simd<f32, 8> {
+    let sum = splat8(0.0)
+    let amp = splat8(0.5)
+    let norm = splat8(0.0)
+    let x = px; let y = py; let z = pz
+    for _ in 0u64..octaves {
+        sum = std.simd.f32x8.fma(amp, std.simd.f32x8.fma(noise_x8(x, y, z), splat8(0.5), splat8(0.5)), sum)
+        norm = norm + amp
+        let nx = std.simd.f32x8.fma(std.simd.f32x8.fma(x, splat8(0.80), z * splat8(0.60)), splat8(2.03), splat8(13.7))
+        let ny = std.simd.f32x8.fma(std.simd.f32x8.fma(y, splat8(0.80), x * splat8(-0.60)), splat8(2.03), splat8(29.1))
+        let nz = std.simd.f32x8.fma(std.simd.f32x8.fma(z, splat8(0.80), y * splat8(0.60)), splat8(2.03), splat8(47.3))
+        x = nx; y = ny; z = nz
+        amp = amp * splat8(0.5)
+    }
+    sum / norm
+}

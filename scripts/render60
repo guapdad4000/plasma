@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Export a Plasma 1.0 60 fps Flight master (default 1920x1080, full 954k mesh,
+# 2,010 frames, BT.709 H.264 CRF 14 slow + 48 kHz 256k stereo audio).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=${1:-Masters/Flight-Plasma-1.0-1080p60.mp4}
+width=${2:-1920}
+scene=${3:-scene/Flight.pflight}
+shift 3 2>/dev/null || shift $# 2>/dev/null || true
+exe=${PLASMA:-./Engine/bin/plasma}
+[[ $width =~ ^[1-9][0-9]{2,3}$ ]] || { echo 'Expect WIDTH (320..3840, multiple of 16)' >&2; exit 2; }
+((width % 16 == 0 && width <= 3840 && width >= 320)) || exit 2
+height=$(( (width * 9 / 16) / 2 * 2 ))
+[[ "$out" == *.mp4 && ! -e "$out" ]] || { echo 'Choose a new .mp4 filename' >&2; exit 2; }
+mkdir -p "$(dirname "$out")"
+tmp=$(mktemp -d "$(dirname "$out")/.flight60-XXXXXXXX")
+log="${out%.mp4}.frames.tsv"
+"$exe" flight "$scene" movie60 "$width" 2010 --full --clean "$@" 2>"$log" |
+ffmpeg -nostdin -loglevel error -f rawvideo -pixel_format rgb24 -video_size "${width}x${height}" -framerate 60 -i - \
+  -vf 'scale=in_range=pc:out_range=tv:out_color_matrix=bt709:flags=lanczos+accurate_rnd,format=yuv420p' \
+  -an -c:v libx264 -crf 14 -preset slow -g 60 -threads 6 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -movflags +faststart "$tmp/picture.mp4"
+ffmpeg -nostdin -loglevel error -i "$tmp/picture.mp4" -i scene/Flight.wav -map 0:v -map 1:a -c:v copy \
+  -c:a aac -b:a 256k -ar 48000 -ac 2 -movflags +faststart -t 33.5 -metadata title='Flight | Plasma 1.0 (60 fps Master)' \
+  -metadata artist='GUAP.DAD' -metadata:s:a:0 title='Flight • Stereo effects' "$tmp/final.mp4"
+test "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,nb_frames -of csv=p=0 "$tmp/final.mp4")" = "${width},${height},60/1,2010"
+test "$(ffprobe -v error -select_streams a:0 -show_entries stream=duration -of csv=p=0 "$tmp/final.mp4")" = 33.500000
+chmod 644 "$tmp/final.mp4"
+mv "$tmp/final.mp4" "$out"
+unlink "$tmp/picture.mp4"
+rmdir "$tmp"

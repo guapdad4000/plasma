@@ -1,0 +1,181 @@
+namespace plasma
+
+// Trace the direct panel visibility, single rear exit and cosine-weighted
+// near contact first. The fitted lobes below are empirical, as in Nectar.
+fn nectar_skin(scene:Nectar,r:Ray,hit:Hit,s:Samples) -> V {
+    if hit.id<0 {
+        let h=nectar_backdrop(scene.lens,r)
+        let bg=scale(vec(1.56,1.18,1.01),0.90-0.10*h)
+        let sweep=scale(vec(0.29,0.39,0.58),ease(0.1,-1.0,h))
+        return mul(add(bg,sweep),vec(1.14,1.03,0.962))
+    }
+    let v=sample(scene.body,hit)
+    let p=v.local
+    let point=turn(v.p,-scene.light)
+    let height=point.y-0.174*point.x
+    let tip=ease(0.282,0.817,height)
+    let sun=ease(-0.245,0.459,height)
+    let left=ease(0.32,-0.60,point.x)
+    let world_n=if dot(v.n,r.d)<0.0 {v.n} else {neg(v.n)}
+    if scene.body.faces[hit.id.to_u64()].kind!=GEL {
+        let mat=Finish {base:scale(vec(0.157,0.043,0.002),0.65+0.55*noise(scale(p,97.0))),
+                        tint:vec(1.0,0.71,0.21),rough:0.40,gloss:0.36,wrap:0.15}
+        let c=illuminate(scene.body,scene.studio,v,ACCENT,r,s,mat)
+        let ambient=scale(mul(c,vec(3.30,2.85,1.8)),0.27+0.59*sun+0.49*left)
+        let bounce=scale(vec(0.118,0.0457,0.011),0.127+0.736*sun+0.441*left)
+        return add(scale(ambient,0.78+0.67*noise(scale(p,14.0))),scale(bounce,hi(0.0,0.59+1.03*noise(scale(p,69.0)))))
+    }
+    let pore=field(mul(p,vec(430.0,554.0,489.0)))
+    let grain=noise(scale(p,817.0))+0.81*pore.value
+    let dew=sat(0.42+0.62*grain)
+    let rim=sq(sat(1.0+dot(world_n,r.d)))
+    let grad=add(scale(pore.grad,0.038),scale(field(scale(p,167.0)).grad,0.016))
+    grad=add(grad,scale(field(scale(p,35.0)).grad,0.023))
+    grad=turn(add(grad,scale(field(scale(p,86.0)).grad,0.012)),scene.yaw)
+    let world_micro=unit(sub(add(world_n,grad),scale(world_n,dot(grad,world_n))))
+    let world_refl=reflect(r.d,world_micro)
+    let origin=add(v.p,scale(world_n,0.00032))
+    let direct:f32=0.0
+    let through:f32=0.0
+    for j in 0u32..2 {
+        let box=scene.studio.lights[j.to_u64()]
+        let delta=sub(panel_sample(box,at(s,6+2*j),at(s,7+2*j)),v.p)
+        let dist=length(delta)
+        let light=over(delta,dist)
+        let flux=box.power*sat(-dot(light,box.normal))/sq(dist)
+        let cosine=dot(world_n,light)
+        if cosine>0.0 {
+            let sh=Ray {o:origin,d:light}
+            if trace(scene.body,sh,VISIBLE,dist,true).id<0 {
+                direct+=flux*sat((dot(world_micro,light)+0.28)/1.28)*nectar_mask(scene.down,sh,dist)
+            }
+        } else if j==1 {
+            let path=Ray {o:sub(v.p,scale(world_n,0.00024)),d:light}
+            let exit=trace(scene.body,path,1u32<<GEL,0.6,false)
+            if exit.id>=0 && dot(normal(scene.body,exit),light)>0.0 {
+                let outside=Ray {o:ray_at(path,exit.t+0.00018),d:light}
+                if trace(scene.body,outside,VISIBLE,dist-exit.t,true).id<0 {
+                    through+=flux*(-cosine)*(-6.1*exit.t).exp()
+                }
+            }
+        }
+    }
+    let phi=TAU*at(s,4)
+    let rho=at(s,5).sqrt()
+    let a=perp(world_n)
+    let tangent=add(scale(a,phi.cos()),scale(cross(world_n,a),phi.sin()))
+    let dir=add(scale(world_n,(1.0-rho*rho).sqrt()),scale(tangent,rho))
+    let h=trace(scene.body,Ray {o:origin,d:dir},1u32<<GEL,0.16,false)
+    let ng=turn(world_n,-scene.light)
+    let n=turn(world_micro,-scene.light)
+    let eye=turn(r.d,-scene.light)
+    let refl=turn(world_refl,-scene.light)
+    let ao:f32=if h.id<0 {1.0} else {1.0-0.51*sq(1.0-h.t/0.16)}
+    let key=sat(dot(n,unit(vec(-0.47,0.84,0.27))))
+    let ripe=noise(scale(p,9.0))+0.43*noise(scale(p,26.0))
+    let material=1.0+0.29*ripe+0.263*grain
+    let core=ease(-0.55,0.74,height)
+    let fill=0.0079+0.358*sq(sun)*(0.54+0.18*key+0.22*left)+0.197*sq(core)
+    let diffuse=0.062*direct*(0.32+0.79*sun)+0.55*through
+    let edge=0.005*key*left+0.0097*left+0.001*sun*left
+    let intensity=(fill+diffuse)*(0.105+0.679*ease(0.469,0.104,point.x)+1.127*tip*(1.0-left))+edge
+    let c=add(scale(scale(vec(1.01,0.00016,0.00049),intensity),material),scale(vec(0.00106,0.00081,0.00259),1.0-sun))
+    c=add(c,scale(scale(scale(vec(0.063,0.0003,0.0004),rim),0.16+0.36*left),0.31+0.54*dew))
+    c=scale(c,ao)
+    if h.id>=0 {
+        let gap=ease(0.095,0.001,h.t)
+        let facing=sat(-dot(normal(scene.body,h),dir))
+        c=add(c,scale(scale(scale(vec(0.416,0.00039,0.00048),gap),facing),sq(0.15+0.85*sun+0.18*left)))
+        let glow=sq(sat(gap+0.34))*sat(0.5-ng.y)*sat(0.64+ng.x)*ease(-0.57,0.04,height)
+        c=add(c,scale(vec(0.173,0.0004,0.0003),glow))
+    }
+    c=add(c,nectar_lobe(vec(0.36,0.0021,0.0009),[sat(-ng.y),sq(sat(dot(ng,vec(-0.83,-0.63,0.25)))),ao,core,sun]))
+    let sky=sat(dot(ng,unit(vec(-0.26,0.94,-0.28))))
+    let cloud=sat(dot(ng,unit(vec(-0.92,0.41,-0.33))))
+    let contour=sat(0.83+dot(ng,eye))
+    let lace=sat(0.36+1.46*grain).pow(1.71)
+    c=add(c,nectar_lobe(vec(1.0,0.685,0.642),[sq(sky),(0.19+1.67*contour),lace,ao,(0.001+0.86*tip)]))
+    c=add(c,nectar_lobe(vec(1.0,0.602,0.516),[sq(cloud),(0.22+1.13*contour),lace,ao,(0.002+tip*0.89+left*0.011),(0.15+0.96*sun)]))
+    c=add(c,nectar_lobe(vec(0.157,0.0004,0.0011),[sq(cloud),(0.11+0.27*left),ao]))
+    c=add(c,nectar_lobe(vec(0.039,0.0008,0.0006),[sq(sky),(1.0-sun),ao]))
+    let wax_edge=sat(0.24-0.89*dot(ng,unit(vec(0.92,-0.18,-0.37))))
+    let view_fade=sat(2.15+2.48*dot(ng,eye))
+    let return_light=sat(0.06+0.77*left+0.21*key).pow(2.5)
+    let rim_red=return_light*(0.11+0.46*sun)*sq(wax_edge)*sq(view_fade)
+    c=add(c,nectar_lobe(vec(0.096,0.0004,0.0005),[rim_red,(0.31+ao)]))
+    let slope=sat((0.3-ng.y)*1.32)
+    let film=ease(-0.89,-0.42,height)*ease(0.76,0.04,height)
+    let vessel=sat(0.27+noise(mul(p,vec(171.0,131.0,93.0)))+0.64*grain)
+    c=add(c,nectar_lobe(vec(0.244,0.00016,0.00023),[sat(dot(n,unit(vec(-0.44,-0.86,-0.14)))).pow(3.4),(0.14+0.27*left+0.43*core),film,(0.14+0.86*vessel),ao]))
+    c=add(c,nectar_lobe(vec(0.016,0.0001,0.0001),[sq(slope),core,(1.06-left),film,(0.1+vessel)]))
+    c=scale(c,0.51+0.48*ease(-0.581,0.46,height)+0.127*grain)
+    let scatter=ease(-0.619,0.54,height)*(0.48+0.48*left)
+    let red_lobe=sq(sat(dot(ng,unit(vec(-0.46,-0.653,-0.32)))))
+    c=add(c,nectar_lobe(vec(0.141,0.00017,0.00024),[scatter,sq(slope),ao,(0.25+red_lobe),(0.85+0.37*vessel)]))
+    c=add(c,nectar_lobe(vec(0.089,0.00014,0.00051),[sq(film),sat(dot(ng,unit(vec(-0.77,-0.411,0.189)))).pow(6.0),sq(ao),(0.17+0.72*vessel)]))
+    c=add(c,nectar_lobe(vec(0.082,0.00016,0.00031),[sq(rim),sq(film),sq(ao),(0.56+vessel)]))
+    c=add(c,nectar_lobe(vec(0.028,0.00018,0.00047),[sq(film),sat(dot(ng,unit(vec(-0.39,0.71,0.41)))),ao,(0.43+0.89*vessel)]))
+    c=add(c,nectar_lobe(vec(0.216,0.0003,0.0011),[sq(film),sat(dot(ng,unit(vec(-0.72,-0.62,-0.22)))).pow(4.0),ao,(0.23+0.95*vessel)]))
+    c=add(c,nectar_lobe(vec(0.0006,0.0005,0.0013),[(1.0-sun)]))
+    let flag=sat(dot(ng,unit(vec(-0.83,-0.369,-0.28)))).pow(3.4)
+    c=add(c,nectar_lobe(vec(0.11,0.00026,0.00033),[film,left,flag,sq(ao),(0.38+0.531*grain)]))
+    c=add(c,nectar_lobe(vec(0.056,0.000073,0.0002),[film,sq(left),sq(slope),sq(ao),vessel]))
+    let half=sat(0.67+1.64*ng.y)
+    c=add(c,nectar_lobe(vec(0.022,0.00019,0.00039),[core,sq(half),key,film,ao,(0.26+vessel)]))
+    c=add(c,nectar_lobe(vec(0.062,0.00019,0.00031),[sq(rim),sq(film),core,(0.29+vessel)]))
+    c=add(c,nectar_lobe(vec(0.132,0.0004,0.0003),[sq(sat(-ng.y)),sq(core),ao,sat(0.49+grain)]))
+    c=add(c,nectar_lobe(vec(0.42,0.063,0.044),[rim_red,(0.09+0.51*lace),ao]))
+    c=add(c,nectar_lobe(vec(0.015,0.00017,0.00019),[(0.13+0.92*core),sq(sat(1.16-0.71*ng.y)),ease(0.55,-0.19,point.x)]))
+    let velvet=sq(ease(-0.23,0.66,grain))*(0.52+0.48*key)
+    c=add(c,nectar_lobe(vec(0.056,0.00022,0.00015),[velvet,(0.16+rim+0.27*left),ao]))
+    c=add(c,nectar_lobe(vec(0.22,0.012,0.007),[velvet,rim,ao]))
+    c=add(c,nectar_lobe(vec(0.091,0.00027,0.00041),[ease(-0.49,0.12,height),ease(0.6,-0.21,height),key,ao]))
+
+    // Reflected panels are fitted in light coordinates. Occluders stay
+    // in world coordinates, including after a light rotation.
+    if refl.z>0.025 && dot(refl,ng)>0.0 {
+        let t=(3.48-point.z)/refl.z
+        let p1=add(point,scale(refl,t))
+        let dx=absf(p1.x+0.273+0.158*p1.y)
+        let dy=absf(p1.y-1.951)
+        let arc=ease(0.252,0.477,height)
+        let q=hi(dx/(0.711+1.383*arc),dy/(0.777+2.481*arc))
+        let feather=0.155+0.14*dew
+        let q1=(sq(dx/(0.791+1.49*arc))+sq(dy/(1.1+2.511*arc))).sqrt()
+        let box=ease(1.0+feather,1.0-feather,0.47*q+0.53*q1)
+        let pos=add(point,scale(refl,(3.0-point.z)/refl.z))
+        let bead=sat(1.12-hi(absf(pos.x+0.124)/0.869,absf(pos.y-0.547)/0.626))
+        if box+bead>0.0 && trace(scene.body,Ray {o:origin,d:world_refl},VISIBLE,t,true).id<0 {
+            let wax=sat(0.58+0.48*noise(scale(p,51.0))+0.52*grain)
+            let sparkle=1.26*bead*sat(1.0-0.91*arc)*(0.393+0.843*sun)
+            let shine=(box*(0.05+0.439*sun+0.119*tip)+sparkle)*(0.19+1.04*wax)*(0.279+1.01*left)
+            c=add(c,scale(vec(1.0,0.613,0.579),shine))
+        }
+    }
+    c=add(c,nectar_lobe(vec(0.51,0.23,0.21),[0.84*rim+0.027*sq(key),sq(tip),0.07+1.29*dew,ao]))
+
+    // Soft veil and grazing response at the upper shoulders.
+    let bounce=sat(dot(ng,unit(vec(-0.45,0.88,-0.51))))
+    let back=sat(0.71-dot(ng,neg(eye)))
+    let bloom=sat(0.34+1.22*grain).pow(2.2)
+    let fine=sq(sat(dot(ng,unit(vec(-0.83,0.57,-0.25)))))
+    let veil=(0.085*sat(back*2.0).pow(1.9)+1.68*bounce*bounce+0.78*fine*back)*bloom
+    c=add(c,nectar_lobe(vec(1.0,0.578,0.52),[veil,ao,0.003+0.39*tip+0.006*left]))
+    c=add(c,nectar_lobe(vec(0.19,0.0003,0.0006),[sq(sat(0.66-dot(ng,neg(eye)))),left,sq(ao)]))
+    c=add(c,nectar_lobe(vec(0.34,0.0013,0.0018),[ease(-0.47,0.48,height),sat(-ng.y),core,0.44+0.3*grain,ao]))
+    c=add(c,nectar_lobe(vec(0.042,0.032,0.029),[sq(sq(dew)),tip,0.14+key,ao]))
+    let rake=unit(sub(vec(-2.7,0.21,-0.82),point))
+    let graze=sat(dot(n,rake))*left
+    if graze>0.0 && trace(scene.body,Ray {o:origin,d:turn(rake,scene.light)},VISIBLE,2.83,true).id<0 {
+        c=add(c,nectar_lobe(vec(0.816,0.36,0.32),[graze,0.001+sq(sq(rim)),0.035+1.4*dew]))
+    }
+    vmax(mul(c,vec(1.0,0.94,0.972)),V {})
+}
+
+// Preserve the order of rounding in each linear RGB scale.
+@inline(always)
+fn nectar_lobe(color:V,gains:[f32]) -> V {
+    let c=color
+    for gain in gains {c=scale(c,gain)}
+    c
+}

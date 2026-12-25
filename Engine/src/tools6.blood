@@ -1,0 +1,237 @@
+namespace plasma
+
+// A full-detail mesh occupies the same local coordinates as its stage
+// mesh. Keep the actor and its tracks alive while replacing the geometry.
+fn rebuild6(mut actor:Actor4) {
+    let fresh=if actor.crowd {crowd_pin7()} else if actor.stage {stage_pin6()} else {pin_actor4()}
+    restyle6(mut actor,move fresh)
+    actor.hem.clear()
+    actor.cache= -2
+}
+fn mesh_quality7(mut w:World4,i:u64,level:u32) fails {std.Malformed} {
+    let stage=level!=0
+    let crowd=level==2
+    if level>2 || i>=w.objects.len() || w.objects[i].source!="pinstripe" {fail std.Malformed {at:i}}
+    if w.objects[i].stage==stage && w.objects[i].crowd==crowd {return}
+    let fresh=if crowd {crowd_pin7()} else if stage {stage_pin6()} else {pin_actor4()}
+    let total=fresh.mesh.points.len()
+    for j in 0u64..w.objects.len() {
+        if i!=j {total+=w.objects[j].mesh.points.len()}
+    }
+    if total>3000000 {fail std.Malformed {at:total}}
+    w.objects[i].stage=stage
+    w.objects[i].crowd=crowd
+    restyle6(mut w.objects[i],move fresh)
+    w.objects[i].hem.clear()
+    w.objects[i].cache= -2
+}
+
+// Resolve a surface only on a pointer press. No extra per-pixel part
+// buffer or per-frame tagging cost on the normal playback path.
+fn surface_pick6(a:Actor4,c:View4,x:i32,y:i32) -> u64 {
+    if a.source!="pinstripe" {return 0}
+    let pass=raster_pass(c,paint_actor4(a,0,0.0,false))
+    let px=x.to_f32()+0.5-pass.origin.x
+    let py=y.to_f32()+0.5-pass.origin.y
+    let best= -1.0e29f32
+    let selected:u64=8
+    for f in a.mesh.faces {
+        let v0=a.mesh.points[f.a.to_u64()]
+        let p=raster_dot(pass.projected,v0.p)
+        let q=raster_dot(pass.projected,a.mesh.points[f.b.to_u64()].p)
+        let r=raster_dot(pass.projected,a.mesh.points[f.c.to_u64()].p)
+        if px<lo(p.x,lo(q.x,r.x)) || px>hi(p.x,hi(q.x,r.x)) ||
+            py<lo(p.y,lo(q.y,r.y)) || py>hi(p.y,hi(q.y,r.y)) {continue}
+        let m=sub(q,p)
+        let n=sub(r,p)
+        let det=m.x*n.y-m.y*n.x
+        if absf(det)<0.0000001 {continue}
+        let u=(n.y*(px-p.x)-n.x*(py-p.y))/det
+        let v=(m.x*(py-p.y)-m.y*(px-p.x))/det
+        if u>= -0.000002 && v>= -0.000002 && u+v<=1.000002 {
+            let z=p.z+u*m.z+v*n.z
+            if z>best {best=z;selected=part6(v0)}
+        }
+    }
+    selected
+}
+fn seek6(mut app:Editor) {
+    app.subtick=0
+    if app.world.director.keys.len()==0 {return}
+    let t=app.world.frame*12
+    app.camera.spin=false
+    app.camera.sweep=false
+    apply_shot6(mut app.world,t)
+    app.camera.view=camera4(app.world,app.width,app.height,!app.ui.fullscreen)
+    app.camera.settling=false
+}
+fn active_part6(a:Actor4,ui:Deck4) -> u64 {
+    if a.source=="pinstripe" && ui.part<8 {ui.part} else {0}
+}
+fn pigments6(i:u64) -> u32 {
+    let rgb:[u32;14]=[0xf9f0e2,0xb6b4c0,0x59546a,0x211b2c,0xf5b673,0xae603e,0x55251b,
+                        0xff9eab,0xd31a46,0x6e0b2c,0xa488ec,0x3754a2,0x63c9e0,0x338784]
+    rgb[i%14]
+}
+fn studio_drag6(mut app:Editor,id:u32,x:i32) {
+    let k=app.world.selected
+    let part=active_part6(app.world.objects[k],app.ui)
+    let f=sat((x-app.width.to_i32()+229).to_f32()/194.0)
+    if id>=1130 && id<1133 {
+        let val=(sat((x-app.width.to_i32()+211).to_f32()/126.0)*255.0).round().to_u32()
+        let bits=16-(id-1130)*8
+        let prev=app.world.objects[k].look.parts[part].rgb
+        app.world.objects[k].look.parts[part].rgb=(prev&(0xffffff^(255u32<<bits)))|(val<<bits)
+        app.world.objects[k].look.parts[part].amount=1.0
+    }
+    if id>=1150 && id<=1152 {face_drag8(mut app.world.objects[k],id,f);return}
+    if id==1140 {app.world.film.aperture=f*100.0}
+    if id==1100 {app.world.objects[k].look.parts[part].amount=f}
+    if id==1101 {app.world.objects[k].look.parts[part].rough=f}
+    if id==1110 {app.world.objects[k].look.build=within4(0.8+f*0.44,0.8,1.24)}
+    if id==1111 {app.world.objects[k].look.head=within4(0.86+f*0.30,0.86,1.16)}
+    if id==1112 {app.world.objects[k].look.braids=f*1.6}
+    if id==1113 {app.world.objects[k].look.stripes=f*3.0}
+    if id==1120 {
+        app.world.objects[k].phase=(31.0*f).round().to_u64()
+        app.world.objects[k].cache= -2
+    }
+}
+fn change_mode6(mut app:Editor,mode:u32) {
+    enter_mode4(mut app,mode==1)
+    app.ui.mode=mode
+    app.ui.fullscreen=false
+    app.ui.part=0
+}
+fn studio_action6(mut app:Editor,id:u32,e:Input) fails {std.Malformed} {
+    let i=app.world.selected
+    let part=active_part6(app.world.objects[i],app.ui)
+    let pin=app.world.objects[i].source=="pinstripe"
+    if id>=1200 && id<=1207 {face_action8(mut app,id);return}
+    if id==1090 {
+        app.playing=false
+        app.camera.spin=false
+        app.camera.sweep=false
+        app.ui.lens= !app.ui.lens
+        app.ui.aim=false
+        return
+    }
+    if id==1091 {app.playing=false;app.ui.aim= !app.ui.aim;return}
+    if id>=1093 && id<=1097 {
+        remember4(mut app)
+        app.ui.aim=false
+        if id==1093 {app.world.film=Film7 {}}
+        else {app.world.film.aspect=id-1094}
+        return
+    }
+    if id==1141 {remember4(mut app);app.drag=id;return}
+    if id==1070 {app.ui.mixer= !app.ui.mixer;return}
+    if id>=1060 && id<=1062 && pin {
+        if app.world.objects[i].look.cut==id-1060 {return}
+        remember4(mut app)
+        app.world.objects[i].look.cut=id-1060
+        if id==1060 && app.world.objects[i].look.braids==0.0 {app.world.objects[i].look.braids=1.0}
+        rebuild6(mut app.world.objects[i])
+        return
+    }
+    if id>=1000 && id<=1004 {change_mode6(mut app,id-1000);return}
+    if id>=1010 && id<1018 {app.ui.part=(id-1010).to_u64();return}
+    if id>=1020 && id<1026 {
+        remember4(mut app)
+        app.world.objects[i].look.parts[part].kind=id-1020
+        return
+    }
+    if id>=1030 && id<1044 {
+        remember4(mut app)
+        app.world.objects[i].look.parts[part].rgb=pigments6((id-1030).to_u64())
+        app.world.objects[i].look.parts[part].amount=1.0
+        return
+    }
+    if id==1044 {
+        remember4(mut app)
+        app.world.objects[i].look.parts[part]=Coat6 {}
+        return
+    }
+    if id>=1083 && id<=1086 {
+        remember4(mut app)
+        if id==1083 {app.world.auto8= !app.world.auto8}
+        if id==1084 {app.world.live8= !app.world.live8}
+        if id==1085 {app.world.shadow8=(app.world.shadow8+1)%3}
+        if id==1086 {
+            let enable= !app.world.live8 || app.world.shadow8==0
+            app.world.live8=enable
+            app.world.shadow8=if enable {1} else {0}
+            tell4(mut app,if enable {"Live portrait"} else {"Classic lighting"})
+        }
+        return
+    }
+    if pin && id>=1080 && id<=1082 {
+        let level=id-1080
+        if !app.world.auto8 && level7(app.world.objects[i])==level {return}
+        let state=document4(app.world)
+        mesh_quality7(mut app.world,i,level)?
+        app.world.auto8=false
+        keep4(mut app,move state)
+        tell4(mut app,if level==2 {"Crowd mesh"} else if level==1 {"Stage mesh"} else {"Full detail"})
+        return
+    }
+    if id>=1045 && id<=1048 && pin {
+        remember4(mut app)
+        let style=copy_look6(app.world.objects[i].look)
+        if id==1045 {style.case_on= !style.case_on}
+        if id==1046 {style.tie_on= !style.tie_on}
+        if id==1047 {
+            let on=app.world.objects[i].sway
+            app.world.objects[i].sway= !on
+            app.world.objects[i].cache= -2
+            return
+        }
+        if id==1048 {
+            let keep=style.parts
+            style=Look6 {}
+            style.parts=keep
+        }
+        app.world.objects[i].look=move style
+        rebuild6(mut app.world.objects[i])
+        return
+    }
+    if id==1050 || id==1051 {
+        let t=app.world.frame
+        if id==1051 && !has_shot6(app.world.director,t) {tell4(mut app,"No shot key here");return}
+        app.playing=false
+        app.camera.spin=false
+        app.camera.sweep=false
+        remember4(mut app)
+        if id==1050 {set_shot6(mut app.world);tell4(mut app,"Camera and light keyed")}
+        else {cut_shot6(mut app.world);tell4(mut app,"Shot key removed")}
+        return
+    }
+    if id>=1121 && id<=1123 {app.playing=false;app.camera.spin=false;app.drag=id;return}
+    if id==1052 || id==1053 {
+        remember4(mut app)
+        let water=app.world.director.water
+        let sparks=app.world.director.particles
+        if id==1052 {app.world.director.water= !water}
+        else {app.world.director.particles= !sparks}
+        return
+    }
+    if id==1055 || id==1056 {
+        let sign=if id==1055 {31u64} else {1u64}
+        for n in 1u64..33u64 {
+            let t=(app.world.frame+sign*n)%32
+            if has_shot6(app.world.director,t) {
+                app.playing=false
+                app.world.frame=t
+                seek6(mut app)
+                return
+            }
+        }
+        tell4(mut app,"Set a camera key first")
+        return
+    }
+    if (pin && id>=1150 && id<=1152) || id==1140 || (id>=1100 && id<=1101) || (pin && id>=1110 && id<=1113) || id==1120 || (id>=1130 && id<=1132) {
+        remember4(mut app)
+        app.drag=id
+        studio_drag6(mut app,id,e.x)
+    }
+}

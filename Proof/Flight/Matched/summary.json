@@ -1,0 +1,25 @@
+{
+  "prisma": {
+    "wall_s": [
+      7.82,
+      7.18
+    ],
+    "mean_s": 7.5,
+    "highest_MiB": 1732.9375
+  },
+  "plasma": {
+    "wall_s": [
+      3.01,
+      2.9
+    ],
+    "mean_s": 2.955,
+    "highest_MiB": 640.2890625
+  },
+  "wall_time_ratio": 2.5380710659898478,
+  "peak_rss_reduction": 0.6305180870631515,
+  "production_ms_without_pipe": {
+    "median": 185.20423,
+    "mean": 211.41763004601992,
+    "slowest_frame": 40
+  }
+}

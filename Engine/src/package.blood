@@ -1,0 +1,13 @@
+Package {
+    name:"plasma"
+    version:"1.0.0"
+    entry:"plasma.main"
+    ffi:Ffi {
+        symbols:["eglGetPlatformDisplay","eglInitialize","eglChooseConfig","eglBindAPI","eglCreateContext",
+                 "eglCreatePbufferSurface","eglMakeCurrent","eglDestroySurface","eglDestroyContext","eglTerminate",
+                 "glGetString","glGetError","glGenBuffers","glBindBuffer","glBufferData","glBufferDataARB","glEnableClientState",
+                 "glEnable","glViewport","glClear","glLoadMatrixf","glVertexPointer","glDrawElements",
+                 "glReadPixels","glColorMask","glClearDepth","glDepthFunc","glFlush"]
+        linux:Link {libs:["EGL","GL"]}
+    }
+}

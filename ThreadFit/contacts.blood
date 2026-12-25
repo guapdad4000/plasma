@@ -1,0 +1,2248 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// ThreadFit Contacts, Envelopes, Surface Overlaps, Self-Collision, Stretch,
+// Reach Repair, Reference Mode (GuideClearance/GuideMetric/Guard), LocalSleep,
+// & Cross-Garment Ordered Surface Layers (Surfaces.cpp + OrderedLayers.inl)
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 1. ContactSet — Per-substep capsule proximity cache (Contact.inl)
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+struct LocalPair {
+    node: i32 = 0,
+    shape: i32 = 0
+}
+
+struct ContactSet {
+    shapes: Vec<Capsule> = [],
+    active: Vec<LocalPair> = [],
+    pad: f32 = 0.0,
+    used: u64 = 0
+}
+
+fn contact_set_prepare(
+    mut cs: ContactSet, x: [V], props: [Params], from: [Capsule], to: [Capsule], u: f32, skin: f32
+) {
+    cs.used = 0
+    cs.pad = skin
+    cs.shapes.clear()
+    cs.active.clear()
+    let count = to.len()
+    let n = x.len()
+    for j in 0u64..count {
+        let c = cap_lerp(from[j], to[j], u)
+        cs.shapes.push(c)
+        let axis = v_sub(c.b, c.a)
+        let inv = 1.0 / hi(v_dot(axis, axis), 1.0e-9)
+        let range = hi(c.ra, c.rb) + skin + 0.057
+        let r2 = range * range
+        for i in 0u64..n {
+            if props[i].invm <= 0.0 { continue }
+            let v = v_sub(x[i], c.a)
+            let d = v_sub(v, v_mul(axis, sat(v_dot(v, axis) * inv)))
+            if v_dot(d, d) <= r2 {
+                cs.active.push(LocalPair { node: i.to_i32(), shape: j.to_i32() })
+                cs.used += 1
+            }
+        }
+    }
+}
+
+fn contact_set_apply(
+    cs: ContactSet, mut x: [V], base: [V], speed: [V], states: [ParticleState],
+    props: [Params], dt: f32, from: [Capsule], to: [Capsule], u: f32
+) {
+    for k in 0u64..cs.used {
+        let pair = cs.active[k]
+        let i = pair.node.to_u64()
+        let sidx = pair.shape.to_u64()
+        let c = cs.shapes[sidx]
+        let a = x[i]
+        let t = cap_axis_t(c, a)
+        let centre = v_mix(c.a, c.b, t)
+        let v = v_sub(a, centre)
+        let r = lerp1(c.ra, c.rb, t) + cs.pad
+        let d2 = v_dot(v, v)
+        if d2 >= r * r { continue }
+        let d = sqrtf(d2 + 1.0e-19)
+        let q = v_sub(v_add(base[i], states[i].prev), v_mul(speed[i], dt))
+        let prev = cap_lerp(from[sidx], to[sidx], u)
+        let rel = v_sub(q, v_mix(prev.a, prev.b, t))
+        let normal = if d2 > 1.0e-13 { v_mul(v, 1.0 / d) } else { v_unit(rel) }
+        let slip0 = v_sub(v, rel)
+        let slip = v_sub(slip0, v_mul(normal, v_dot(slip0, normal)))
+        x[i] = v_sub(v_add(centre, v_mul(normal, r)), v_cap(slip, (r - d) * props[i].mu * 0.38))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. SelfPairs — Spatial Hash Self-Collision & Strain Guard (Self.inl)
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+struct SelfPairItem {
+    i: i32 = 0,
+    j: i32 = 0,
+    before: V = V {}
+}
+
+@derive(Copy)
+struct SelfGuard {
+    i: i32 = 0,
+    j: i32 = 0,
+    length2: f32 = 0.0,
+    share: f32 = 0.5
+}
+
+struct SelfPairs {
+    enabled: bool = false,
+    cfg: SelfConfig = SelfConfig {},
+    nodes: u64 = 0,
+    used: u64 = 0,
+    mask: u32 = 0,
+    offset: [u32; 27] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0
+    ],
+    offset_count: u64 = 0,
+    heads: Vec<i32> = [],
+    next: Vec<i32> = [],
+    set: Vec<SelfPairItem> = [],
+    springs: Vec<SelfGuard> = []
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn self_cell_code(ix: i32, iy: i32, iz: i32, mask: u32) -> u32 {
+    (ix.to_u32() * 73856093u32 + iy.to_u32() * 19349663u32 + iz.to_u32() * 83492791u32) & mask
+}
+
+@overflow(wrap)
+fn self_pairs_init(mut sp: SelfPairs, cfg: SelfConfig, n: u64, base: [V], rim: [Rim], props: [Params]) {
+    sp.enabled = true
+    sp.cfg = cfg
+    sp.nodes = n
+    sp.used = 0
+    let k = 64u32
+    while k.to_u64() < 8 * n { k = k * 2 }
+    sp.mask = k - 1
+    sp.heads = Vec.filled(k.to_u64(), -1i32)
+    sp.next = Vec.filled(n, -1i32)
+    sp.set = Vec.filled(n * 8, SelfPairItem {})
+    let cnt = 0u64
+    let dx = -1i32
+    while dx <= 1 {
+        let dy = -1i32
+        while dy <= 1 {
+            let dz = -1i32
+            while dz <= 1 {
+                let code = self_cell_code(dx, dy, dz, sp.mask)
+                let dup = for l in 0u64..cnt {
+                    if sp.offset[l] == code { break true }
+                } else { false }
+                if !dup && cnt < 27 {
+                    sp.offset[cnt] = code
+                    cnt += 1
+                }
+                dz += 1
+            }
+            dy += 1
+        }
+        dx += 1
+    }
+    sp.offset_count = cnt
+
+    sp.springs.clear()
+    for i in 0u64..n {
+        let a = rim[i]
+        let ii = i.to_i32()
+        let wi = props[i].invm
+        let cands: [i32; 4] = [
+            a.r,
+            a.d,
+            if a.d != ii && a.r != ii { rim[a.d.to_u64()].r } else { ii },
+            if a.d != ii && a.l != ii { rim[a.d.to_u64()].l } else { ii }
+        ]
+        for j in cands {
+            if j == ii { continue }
+            let wj = props[j.to_u64()].invm
+            if wi + wj <= 0.0 { continue }
+            let d = v_sub(base[i], base[j.to_u64()])
+            sp.springs.push(SelfGuard { i: ii, j, length2: v_dot(d, d), share: wi / (wi + wj) })
+        }
+    }
+}
+
+@inline(always)
+priv fn self_near(rim: [Rim], i: u64, j: i32) -> bool {
+    let b = rim[i]
+    let u = rim[b.u.to_u64()]
+    let d = rim[b.d.to_u64()]
+    b.l == j || b.r == j || b.u == j || b.d == j ||
+    u.l == j || u.r == j || d.l == j || d.r == j
+}
+
+@overflow(wrap)
+fn self_pairs_build(
+    mut sp: SelfPairs, x: [V], base: [V], states: [ParticleState], rim: [Rim], props: [Params], mut stats: [f32]
+) {
+    if !sp.enabled { return }
+    for h_i in 0u64..sp.heads.len() { sp.heads.items.set(h_i, -1) }
+    sp.used = 0
+    let reach = sp.cfg.spacing + sp.cfg.margin
+    let reach2 = reach * reach
+    let step = 1.0 / reach
+    let cap_max = sp.set.len()
+    for i in 0u64..sp.nodes {
+        let v = x[i]
+        let ix = floorf(v.x * step).to_i32()
+        let iy = floorf(v.y * step).to_i32()
+        let iz = floorf(v.z * step).to_i32()
+        let cell = self_cell_code(ix, iy, iz, sp.mask)
+        for k in 0u64..sp.offset_count {
+            let bucket = ((cell + sp.offset[k]) & sp.mask).to_u64()
+            let j = sp.heads[bucket]
+            while j >= 0 {
+                let ju = j.to_u64()
+                let d = v_sub(v, x[ju])
+                if v_dot(d, d) <= reach2 && !self_near(rim, i, j) && props[i].invm + props[ju].invm > 0.0 {
+                    if sp.used >= cap_max {
+                        stats[14] = stats[14] + 1.0
+                        return
+                    }
+                    let bef = v_sub(v_add(base[i], states[i].prev), v_add(base[ju], states[ju].prev))
+                    sp.set.items.set(sp.used, SelfPairItem { i: i.to_i32(), j, before: bef })
+                    sp.used += 1
+                }
+                j = sp.next[ju]
+            }
+        }
+        let cu = cell.to_u64()
+        sp.next.items.set(i, sp.heads[cu])
+        sp.heads.items.set(cu, i.to_i32())
+    }
+}
+
+fn self_pairs_strain(sp: SelfPairs, mut x: [V], back: bool) {
+    if !sp.enabled { return }
+    let count = sp.springs.len()
+    let low = 0.79f32; let high = 1.069f32
+    let low2 = low * low; let high2 = high * high
+    for k in 0u64..count {
+        let e = sp.springs[if back { count - 1 - k } else { k }]
+        let iu = e.i.to_u64(); let ju = e.j.to_u64()
+        let a = x[iu]; let b = x[ju]
+        let d = v_sub(b, a)
+        let d2 = v_dot(d, d)
+        if d2 > high2 * e.length2 || d2 < low2 * e.length2 {
+            let tgt = if d2 > e.length2 { high } else { low }
+            let f = tgt * sqrtf(e.length2 / hi(d2, 1.0e-14)) - 1.0
+            let change = v_mul(d, f)
+            x[iu] = v_sub(a, v_mul(change, e.share))
+            x[ju] = v_add(b, v_mul(change, 1.0 - e.share))
+        }
+    }
+}
+
+fn self_pairs_solve(sp: SelfPairs, mut x: [V], props: [Params], mut stats: [f32]) {
+    if !sp.enabled { return }
+    let spacing = sp.cfg.spacing
+    let sp2 = spacing * spacing
+    for k in 0u64..sp.used {
+        let a = sp.set[k]
+        let iu = a.i.to_u64(); let ju = a.j.to_u64()
+        let p = x[iu]; let q = x[ju]
+        let d = v_sub(p, q)
+        let l2 = v_dot(d, d)
+        let prod = v_dot(d, a.before)
+        if l2 >= sp2 && prod >= 0.0 { continue }
+        let n = if prod > 0.0 { v_unit(d) } else { v_unit(a.before) }
+        let depth = hi(0.0, spacing - v_dot(d, n))
+        if depth <= 0.0 { continue }
+        let slip0 = v_sub(d, a.before)
+        let slip = v_sub(slip0, v_mul(n, v_dot(slip0, n)))
+        let reaction = v_sub(v_mul(n, depth), v_cap(slip, depth * sp.cfg.mu))
+        let w0 = props[iu].invm; let w1 = props[ju].invm
+        let v = v_mul(reaction, sp.cfg.relax / (w0 + w1))
+        x[iu] = v_add(p, v_mul(v, w0))
+        x[ju] = v_sub(q, v_mul(v, w1))
+        stats[12] = stats[12] + 1.0
+        stats[13] = hi(stats[13], depth)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. ReachLimits — Moving Capsule Repair & Display Projection (Reach.inl)
+// -----------------------------------------------------------------------------
+
+fn resolve_reach(mut x: V, base: V, reach: f32, c: Capsule, margin: f32) -> bool {
+    let delta = v_sub(x, base)
+    let d2 = v_dot(delta, delta)
+    if d2 <= reach * reach { return false }
+    let limited = v_add(base, v_cap(delta, reach))
+    let t0 = cap_axis_t(c, limited)
+    let p0 = v_mix(c.a, c.b, t0)
+    let r0 = lerp1(c.ra, c.rb, t0) + margin
+    let sep = v_sub(limited, p0)
+    if v_dot(sep, sep) >= r0 * r0 { x = limited; return true }
+
+    let t = cap_axis_t(c, base)
+    let p = v_mix(c.a, c.b, t)
+    let r = lerp1(c.ra, c.rb, t) + margin
+    let radial = v_sub(base, p)
+    let d = sqrtf(v_dot(radial, radial) + 1.0e-18)
+    let n = if d > 1.0e-8 { v_mul(radial, 1.0 / d) } else { v_unit(v_sub(x, p)) }
+    if v_dot(n, n) < 0.5 { n = v3(0.0, 1.0, 0.0) }
+    if d + reach <= r || reach <= 0.0 {
+        x = v_add(p, v_mul(n, r))
+        return true
+    }
+    if d >= reach + r { x = limited; return true }
+    let cos_a = clamp((d * d + r * r - reach * reach) / (2.0 * hi(d, 1.0e-8) * r), -1.0, 1.0)
+    let tangent = v_sub(delta, v_mul(n, v_dot(delta, n)))
+    let axis = v_unit(v_sub(c.b, c.a))
+    if (t > 0.0 && t < 1.0) || (t <= 0.0 && v_dot(tangent, axis) > 0.0) || (t >= 1.0 && v_dot(tangent, axis) < 0.0) {
+        let q = v_cross(n, axis)
+        tangent = v_mul(q, if v_dot(tangent, q) < 0.0 { -1.0 } else { 1.0 })
+    }
+    if v_dot(tangent, tangent) < 1.0e-10 {
+        tangent = v_cross(n, if fabsf(n.z) < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) })
+    }
+    let sin_a = sqrtf(hi(0.0, 1.0 - cos_a * cos_a))
+    x = v_add(p, v_mul(v_add(v_mul(n, cos_a), v_mul(v_unit(tangent), sin_a)), r))
+    true
+}
+
+fn reach_radius(i: u64, skin: [Sample], props: [Params], has_range: bool, range: [f32]) -> f32 {
+    let q = skin[i]
+    let limit = fabsf(q.w0) * props[q.i0.to_u64()].radius +
+                fabsf(q.w1) * props[q.i1.to_u64()].radius +
+                fabsf(q.w2) * props[q.i2.to_u64()].radius +
+                fabsf(q.w3) * props[q.i3.to_u64()].radius
+    if has_range { lo(limit, range[i]) } else { limit }
+}
+
+fn reach_project_point(mut x: V, base: V, limit: f32, to: [Capsule], skin: f32) {
+    let d = v_sub(x, base)
+    if v_dot(d, d) > limit * limit { x = v_add(base, v_cap(d, limit)) }
+    let count = to.len()
+    for _ in 0u64..3u64 {
+        let changed = false
+        for k in 0u64..count {
+            let c = to[k]
+            let t = cap_axis_t(c, x)
+            let centre = v_mix(c.a, c.b, t)
+            let a = v_sub(x, centre)
+            let r = lerp1(c.ra, c.rb, t) + skin
+            let a2 = v_dot(a, a)
+            if a2 >= r * r { continue }
+            let normal = if a2 > 1.0e-14 { v_unit(a) } else { v_unit(v_sub(base, centre)) }
+            if v_dot(normal, normal) < 0.5 { normal = v3(0.0, 1.0, 0.0) }
+            x = v_add(centre, v_mul(normal, r))
+            let _ = resolve_reach(mut x, base, limit, c, skin)
+            changed = true
+        }
+        if !changed || count == 1 { break }
+    }
+}
+
+struct ReachLimits {
+    passes: i32 = 0,
+    ratio: f32 = 1.03,
+    slide: f32 = 0.0,
+    touched_at: Vec<u8> = []
+}
+
+fn reach_solve(
+    mut rl: ReachLimits, mut sys: System, from: [Capsule], to: [Capsule],
+    u: f32, du: f32, skin: f32, mut stats: [f32]
+) {
+    let n = sys.n
+    if rl.touched_at.len() != n { rl.touched_at = Vec.filled(n, 0u8) }
+    else { for i in 0u64..n { rl.touched_at.items.set(i, 0u8) } }
+    for i in 0u64..n { sys.x.items.set(i, v_add(sys.base[i], sys.states[i].delta)) }
+    let count = to.len()
+    let ends: Vec<Capsule> = Vec.with_capacity(count)
+    let boxes: Vec<SweepBounds> = Vec.with_capacity(count)
+    for k in 0u64..count {
+        let ec = cap_lerp(from[k], to[k], u)
+        ends.push(ec)
+        boxes.push(sweep_bounds_new(ec, ec, skin + 0.002))
+    }
+
+    if rl.slide > 0.0 {
+        for i in 0u64..n {
+            let rm = sys.rim[i]
+            let ii = i.to_i32()
+            if sys.props[i].invm <= 0.0 || !(rm.r == ii || rm.l == ii || rm.u == ii || rm.d == ii) { continue }
+            let x = sys.x[i]
+            let ri = if sys.has_cut { sys.cut[i] } else { sys.base[i] }
+            let r_l = if sys.has_cut { sys.cut[rm.l.to_u64()] } else { sys.base[rm.l.to_u64()] }
+            let r_r = if sys.has_cut { sys.cut[rm.r.to_u64()] } else { sys.base[rm.r.to_u64()] }
+            let r_u = if sys.has_cut { sys.cut[rm.u.to_u64()] } else { sys.base[rm.u.to_u64()] }
+            let r_d = if sys.has_cut { sys.cut[rm.d.to_u64()] } else { sys.base[rm.d.to_u64()] }
+            let dir = v_zero()
+            if rm.r == ii || rm.l == ii { dir = v_add(dir, v_sub(v_add(r_l, r_r), v_mul(ri, 2.0))) }
+            if rm.u == ii || rm.d == ii { dir = v_add(dir, v_sub(v_add(r_u, r_d), v_mul(ri, 2.0))) }
+            for k in 0u64..count {
+                if !sweep_possible(boxes[k], x, x) { continue }
+                let c = ends[k]
+                let t = cap_axis_t(c, x)
+                let radial = v_sub(x, v_mix(c.a, c.b, t))
+                let normal = v_unit(radial)
+                let r = lerp1(c.ra, c.rb, t) + skin
+                let cap_step = v_mul(v_sub(v_mix(to[k].a, to[k].b, t), v_mix(from[k].a, from[k].b, t)), du)
+                let rel = v_sub(cap_step, v_mul(sys.base_v[i], sys.h))
+                let closing = v_dot(rel, normal)
+                if v_dot(radial, radial) > (r + 0.002) * (r + 0.002) || closing <= 0.0 { continue }
+                let lateral = v_sub(dir, v_mul(normal, v_dot(normal, dir)))
+                if v_dot(lateral, lateral) < 1.0e-9 { continue }
+                let f = sat((v_len(v_sub(x, sys.base[i])) / hi(0.001, sys.props[i].radius) - 0.12) * 3.5)
+                let step = lo(lo(0.25 * v_len(dir), sys.h * 1.1), closing * rl.slide * f)
+                let push = v_mul(v_unit(lateral), step)
+                x = v_add(x, push)
+                if f > 0.0 { stats[17] = stats[17] + 1.0 }
+                sys.x.items.set(i, x)
+                let nbrs: [i32; 4] = [rm.l, rm.r, rm.u, rm.d]
+                for edge_id in nbrs {
+                    if edge_id == ii { continue }
+                    let a_id = ii; let b_id = edge_id
+                    for j in 1u64..4u64 {
+                        if b_id == a_id || sys.props[b_id.to_u64()].invm <= 0.0 { break }
+                        let eb = sys.rim[b_id.to_u64()]
+                        sys.x.items.set(b_id.to_u64(), v_add(sys.x[b_id.to_u64()], v_mul(push, 1.0 - j.to_f32() * 0.25)))
+                        let nxt = if eb.r == a_id { eb.l } else if eb.l == a_id { eb.r } else if eb.u == a_id { eb.d } else { eb.u }
+                        a_id = b_id; b_id = nxt
+                    }
+                }
+            }
+        }
+    }
+
+    let ratio2 = rl.ratio * rl.ratio
+    for it in 0i32..rl.passes {
+        let tag = (it + 1).to_u8()
+        let it_u8 = it.to_u8()
+        let touched = false
+        for j in 0u64..n {
+            let i = if (it & 1) != 0 { n - 1 - j } else { j }
+            let rm = sys.rim[i]
+            let nbrs: [i32; 2] = [rm.r, rm.d]
+            for k_id in nbrs {
+                let ku = k_id.to_u64()
+                if i == ku || (rl.touched_at[i] < it_u8 && rl.touched_at[ku] < it_u8) { continue }
+                let wa = sys.props[i].invm; let wb = sys.props[ku].invm
+                if wa + wb <= 0.0 { continue }
+                let a = sys.x[i]; let b = sys.x[ku]
+                let d = v_sub(b, a)
+                let ra = if sys.has_cut { sys.cut[i] } else { sys.base[i] }
+                let rb = if sys.has_cut { sys.cut[ku] } else { sys.base[ku] }
+                let rv = v_sub(ra, rb)
+                let span2 = v_dot(rv, rv) * ratio2
+                let l2 = v_dot(d, d)
+                if span2 < 1.0e-10 || l2 <= span2 * 1.0001 { continue }
+                let adj = v_mul(d, (1.0 - sqrtf(span2 / l2)) / (wa + wb))
+                sys.x.items.set(i, v_add(a, v_mul(adj, wa)))
+                sys.x.items.set(ku, v_sub(b, v_mul(adj, wb)))
+                rl.touched_at.items.set(i, tag); rl.touched_at.items.set(ku, tag)
+                touched = true
+            }
+        }
+        for j in 0u64..n {
+            if rl.touched_at[j] < it_u8 || sys.props[j].invm <= 0.0 { continue }
+            let x = sys.x[j]
+            let rad = sys.props[j].radius
+            let dx = v_sub(x, sys.base[j])
+            if v_dot(dx, dx) > rad * rad {
+                x = v_add(sys.base[j], v_cap(dx, rad))
+                rl.touched_at.items.set(j, tag); touched = true
+            }
+            for k in 0u64..count {
+                if !sweep_possible(boxes[k], x, x) { continue }
+                let c = ends[k]
+                let t = cap_axis_t(c, x)
+                let centre = v_mix(c.a, c.b, t)
+                let delta = v_sub(x, centre)
+                let r = lerp1(c.ra, c.rb, t) + skin
+                let dd = v_dot(delta, delta)
+                if dd < r * r {
+                    rl.touched_at.items.set(j, tag)
+                    let normal = if dd > 1.0e-14 { v_unit(delta) } else { v_unit(v_sub(sys.base[j], centre)) }
+                    if v_dot(normal, normal) < 0.5 { normal = v3(0.0, 1.0, 0.0) }
+                    x = v_add(centre, v_mul(normal, r))
+                    if dd < (r - 0.00001) * (r - 0.00001) { touched = true }
+                    if resolve_reach(mut x, sys.base[j], rad, c, skin) { touched = true }
+                }
+            }
+            sys.x.items.set(j, x)
+        }
+        if !touched { break }
+    }
+
+    let max2 = 0.0f32
+    let inv_h = 1.0 / sys.h
+    for i in 0u64..n {
+        if sys.props[i].invm <= 0.0 { continue }
+        let st = sys.states[i]
+        st.delta = v_sub(sys.x[i], sys.base[i])
+        st.v = v_cap(v_mul(v_sub(st.delta, st.prev), inv_h), 7.0)
+        sys.states.items.set(i, st)
+        let r = sys.props[i].radius
+        if v_dot(st.delta, st.delta) > (r + 1.0e-5) * (r + 1.0e-5) { stats[15] = stats[15] + 1.0 }
+        let rm = sys.rim[i]
+        let nbrs: [i32; 4] = [rm.l, rm.r, rm.u, rm.d]
+        let ri = if sys.has_cut { sys.cut[i] } else { sys.base[i] }
+        for k_id in nbrs {
+            let ku = k_id.to_u64()
+            if ku == i { continue }
+            let d = v_sub(sys.x[i], sys.x[ku])
+            let rk = if sys.has_cut { sys.cut[ku] } else { sys.base[ku] }
+            let e = v_sub(ri, rk)
+            let l2 = v_dot(e, e)
+            if l2 > 1.0e-10 { max2 = hi(max2, v_dot(d, d) / l2) }
+        }
+    }
+    stats[16] = hi(stats[16], sqrtf(max2))
+}
+
+fn reach_sweep(
+    mut cur: [V], last: [V], prev_disp: [V], ref_pts: [V], trace: [V],
+    stride: u64, sub: u64, skin: [Sample], a: Capsule, b: Capsule, pad: f32, mut hits: f32
+) {
+    let box = sweep_bounds_new(a, b, pad)
+    for i in 0u64..cur.len() {
+        if !sweep_possible(box, cur[i], last[i]) { continue }
+        let prev = last[i]
+        let base = v_sub(prev, prev_disp[i])
+        let p = a
+        for j in 1u64..(sub + 1) {
+            let u = j.to_f32() / sub.to_f32()
+            let x = if j == sub {
+                cur[i]
+            } else {
+                let off = (j - 1) * stride
+                v_add(v_mix(base, ref_pts[i], u), sample_gather(trace[off..(off + stride)], skin[i]))
+            }
+            let q = if j == sub { b } else { cap_lerp(a, b, u) }
+            if collide_swept(mut x, prev, p, q, pad, 0.24) { hits += 1.0 }
+            prev = x; p = q
+        }
+        cur[i] = prev
+    }
+}
+
+fn dense_sweep(mut cur: [V], last: [V], a: Capsule, b: Capsule, pad: f32, mut hits: f32) {
+    let box = sweep_bounds_new(a, b, pad)
+    for i in 0u64..cur.len() {
+        let p = cur[i]
+        if sweep_possible(box, p, last[i]) && collide_swept(mut p, last[i], a, b, pad, 0.24) {
+            cur[i] = p
+            hits += 1.0
+        }
+    }
+}
+
+fn reach_display(
+    mut cur: [V], ref_pts: [V], skin: [Sample], props: [Params],
+    has_range: bool, range: [f32], to: [Capsule], clearance: f32, mut stats: [f32]
+) {
+    for i in 0u64..cur.len() {
+        let limit = reach_radius(i, skin, props, has_range, range)
+        let d = v_sub(cur[i], ref_pts[i])
+        let lim_eps = limit + 0.00001
+        if v_dot(d, d) <= lim_eps * lim_eps { continue }
+        let p = cur[i]
+        reach_project_point(mut p, ref_pts[i], limit, to, clearance)
+        cur[i] = p
+        stats[18] = stats[18] + 1.0
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. StretchSet — Unilateral Surface Edge-Length Guard (Stretch.inl)
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+struct StretchRod {
+    i: i32 = 0,
+    j: i32 = 0,
+    squared: f32 = 0.0
+}
+
+struct StretchRuntime {
+    enabled: bool = false,
+    cycles: i32 = 4,
+    percent: f32 = 0.047,
+    allowance: f32 = 0.000035,
+    sweeps: i32 = 0,
+    pairs: Vec<StretchPair> = [],
+    edges: Vec<StretchRod> = [],
+    mobility: Vec<f32> = [],
+    active: Vec<i32> = [],
+    next: Vec<i32> = [],
+    offset: Vec<i32> = [],
+    incident: Vec<i32> = [],
+    points: Vec<i32> = [],
+    seen: Vec<u32> = [],
+    visited: Vec<u32> = [],
+    epoch: u32 = 0
+}
+
+fn stretch_init(spec: StretchSpec, base: [V]) -> StretchRuntime {
+    let pairs: Vec<StretchPair> = Vec.with_capacity(spec.pairs.len())
+    for p in spec.pairs { pairs.push(p) }
+    let edges = Vec.filled(pairs.len(), StretchRod {})
+    let sr = StretchRuntime {
+        enabled: spec.enabled, cycles: spec.cycles, percent: spec.percent, allowance: spec.allowance,
+        pairs, edges
+    }
+    stretch_cache(mut sr, base)
+    move sr
+}
+
+fn stretch_cache(mut sr: StretchRuntime, base: [V]) {
+    if !sr.enabled { return }
+    for k in 0u64..sr.pairs.len() {
+        let e = sr.pairs[k]
+        let l = sqrtf(v_dot(v_sub(base[e.i.to_u64()], base[e.j.to_u64()]), v_sub(base[e.i.to_u64()], base[e.j.to_u64()])) + 1.0e-18) * (1.0 + sr.percent) + sr.allowance
+        sr.edges.items.set(k, StretchRod { i: e.i, j: e.j, squared: l * l })
+    }
+}
+
+fn stretch_allocate(mut sr: StretchRuntime, n: u64) {
+    if sr.offset.len() > 0 || !sr.enabled { return }
+    let m = sr.pairs.len()
+    sr.active = Vec.filled(m, 0i32)
+    sr.next = Vec.filled(m, 0i32)
+    sr.offset = Vec.filled(n + 1, 0i32)
+    sr.incident = Vec.filled(m * 2, 0i32)
+    sr.points = Vec.filled(n, 0i32)
+    sr.seen = Vec.filled(m, 0u32)
+    sr.visited = Vec.filled(n, 0u32)
+    for i in 0u64..m {
+        let pi = sr.pairs[i].i.to_u64() + 1
+        let pj = sr.pairs[i].j.to_u64() + 1
+        sr.offset.items.set(pi, sr.offset[pi] + 1)
+        sr.offset.items.set(pj, sr.offset[pj] + 1)
+    }
+    for i in 0u64..n { sr.offset.items.set(i + 1, sr.offset[i + 1] + sr.offset[i]) }
+    for i in 0u64..n { sr.points.items.set(i, sr.offset[i]) }
+    for i in 0u64..m {
+        let pi = sr.pairs[i].i.to_u64()
+        let pj = sr.pairs[i].j.to_u64()
+        let ai = sr.points[pi].to_u64(); sr.incident.items.set(ai, i.to_i32()); sr.points.items.set(pi, (ai + 1).to_i32())
+        let aj = sr.points[pj].to_u64(); sr.incident.items.set(aj, i.to_i32()); sr.points.items.set(pj, (aj + 1).to_i32())
+    }
+}
+
+@inline(always)
+priv fn stretch_apply_rod(g: StretchRod, mut p: [V]) {
+    let iu = g.i.to_u64(); let ju = g.j.to_u64()
+    let a = p[iu]; let b = p[ju]
+    let d = v_sub(b, a)
+    let l2 = v_dot(d, d)
+    if l2 <= g.squared { return }
+    let corr = v_mul(d, 0.5 - 0.5 * sqrtf(g.squared / l2))
+    p[iu] = v_add(a, corr)
+    p[ju] = v_sub(b, corr)
+}
+
+@derive(Copy)
+struct StretchFlags {
+    has_guide: bool = false,
+    has_range: bool = false
+}
+
+fn stretch_limit(
+    mut sr: StretchRuntime, mut p: [V], flags: StretchFlags, guide: [V],
+    skin: [Sample], props: [Params], range: [f32], to: [Capsule], clearance: f32
+) {
+    let has_guide = flags.has_guide
+    let has_range = flags.has_range
+    if !sr.enabled { return }
+    if sr.sweeps > 0 {
+        let n_act = sr.edges.len()
+        let use_src_a = true
+        for k in 0i32..sr.sweeps {
+            if n_act == 0 { break }
+            sr.epoch = sr.epoch.wrapping_add(1)
+            if sr.epoch == 0 {
+                for si in 0u64..sr.seen.len() { sr.seen.items.set(si, 0u32) }
+                for vi in 0u64..sr.visited.len() { sr.visited.items.set(vi, 0u32) }
+                sr.epoch = 1
+            }
+            let ep = sr.epoch
+            let pcount = 0u64
+            let has_mob = sr.mobility.len() > 0
+            for q in 0u64..n_act {
+                let j = if k == 0 {
+                    q
+                } else {
+                    let pick_i = if (k & 1) != 0 { n_act - 1 - q } else { q }
+                    if use_src_a { sr.active[pick_i].to_u64() } else { sr.next[pick_i].to_u64() }
+                }
+                let e = sr.edges[j]
+                let iu = e.i.to_u64(); let ju = e.j.to_u64()
+                let d = v_sub(p[ju], p[iu])
+                let l2 = v_dot(d, d)
+                if l2 <= e.squared * 1.0008 { continue }
+                let fix = v_mul(d, 0.672 * (1.0 - sqrtf(e.squared / l2)))
+                if has_mob {
+                    let a = sr.mobility[iu]; let b = sr.mobility[ju]
+                    if a + b <= 1.0e-12 { continue }
+                    let w = v_mul(fix, 2.0 / (a + b))
+                    if a > 0.0 { p[iu] = v_add(p[iu], v_mul(w, a)) }
+                    if b > 0.0 { p[ju] = v_sub(p[ju], v_mul(w, b)) }
+                } else {
+                    p[iu] = v_add(p[iu], fix)
+                    p[ju] = v_sub(p[ju], fix)
+                }
+                if sr.visited[iu] != ep { sr.visited.items.set(iu, ep); sr.points.items.set(pcount, e.i); pcount += 1 }
+                if sr.visited[ju] != ep { sr.visited.items.set(ju, ep); sr.points.items.set(pcount, e.j); pcount += 1 }
+            }
+            if has_guide && has_mob {
+                for j in 0u64..pcount {
+                    let id = sr.points[j].to_u64()
+                    if sr.mobility[id] <= 0.0 { continue }
+                    let rad = reach_radius(id, skin, props, has_range, range)
+                    let pt = p[id]
+                    reach_project_point(mut pt, guide[id], rad, to, clearance)
+                    p[id] = pt
+                }
+            }
+            if k + 1 == sr.sweeps { break }
+            let next_n = 0u64
+            for j in 0u64..pcount {
+                let v = sr.points[j].to_u64()
+                let h0 = sr.offset[v].to_u64()
+                let h1 = sr.offset[v + 1].to_u64()
+                for hi_idx in h0..h1 {
+                    let t = sr.incident[hi_idx]
+                    let tu = t.to_u64()
+                    if sr.seen[tu] == ep { continue }
+                    sr.seen.items.set(tu, ep)
+                    if use_src_a { sr.next.items.set(next_n, t) } else { sr.active.items.set(next_n, t) }
+                    next_n += 1
+                }
+            }
+            n_act = next_n
+            use_src_a = !use_src_a
+        }
+        return
+    }
+    let m = sr.edges.len()
+    for it in 0i32..sr.cycles {
+        if (it & 1) != 0 {
+            let k = m
+            while k > 0 { k -= 1; stretch_apply_rod(sr.edges[k], mut p) }
+        } else {
+            for k in 0u64..m { stretch_apply_rod(sr.edges[k], mut p) }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 5. Overlap Strip, ReturnBand, RibbonPair, Envelope (Overlap.h + Surface.h + Envelope.h)
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+struct Correction {
+    tangent: V = V {},
+    normal: V = V {},
+    width: f32 = 0.0,
+    space: f32 = 0.0
+}
+
+fn overlap_project(mut x: [V], s: StripData, mut work: [Correction], strength: f32) -> bool {
+    let active = false
+    let rows = s.rows.to_u64(); let cols = s.cols.to_u64(); let axis = s.axis.to_u64()
+    for r in 0u64..rows {
+        let j = r * cols
+        let k = j + axis
+        let a = if r > 0 { j - cols } else { j }
+        let b = if r + 1 < rows { j + cols } else { j }
+        let across = v_sub(x[s.back[k].to_u64()], x[s.front[k].to_u64()])
+        let down = v_sub(v_add(x[s.front[b].to_u64()], x[s.back[b].to_u64()]), v_add(x[s.front[a].to_u64()], x[s.back[a].to_u64()]))
+        let d = v_sub(x[s.front[j].to_u64()], x[s.back[j].to_u64()])
+        let t = v_unit(across)
+        let n = v_mul(v_unit(v_cross(down, t)), s.outward)
+        let slip = hi(0.0, s.limit[2 * r] - v_dot(t, d))
+        let gap = hi(0.0, s.limit[2 * r + 1] - v_dot(n, d))
+        work[r] = Correction { tangent: t, normal: n, width: slip, space: gap }
+        if slip > 0.0 || gap > 0.0 { active = true }
+    }
+    if !active { return false }
+    for r in 0u64..rows {
+        let q = work[r]
+        let w = q.width; let g = q.space
+        if r >= 5 && r + 2 < rows {
+            let sm = (work[r - 2].width + work[r + 2].width + 4.0 * (work[r - 1].width + work[r + 1].width) + 6.0 * w) * 0.0625
+            w = hi(w, sm)
+        }
+        if w == 0.0 && g == 0.0 { continue }
+        let pa = v_mul(v_add(v_mul(q.tangent, w * s.front_share), v_mul(q.normal, g * 0.86)), strength)
+        let pb = v_mul(v_add(v_mul(q.tangent, w * (1.0 - s.front_share)), v_mul(q.normal, g * 0.14)), strength)
+        for u in 0u64..cols {
+            let i = r * cols + u
+            let wt = s.falloff[i]
+            if wt == 0.0 { continue }
+            let fi = s.front[i].to_u64(); let bi = s.back[i].to_u64()
+            x[fi] = v_add(x[fi], v_mul(pa, wt))
+            x[bi] = v_sub(x[bi], v_mul(pb, wt))
+        }
+    }
+    true
+}
+
+fn friction_lap(mut x: [V], base: [V], s: StripData) {
+    let rows = s.rows.to_u64(); let cols = s.cols.to_u64()
+    for r in 1u64..rows {
+        let top = r * cols
+        let fi = s.front[top].to_u64(); let bi = s.back[top].to_u64()
+        let d = v_sub(v_sub(x[fi], base[fi]), v_sub(x[bi], base[bi]))
+        let delta = v_mul(v_sub(d, v_cap(d, 0.009)), 0.5)
+        if v_dot(delta, delta) < 1.0e-10 { continue }
+        for k in 0u64..cols {
+            let u = top + k
+            let mv = v_mul(delta, s.falloff[u])
+            let f_id = s.front[u].to_u64(); let b_id = s.back[u].to_u64()
+            x[f_id] = v_sub(x[f_id], mv)
+            x[b_id] = v_add(x[b_id], mv)
+        }
+    }
+}
+
+fn share_lap(mut x: [V], ref_pts: [V], s: StripData, mut work: [Correction]) {
+    let rows = s.rows.to_u64(); let stride = s.cols.to_u64()
+    let kmax = if stride < 5 { stride } else { 5 }
+    for r in 0u64..rows {
+        let j = r * stride
+        let d = v_zero()
+        for k in 0u64..kmax {
+            let a = s.front[j + k].to_u64(); let b = s.back[j + k].to_u64()
+            d = v_add(d, v_add(v_sub(x[a], ref_pts[a]), v_sub(x[b], ref_pts[b])))
+        }
+        let c = work[r]; c.tangent = v_mul(d, 0.5 / kmax.to_f32()); work[r] = c
+    }
+    let lim_k = if stride < 14 { stride } else { 14 }
+    for r in 0u64..rows {
+        let j = r * stride
+        let ref_d = work[r].tangent
+        if r > 0 && r + 1 < rows {
+            ref_d = v_add(v_mul(ref_d, 0.54), v_mul(v_add(work[r - 1].tangent, work[r + 1].tangent), 0.23))
+        }
+        let couple = 0.495 * ramp(r.to_f32() * 0.25)
+        for k in 0u64..stride {
+            let sh = couple * ramp((lim_k.to_f32() - 1.0 - k.to_f32()) / 9.0)
+            let a = s.front[j + k].to_u64(); let b = s.back[j + k].to_u64()
+            x[a] = v_mix(x[a], v_add(ref_pts[a], ref_d), sh)
+            x[b] = v_mix(x[b], v_add(ref_pts[b], ref_d), sh)
+        }
+    }
+}
+
+fn order_lap(mut x: [V], ref_pts: [V], s: StripData, strength: f32) {
+    let rows = s.rows.to_u64(); let cols = s.cols.to_u64()
+    let kmax = if cols - 1 < 11 { cols - 1 } else { 11 }
+    for r in 3u64..rows {
+        let j = r * cols
+        for side in 0u64..2u64 {
+            let r0 = if side != 0 { s.front[j].to_u64() } else { s.back[j].to_u64() }
+            let rk = if side != 0 { s.front[j + kmax].to_u64() } else { s.back[j + kmax].to_u64() }
+            let tangent = v_unit(v_sub(ref_pts[rk], ref_pts[r0]))
+            let k = kmax
+            while k > 0 {
+                k -= 1
+                let a = if side != 0 { s.front[j + k].to_u64() } else { s.back[j + k].to_u64() }
+                let b = if side != 0 { s.front[j + k + 1].to_u64() } else { s.back[j + k + 1].to_u64() }
+                let mult = v_dot(v_sub(ref_pts[b], ref_pts[a]), tangent)
+                let extra = v_dot(v_sub(x[a], x[b]), tangent) + (0.32 * strength) * mult
+                if extra > 0.0 && mult > 0.0 {
+                    x[a] = v_sub(x[a], v_mul(tangent, extra * strength))
+                }
+            }
+        }
+    }
+}
+
+fn lift_lap(mut x: [V], ref_pts: [V], s: StripData, mut temp: [Correction]) {
+    let rows = s.rows.to_u64(); let stride = s.cols.to_u64()
+    let k_lim = if stride < 7 { stride } else { 7 }
+    for r in 0u64..rows {
+        let i = r * stride; let j = i + s.axis.to_u64()
+        let a = if r > 0 { i - stride } else { i }
+        let b = if r + 1 < rows { i + stride } else { i }
+        let t = v_unit(v_sub(ref_pts[s.back[j].to_u64()], ref_pts[s.front[j].to_u64()]))
+        let d = v_unit(v_sub(v_add(ref_pts[s.front[b].to_u64()], ref_pts[s.back[b].to_u64()]),
+                             v_add(ref_pts[s.front[a].to_u64()], ref_pts[s.back[a].to_u64()])))
+        let n = v_mul(v_unit(v_cross(d, t)), s.outward)
+        let up = v_unit(v_cross(t, n))
+        let excess = 0.0f32
+        if r > 3 {
+            let gap = 0.0035 * ramp((r - 2).to_f32() * 0.25)
+            let low = if r >= 5 { r - 5 } else { 0u64 }
+            let high = if r + 5 < rows { r + 5 } else { rows - 1 }
+            let top = -1.0e30f32; let extent = 0.0f32
+            for other in low..(high + 1) {
+                let row_off = other * stride
+                for q in 0u64..k_lim {
+                    let v = x[s.back[row_off + q].to_u64()]
+                    top = hi(top, v_dot(v, n))
+                    extent = hi(extent, v_max_abs(v))
+                }
+            }
+            for f in 0u64..k_lim {
+                let u = x[s.front[i + f].to_u64()]
+                let bound = extent + v_max_abs(u)
+                if v_dot(u, n) - top > gap + 2.0e-6 * (1.0 + bound) { continue }
+                for other in low..(high + 1) {
+                    let row_off = other * stride
+                    for q in 0u64..k_lim {
+                        let diff = v_sub(u, x[s.back[row_off + q].to_u64()])
+                        let need = gap - v_dot(diff, n)
+                        if need <= excess { continue }
+                        let pu = v_dot(diff, t); let pv = v_dot(diff, up)
+                        let w = ramp((0.013 * 0.013 - pu * pu) * 7440.0) * ramp((0.012 * 0.012 - pv * pv) * 8100.0)
+                        excess = hi(excess, lo(0.019, need) * w)
+                    }
+                }
+            }
+        }
+        temp[r] = Correction { tangent: t, normal: n, width: excess, space: 0.0 }
+    }
+    for r in 0u64..rows {
+        let d = temp[r].width
+        if r > 3 && r + 1 < rows { d = hi(d, 0.79 * hi(temp[r - 1].width, temp[r + 1].width)) }
+        if d < 0.00001 { continue }
+        let change = v_mul(temp[r].normal, 1.11 * d)
+        for k in 0u64..stride {
+            let j = stride * r + k
+            let fi = s.front[j].to_u64()
+            x[fi] = v_add(x[fi], v_mul(change, s.falloff[j]))
+        }
+    }
+}
+
+fn band_carry(
+    b: ReturnBand, mut x: [V], base: [V], mut tmp: [V], map: [Carrier], walls: [Wall], use_walls: bool
+) {
+    let stride = (b.folds * b.period).to_u64()
+    let cap = (b.rows * b.folds).to_u64()
+    let inv_span = 1.0 / (b.end - b.start + 1).to_f32()
+    for r in 0u64..b.rows.to_u64() {
+        let offset = b.first.to_u64() + r * stride
+        let k0 = r * b.folds.to_u64()
+        for j in 0u64..b.folds.to_u64() {
+            let d = v_zero()
+            let k = b.start
+            while k <= b.end {
+                let ni = j.to_i32() * b.period + k
+                let nw = if ni < 0 { ni + stride.to_i32() } else if ni >= stride.to_i32() { ni - stride.to_i32() } else { ni }
+                let idx = offset + nw.to_u64()
+                d = v_add(d, v_sub(x[idx], base[idx]))
+                k += 1
+            }
+            tmp[k0 + j] = v_mul(d, inv_span)
+        }
+        let nf = b.folds.to_u64()
+        for j in 0u64..nf {
+            let v = k0 + j
+            let prev_v = if j > 0 { v - 1 } else { v + nf - 1 }
+            let next_v = if j + 1 == nf { v + 1 - nf } else { v + 1 }
+            tmp[cap + v] = v_add(v_mul(tmp[v], 1.0 - 2.0 * b.blend), v_mul(v_add(tmp[prev_v], tmp[next_v]), b.blend))
+        }
+    }
+    if use_walls {
+        let max_i = (b.rows.to_u64() * stride).to_i32()
+        for c in walls {
+            let i = c.vertex - b.first
+            if c.support != -1 || i < 0 || i >= max_i { continue }
+            let q = map[i.to_u64()]
+            let qa = cap + q.a.to_u64(); let qb = cap + q.b.to_u64()
+            let d = v_mix(tmp[qa], tmp[qb], q.t)
+            let g = v_dot(d, c.n) + c.gap
+            if g < 0.0 {
+                let w = 1.0 - q.t
+                let nv = v_mul(c.n, -g / (w * w + q.t * q.t))
+                tmp[qa] = v_add(tmp[qa], v_mul(nv, w))
+                tmp[qb] = v_add(tmp[qb], v_mul(nv, q.t))
+            }
+        }
+    }
+    let nf = b.folds.to_u64()
+    for j in nf..cap {
+        let i = b.first.to_u64() + j * b.period.to_u64()
+        let step = sqrtf(v_dot(v_sub(base[i], base[i - stride]), v_sub(base[i], base[i - stride])) + 1.0e-18)
+        if step < 0.0125 {
+            let prev_m = tmp[cap + j - nf]
+            tmp[cap + j] = v_add(prev_m, v_cap(v_sub(tmp[cap + j], prev_m), step * 0.48))
+        }
+    }
+    let total = b.rows.to_u64() * stride
+    for i in 0u64..total {
+        let q = map[i]
+        let d = v_mix(tmp[cap + q.a.to_u64()], tmp[cap + q.b.to_u64()], q.t)
+        let v = b.first.to_u64() + i
+        x[v] = v_mix(x[v], v_add(base[v], d), b.couple)
+    }
+}
+
+priv fn ribbon_spread(mut d: [f32], offset: u64, n: u64, rate: f32) {
+    for i in 1u64..n { d[offset + i] = hi(d[offset + i], d[offset + i - 1] - rate) }
+    let i = n - 1
+    while i > 0 {
+        d[offset + i - 1] = hi(d[offset + i - 1], d[offset + i] - rate)
+        i -= 1
+    }
+}
+
+fn ribbon_regularize(rb: RibbonPair, mut x: [V], base: [V], mut tmp: [V]) {
+    for k in 0u64..2u64 {
+        let first = (if k != 0 { rb.b } else { rb.a }).to_u64()
+        let n = (if k != 0 { rb.nb } else { rb.na }).to_u64()
+        let m = (if k != 0 { rb.wb } else { rb.wa }).to_u64()
+        let h = m / 2
+        let inv_m = 1.0 / m.to_f32()
+        for i in 0u64..n {
+            let f = first + i * m; let d = v_zero()
+            for j in 0u64..m { d = v_add(d, v_sub(x[f + j], base[f + j])) }
+            tmp[i] = v_mul(d, inv_m)
+        }
+        for _ in 0u64..3u64 {
+            let prev = tmp[0]
+            for i in 1u64..(n - 1) {
+                let d = tmp[i]
+                tmp[i] = v_add(v_mul(d, 0.50), v_mul(v_add(prev, tmp[i + 1]), 0.25))
+                prev = d
+            }
+        }
+        for i in 1u64..n {
+            let v = first + i * m + h
+            let delta = v_sub(tmp[i], tmp[i - 1])
+            let t = v_sub(base[v], base[v - m])
+            let tl = sqrtf(v_dot(t, t) + 1.0e-18)
+            if v_dot(delta, t) < -0.45 * v_dot(t, t) {
+                let ut = v_unit(t)
+                delta = v_add(delta, v_mul(ut, -0.45 * tl - v_dot(delta, ut)))
+            }
+            tmp[i] = v_add(tmp[i - 1], v_cap(delta, 0.91 * tl))
+        }
+        for i in 0u64..n {
+            let f = first + i * m
+            let l = if i >= 2 { i - 2 } else { 0u64 }
+            let r = if i + 2 < n { i + 2 } else { n - 1 }
+            let dir = v_sub(base[first + r * m + h], base[first + l * m + h])
+            let u = v_unit(dir)
+            let vv = v_unit(v_add(dir, v_sub(tmp[r], tmp[l])))
+            let axis = v_cross(u, vv)
+            let a = 1.0 / hi(0.1, 1.0 + v_dot(u, vv))
+            let rmp = ramp(i.to_f32() * 0.17)
+            for j in 0u64..m {
+                let p = v_sub(base[f + j], base[f + h])
+                let turn = v_cross(axis, p)
+                let rot = v_add(turn, v_mul(v_cross(axis, turn), a))
+                x[f + j] = v_add(v_add(base[f + j], tmp[i]), v_mul(rot, rmp))
+            }
+        }
+    }
+}
+
+fn ribbon_solve(rb: RibbonPair, mut x: [V], base: [V], mut tmp: [f32], has_coat: bool, coat: [V], lip: [i32]) {
+    for k in 0u64..2u64 {
+        let first = (if k != 0 { rb.b } else { rb.a }).to_u64()
+        let n = (if k != 0 { rb.nb } else { rb.na }).to_u64()
+        let m = (if k != 0 { rb.wb } else { rb.wa }).to_u64()
+        let inv_m = 1.0 / m.to_f32()
+        for i in 0u64..n {
+            let p = first + m * i; let d = v_zero()
+            for j in 0u64..m { d = v_add(d, v_sub(x[p + j], base[p + j])) }
+            let dm = v_mul(d, inv_m)
+            for j in 0u64..m { x[p + j] = v_mix(x[p + j], v_add(base[p + j], dm), 0.96) }
+        }
+    }
+    if has_coat && lip.len() >= 2 {
+        let rows = lip.len() / 2
+        for k in 0u64..2u64 {
+            let first = (if k != 0 { rb.b } else { rb.a }).to_u64()
+            let n = (if k != 0 { rb.nb } else { rb.na }).to_u64()
+            let m = (if k != 0 { rb.wb } else { rb.wa }).to_u64()
+            for i in 0u64..n {
+                let p = first + i * m; let l = x[p]; let r = x[p + m - 1]
+                let di = 0.0f32; let ei = 0.0f32
+                for j in 0u64..rows {
+                    let cl = coat[lip[2 * j].to_u64()]; let cr = coat[lip[2 * j + 1].to_u64()]
+                    let t = l.z - cl.z; let s = r.z - cr.z
+                    if fabsf(t) < 0.036 {
+                        let w = ramp((0.036 - fabsf(t)) / 0.015) * ramp((0.080 - fabsf(l.y - cl.y)) / 0.035)
+                        di = hi(di, (cl.x + 0.013 - l.x) * w)
+                    }
+                    if fabsf(s) < 0.036 {
+                        let w = ramp((0.036 - fabsf(s)) / 0.015) * ramp((0.080 - fabsf(r.y - cr.y)) / 0.035)
+                        ei = hi(ei, (r.x - cr.x + 0.013) * w)
+                    }
+                }
+                tmp[i] = di; tmp[n + i] = ei
+            }
+            ribbon_spread(mut tmp, 0, n, 0.004)
+            ribbon_spread(mut tmp, n, n, 0.004)
+            for i in 1u64..n {
+                let corr = (tmp[i] - tmp[n + i]) * ramp(i.to_f32() * 0.25)
+                for j in 0u64..m {
+                    let pv = x[first + i * m + j]; pv.x += corr; x[first + i * m + j] = pv
+                }
+            }
+        }
+    }
+    let a0 = rb.a.to_u64(); let b0 = rb.b.to_u64()
+    let wa = rb.wa.to_u64(); let wb = rb.wb.to_u64()
+    let na = rb.na.to_u64(); let nb = rb.nb.to_u64()
+    let across = v_unit(v_add(v_sub(base[a0 + wa - 1], base[a0]), v_sub(base[b0 + wb - 1], base[b0])))
+    let down = v_unit(v_add(v_sub(base[a0 + wa * (na - 1)], base[a0]), v_sub(base[b0 + wb * (nb - 1)], base[b0])))
+    let normal = v_unit(v_cross(down, across))
+    let axis = v_unit(v_cross(normal, down))
+    for i in 0u64..(na + nb) { tmp[i] = 0.0 }
+    for i in 1u64..na {
+        let u = x[a0 + i * wa + wa - 1]
+        let pad = rb.clearance * ramp(i.to_f32() / 6.0)
+        for j in 1u64..nb {
+            let v = v_sub(x[b0 + j * wb], u)
+            let z = v_dot(v, down)
+            if fabsf(z) > 0.026 { continue }
+            let gap = v_dot(v, axis)
+            if gap >= pad { continue }
+            let y = fabsf(v_dot(v, normal))
+            let w = ramp((0.026 - fabsf(z)) / 0.009) * ramp((rb.depth - y) * (2.0 / rb.depth))
+            let shift = (pad - gap) * w * 0.54
+            tmp[i] = hi(tmp[i], shift)
+            tmp[na + j] = hi(tmp[na + j], shift)
+        }
+    }
+    for k in 0u64..2u64 {
+        let first = if k != 0 { b0 } else { a0 }
+        let n = if k != 0 { nb } else { na }
+        let m = if k != 0 { wb } else { wa }
+        let off = if k != 0 { na } else { 0u64 }
+        ribbon_spread(mut tmp, off, n, 0.004)
+        for i in 1u64..n {
+            let t = tmp[off + i]
+            if i + 1 < n { t = hi(t, 0.74 * hi(tmp[off + i - 1], tmp[off + i + 1])) }
+            if t > 0.0 {
+                let mv = v_mul(axis, if k != 0 { t } else { -t })
+                for j in 0u64..m { x[first + i * m + j] = v_add(x[first + i * m + j], mv) }
+            }
+        }
+    }
+}
+
+// Moving 16-axis x 80-height cross-section Envelope (Envelope.h)
+const ENV_N: u64 = 16
+const ENV_H: u64 = 80
+
+struct Envelope {
+    bound: Vec<f32> = [],
+    bottom: f32 = 0.0,
+    step: f32 = 0.01
+}
+
+@inline(always)
+fn env_plane(k: u64) -> V {
+    let c = 0.92387953251f32; let s = 0.38268343237f32; let d = 0.70710678119f32
+    if k == 0 { v3(1.0, 0.0, 0.0) }
+    else if k == 1 { v3(c, s, 0.0) }
+    else if k == 2 { v3(d, d, 0.0) }
+    else if k == 3 { v3(s, c, 0.0) }
+    else if k == 4 { v3(0.0, 1.0, 0.0) }
+    else if k == 5 { v3(-s, c, 0.0) }
+    else if k == 6 { v3(-d, d, 0.0) }
+    else if k == 7 { v3(-c, s, 0.0) }
+    else if k == 8 { v3(-1.0, 0.0, 0.0) }
+    else if k == 9 { v3(-c, -s, 0.0) }
+    else if k == 10 { v3(-d, -d, 0.0) }
+    else if k == 11 { v3(-s, -c, 0.0) }
+    else if k == 12 { v3(0.0, -1.0, 0.0) }
+    else if k == 13 { v3(s, -c, 0.0) }
+    else if k == 14 { v3(d, -d, 0.0) }
+    else { v3(c, -s, 0.0) }
+}
+
+fn env_include_row(mut bound: [f32], row: u64, p: V) {
+    let base = row * ENV_N
+    for k in 0u64..ENV_N {
+        let ax = env_plane(k)
+        bound[base + k] = hi(bound[base + k], ax.x * p.x + ax.y * p.y)
+    }
+}
+
+fn env_build(mut env: Envelope, pts: [V], g: ReturnBand) {
+    if env.bound.len() != ENV_H * ENV_N { env.bound = Vec.filled(ENV_H * ENV_N, -1.0e6f32) }
+    else { for i in 0u64..(ENV_H * ENV_N) { env.bound.items.set(i, -1.0e6f32) } }
+    let n = (g.period * g.folds).to_u64()
+    let f0 = g.first.to_u64()
+    let rows = g.rows.to_u64()
+    let top = pts[f0].z
+    let bottom = pts[f0 + n * (rows - 1)].z
+    for i in 0u64..n {
+        top = hi(top, pts[f0 + i].z)
+        bottom = lo(bottom, pts[f0 + i + (rows - 1) * n].z)
+    }
+    env.bottom = bottom
+    env.step = (ENV_H.to_f32() - 1.0) / hi(0.01, top - bottom)
+    for i in 0u64..n {
+        let a = 0u64
+        let q = pts[f0 + i + (rows - 1) * n]
+        let j = rows.to_i32() - 2
+        while j >= -1 {
+            let u = if j < 0 { q } else { pts[f0 + i + n * j.to_u64()] }
+            let raw_last = if j < 0 { ENV_H.to_i32() } else { ((u.z - bottom) * env.step).to_i32() + 1 }
+            let last = if raw_last < 0 { 0u64 } else if raw_last.to_u64() > ENV_H { ENV_H } else { raw_last.to_u64() }
+            if a < last {
+                let v = if j < 0 { v_zero() } else { v_mul(v_sub(u, q), 1.0 / hi(0.000001, u.z - q.z)) }
+                while a < last {
+                    let x = v_add(q, v_mul(v, hi(0.0, bottom + a.to_f32() / env.step - q.z)))
+                    env_include_row(mut env.bound, a, x)
+                    a += 1
+                }
+            }
+            q = u
+            j -= 1
+        }
+    }
+}
+
+fn env_separation(env: Envelope, p: V, skip: f32) -> (f32, V) {
+    if env.bound.len() < ENV_H * ENV_N { return (skip, v3(1.0, 0.0, 0.0)) }
+    let z = clamp((p.z - env.bottom) * env.step, 0.0, ENV_H.to_f32() - 1.001)
+    let i = z.to_u64(); let f = z - i.to_f32()
+    let r0 = i * ENV_N; let r1 = (i + 1) * ENV_N
+    let dists: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let d = -1.0e6f32; let axis = 0u64
+    for k in 0u64..ENV_N {
+        let ax = env_plane(k)
+        let bval = env.bound[r0 + k] + (env.bound[r1 + k] - env.bound[r0 + k]) * f
+        let w = (ax.x * p.x + ax.y * p.y) - bval
+        dists[k] = w
+        if w >= skip { return (skip, ax) }
+        if w > d { d = w; axis = k }
+    }
+    let out = env_plane(axis)
+    if skip < 1.0 && d < skip {
+        let window = lo(0.018, 0.005 + 0.42 * (skip - d))
+        let sum = v_zero()
+        let inv = 1.0 / window
+        for j in 0u64..ENV_N {
+            let q = 1.0 - (d - dists[j]) * inv
+            if q > 0.0 { sum = v_add(sum, v_mul(env_plane(j), q * q)) }
+        }
+        let c = v_dot(out, sum)
+        if c > 0.5 { out = v_mul(sum, 1.0 / c) }
+    }
+    (d, out)
+}
+
+// -----------------------------------------------------------------------------
+// 6. Reference Mode: Guard, GuideClearance, GuideMetric (Guide*.inl)
+// -----------------------------------------------------------------------------
+
+struct Guard {
+    cage: Envelope = Envelope {},
+    filled: bool = false,
+    top: f32 = 0.0
+}
+
+fn guard_set(mut g: Guard, pts: [V]) -> i32 {
+    g.filled = false
+    let n = pts.len()
+    if n == 0 { return 0 }
+    if n > 500000 { return -1 }
+    let top = pts[0].z; let bot = pts[0].z
+    for p in pts {
+        if !v_good(p) { return -2 }
+        top = hi(top, p.z); bot = lo(bot, p.z)
+    }
+    if top - bot < 1.0e-5 { return -3 }
+    g.top = top; g.cage.bottom = bot
+    g.cage.step = (ENV_H.to_f32() - 1.0) / (top - bot)
+    g.cage.bound = Vec.filled(ENV_H * ENV_N, -1.0e6f32)
+    let raw_pad = (0.013 * g.cage.step).to_i32() + 1
+    let pad = if raw_pad > 12 { 12i32 } else { raw_pad }
+    for p in pts {
+        let hi_idx = ((p.z - bot) * g.cage.step).to_i32()
+        let h_u = if hi_idx < 0 { 0u64 } else if hi_idx.to_u64() >= ENV_H { ENV_H - 1 } else { hi_idx.to_u64() }
+        env_include_row(mut g.cage.bound, h_u, p)
+    }
+    let copy: Vec<f32> = Vec.with_capacity(ENV_H * ENV_N)
+    for v in g.cage.bound { copy.push(v) }
+    for h in 0u64..ENV_H {
+        let lo_k = if h.to_i32() > pad { (h.to_i32() - pad).to_u64() } else { 0u64 }
+        let hi_k = if h + pad.to_u64() < ENV_H { h + pad.to_u64() } else { ENV_H - 1 }
+        for k in lo_k..(hi_k + 1) {
+            for a in 0u64..ENV_N {
+                let dst = h * ENV_N + a
+                g.cage.bound.items.set(dst, hi(copy[k * ENV_N + a], g.cage.bound[dst]))
+            }
+        }
+    }
+    g.filled = true
+    0
+}
+
+fn guard_separate(shell: Envelope, base: V, mut x: V, mut d: V, margin: f32) {
+    let (dist, normal) = env_separation(shell, x, margin)
+    if dist >= margin { return }
+    x = v_add(x, v_mul(normal, margin - dist + 0.00025))
+    d = v_sub(x, base)
+}
+
+@derive(Copy)
+struct MetricLink {
+    i: i32 = 0,
+    j: i32 = 0,
+    limit: f32 = 0.0
+}
+
+struct GuideMetric {
+    ready: bool = false,
+    edges: Vec<MetricLink> = []
+}
+
+fn guide_metric_init(mut gm: GuideMetric, tri: [i32], n: u64) {
+    if gm.ready { return }
+    gm.ready = true
+    gm.edges.clear()
+    let head = Vec.filled(n, -1i32)
+    let next: Vec<i32> = Vec.with_capacity(tri.len() / 2)
+    let k = 0u64
+    while k + 2 < tri.len() {
+        let vs: [i32; 3] = [tri[k], tri[k + 1], tri[k + 2]]
+        for u in 0u64..3u64 {
+            let a = vs[u]; let b = vs[(u + 1) % 3]
+            if a < 0 || b < 0 || a.to_u64() >= n || b.to_u64() >= n || a == b { continue }
+            let i = if a < b { a } else { b }
+            let j = if a < b { b } else { a }
+            let l = head[i.to_u64()]
+            let found = false
+            while l >= 0 {
+                if gm.edges[l.to_u64()].j == j { found = true; break }
+                l = next[l.to_u64()]
+            }
+            if found { continue }
+            next.push(head[i.to_u64()])
+            head.items.set(i.to_u64(), gm.edges.len().to_i32())
+            gm.edges.push(MetricLink { i, j, limit: 0.0 })
+        }
+        k += 3
+    }
+}
+
+fn guide_metric_relax(mut gm: GuideMetric, ref_pts: [V], mut d: [V], mut x: [V]) {
+    if !gm.ready { return }
+    let m = gm.edges.len()
+    for sweep in 0u64..4u64 {
+        let rev = (sweep & 1) != 0
+        let changed = false
+        for idx in 0u64..m {
+            let k = if rev { m - 1 - idx } else { idx }
+            let e = gm.edges[k]
+            let iu = e.i.to_u64(); let ju = e.j.to_u64()
+            if sweep == 0 {
+                let diff = v_sub(ref_pts[iu], ref_pts[ju])
+                e.limit = v_dot(diff, diff) * 0.011025 + 1.0e-9
+                gm.edges.items.set(k, e)
+            }
+            let a = d[iu]; let b = d[ju]
+            let q = v_sub(a, b)
+            let l = v_dot(q, q)
+            if l <= e.limit * 1.001 { continue }
+            let q_s = v_mul(q, sqrtf(e.limit / l))
+            if v_dot(a, a) > v_dot(b, b) { d[iu] = v_add(b, q_s) }
+            else { d[ju] = v_sub(a, q_s) }
+            changed = true
+        }
+        if !changed { break }
+    }
+    for i in 0u64..ref_pts.len() { x[i] = v_add(ref_pts[i], d[i]) }
+}
+
+const CLEARANCE_PITCH: f32 = 0.036
+
+struct GuideClearance {
+    grid: Vec<f32> = [],
+    origin: V = V {},
+    nx: u64 = 0,
+    ny: u64 = 0,
+    nz: u64 = 0,
+    active: bool = false
+}
+
+priv fn gc_sweep(mut grid: [f32], base: u64, step: u64, rows: u64) {
+    for j in 1u64..rows {
+        let b = base + step * j
+        for x in 0u64..step { grid[b + x] = lo(grid[b + x], grid[b + x - step] + CLEARANCE_PITCH) }
+    }
+    if rows >= 2 {
+        let j = rows - 1
+        while j > 0 {
+            j -= 1
+            let b = base + step * j
+            for x in 0u64..step { grid[b + x] = lo(grid[b + x], grid[b + x + step] + CLEARANCE_PITCH) }
+        }
+    }
+}
+
+fn guide_clearance_update(mut gc: GuideClearance, pts: [V]) -> i32 {
+    gc.active = false
+    let n = pts.len()
+    if n == 0 { return 0 }
+    if n > 500000 { return -1 }
+    let a = pts[0]; let b = pts[0]
+    for p in pts {
+        if !v_good(p) || v_dot(p, p) > 1.0e6 { return -1 }
+        a = v3(lo(a.x, p.x), lo(a.y, p.y), lo(a.z, p.z))
+        b = v3(hi(b.x, p.x), hi(b.y, p.y), hi(b.z, p.z))
+    }
+    let ox = ((a.x / CLEARANCE_PITCH).to_i32() - 3).to_f32() * CLEARANCE_PITCH
+    let oy = ((a.y / CLEARANCE_PITCH).to_i32() - 3).to_f32() * CLEARANCE_PITCH
+    let oz = ((a.z / CLEARANCE_PITCH).to_i32() - 3).to_f32() * CLEARANCE_PITCH
+    gc.origin = v3(ox, oy, oz)
+    let dims = v_mul(v_sub(b, gc.origin), 1.0 / CLEARANCE_PITCH)
+    let nx = ((dims.x.to_i32() + 11) & ~7).to_u64()
+    let ny = (dims.y.to_i32() + 4).to_u64()
+    let nz = (dims.z.to_i32() + 4).to_u64()
+    if nx > 200 || ny > 200 || nz > 200 || nx * ny * nz > 1200000 { return -2 }
+    gc.nx = nx; gc.ny = ny; gc.nz = nz
+    let plane = nx * ny
+    gc.grid = Vec.filled(plane * nz, 10.0f32)
+    let inv_p = 1.0 / CLEARANCE_PITCH
+    for p in pts {
+        let q = v_mul(v_sub(p, gc.origin), inv_p)
+        let x = q.x.to_u64(); let y = q.y.to_u64(); let z = q.z.to_u64()
+        let rx = q.x - x.to_f32(); let ry = q.y - y.to_f32(); let rz = q.z - z.to_f32()
+        let t = x + nx * y + plane * z
+        for k in 0u64..2u64 {
+            for j in 0u64..2u64 {
+                let v = t + j * nx + k * plane
+                let d = (ry - j.to_f32()) * (ry - j.to_f32()) + (rz - k.to_f32()) * (rz - k.to_f32())
+                gc.grid.items.set(v, lo(gc.grid[v], rx * rx + d))
+                gc.grid.items.set(v + 1, lo(gc.grid[v + 1], (1.0 - rx) * (1.0 - rx) + d))
+            }
+        }
+    }
+    for i in 0u64..gc.grid.len() {
+        let v = gc.grid[i]
+        gc.grid.items.set(i, if v > 4.0 { 1.0 } else { sqrtf(v) * CLEARANCE_PITCH })
+    }
+    for j in 0u64..(ny * nz) {
+        let base = nx * j
+        for i in 1u64..nx { gc.grid.items.set(base + i, lo(gc.grid[base + i], gc.grid[base + i - 1] + CLEARANCE_PITCH)) }
+        let i = nx - 1
+        while i > 0 {
+            i -= 1
+            gc.grid.items.set(base + i, lo(gc.grid[base + i], gc.grid[base + i + 1] + CLEARANCE_PITCH))
+        }
+    }
+    for z in 0u64..nz { gc_sweep(mut gc.grid, z * plane, nx, ny) }
+    gc_sweep(mut gc.grid, 0, plane, nz)
+    gc.active = true
+    0
+}
+
+fn guide_clearance_allowance(gc: GuideClearance, p: V) -> f32 {
+    let q = v_mul(v_sub(p, gc.origin), 1.0 / CLEARANCE_PITCH)
+    let sx = clamp(q.x, 0.0, gc.nx.to_f32() - 1.001)
+    let sy = clamp(q.y, 0.0, gc.ny.to_f32() - 1.001)
+    let sz = clamp(q.z, 0.0, gc.nz.to_f32() - 1.001)
+    let x = sx.to_u64(); let y = sy.to_u64(); let z = sz.to_u64()
+    let u = sx - x.to_f32(); let v = sy - y.to_f32(); let w = sz - z.to_f32()
+    let plane = gc.nx * gc.ny
+    let a = x + y * gc.nx + z * plane
+    let r0 = lerp1(lerp1(gc.grid[a], gc.grid[a + 1], u), lerp1(gc.grid[a + gc.nx], gc.grid[a + gc.nx + 1], u), v)
+    let b = a + plane
+    let r1 = lerp1(lerp1(gc.grid[b], gc.grid[b + 1], u), lerp1(gc.grid[b + gc.nx], gc.grid[b + gc.nx + 1], u), v)
+    let dist = lerp1(r0, r1, w) + CLEARANCE_PITCH * v_len_exact(v_sub(q, v3(sx, sy, sz)))
+    let h = hi(0.0, dist - 0.039)
+    0.45 * h * (h / (h + 0.017))
+}
+
+fn guide_clearance_project(gc: GuideClearance, ref_pts: [V], mut d: [V], mut x: [V], mut metric: GuideMetric) {
+    for i in 0u64..ref_pts.len() {
+        let di = d[i]
+        if v_dot(di, di) > 1.0e-12 {
+            let r = guide_clearance_allowance(gc, ref_pts[i])
+            di = v_cap(di, r)
+            d[i] = di
+        }
+        x[i] = v_add(ref_pts[i], di)
+    }
+    if metric.ready { guide_metric_relax(mut metric, ref_pts, mut d, mut x) }
+}
+
+// -----------------------------------------------------------------------------
+// 7. LocalSleep — Exact Bit-Certificate Part Sleep (LocalSleep.inl)
+// -----------------------------------------------------------------------------
+
+struct LocalSleep {
+    delay: i32 = 0,
+    quiet: i32 = 0,
+    guard: i32 = 0,
+    skipped: bool = false,
+    previous: Vec<ParticleState> = [],
+    last: [u32; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn local_sleep_wake(mut ls: LocalSleep) {
+    ls.quiet = 0; ls.guard = 3; ls.skipped = false
+}
+
+fn local_sleep_configure(mut ls: LocalSleep, n_delay: i32, state_len: u64) {
+    ls.delay = n_delay
+    local_sleep_wake(mut ls)
+    if n_delay > 0 { ls.previous = Vec.filled(state_len, ParticleState {}) }
+    else { ls.previous.clear() }
+}
+
+fn local_sleep_begin(
+    mut ls: LocalSleep, sys: System, air: V, force: V, input: [f32; 10], eligible: bool
+) -> bool {
+    ls.skipped = false
+    if ls.delay == 0 { return false }
+    if !eligible { local_sleep_wake(mut ls); return false }
+    let key: [u32; 12] = [
+        air.x.to_bits(), air.y.to_bits(), air.z.to_bits(),
+        force.x.to_bits(), force.y.to_bits(), force.z.to_bits(),
+        input[6].to_bits(), input[7].to_bits(), input[8].to_bits(), input[9].to_bits(),
+        sys.incidence.to_bits(), sys.h.to_bits()
+    ]
+    let diff = for k in 0u64..12u64 {
+        if key[k] != ls.last[k] { break true }
+    } else { false }
+    if diff {
+        local_sleep_wake(mut ls)
+        for k in 0u64..12u64 { ls.last[k] = key[k] }
+    }
+    if ls.guard > 0 { return false }
+    if ls.quiet >= ls.delay { ls.skipped = true; return true }
+    for i in 0u64..sys.states.len() { ls.previous.items.set(i, sys.states[i]) }
+    false
+}
+
+fn local_sleep_end(mut ls: LocalSleep, sys: System, eligible: bool) {
+    if !eligible || ls.delay == 0 { return }
+    if ls.guard > 0 { ls.guard -= 1; return }
+    let same = for i in 0u64..sys.states.len() {
+        let a = ls.previous[i]; let b = sys.states[i]
+        if !v_eq_bits(a.delta, b.delta) || !v_eq_bits(a.v, b.v) || !v_eq_bits(a.prev, b.prev) {
+            break false
+        }
+    } else { true }
+    ls.quiet = if same { ls.quiet + 1 } else { 0 }
+}
+
+// -----------------------------------------------------------------------------
+// 8. Cross-Garment Ordered Surface Projection (Surfaces.cpp + OrderedLayers.inl)
+// Exact triangle BVH, corner + edge-edge Witness, FitSurfacePair & FitLayers!
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+struct FitSurfaceStats {
+    candidates: i32 = 0,
+    point: i32 = 0,
+    edge: i32 = 0,
+    blocked: i32 = 0,
+    degenerate: i32 = 0,
+    moved: i32 = 0,
+    limited: i32 = 0,
+    passes: i32 = 0,
+    max_push: f32 = 0.0,
+    max_demand: f32 = 0.0
+}
+
+@derive(Copy)
+struct FitLayersStats {
+    moved: i32 = 0,
+    degenerate: i32 = 0,
+    pairs: i32 = 0,
+    unresolved: i32 = 0,
+    max_push: f32 = 0.0,
+    remaining: f32 = 0.0
+}
+
+@derive(Copy)
+struct FitContactStats {
+    inner: i32 = 0,
+    outer: i32 = 0,
+    before: i32 = 0,
+    after: i32 = 0,
+    blocked: i32 = 0,
+    limited: i32 = 0,
+    edge: i32 = 0,
+    passes: i32 = 0,
+    demand: f32 = 0.0,
+    remaining: f32 = 0.0
+}
+
+@derive(Copy)
+struct BBox {
+    l: V = V { x: 1.0e15, y: 1.0e15, z: 1.0e15 },
+    h: V = V { x: -1.0e15, y: -1.0e15, z: -1.0e15 }
+}
+
+@inline(always)
+fn bbox_add(b: BBox, p: V) -> BBox {
+    BBox {
+        l: v3(lo(b.l.x, p.x), lo(b.l.y, p.y), lo(b.l.z, p.z)),
+        h: v3(hi(b.h.x, p.x), hi(b.h.y, p.y), hi(b.h.z, p.z))
+    }
+}
+
+@inline(always)
+fn bbox_ext(a: BBox, b: BBox) -> BBox {
+    bbox_add(bbox_add(a, b.l), b.h)
+}
+
+@inline(always)
+fn bbox_overlaps(a: BBox, b: BBox) -> bool {
+    a.l.x <= b.h.x && a.l.y <= b.h.y && a.l.z <= b.h.z &&
+    a.h.x >= b.l.x && a.h.y >= b.l.y && a.h.z >= b.l.z
+}
+
+@derive(Copy)
+struct SurfTri { v0: i32 = 0, v1: i32 = 0, v2: i32 = 0 }
+
+struct SurfFace {
+    p0: V = V {}, p1: V = V {}, p2: V = V {},
+    e0: V = V {}, e1: V = V {}, e2: V = V {},
+    n: V = V {}
+}
+
+@inline(always)
+fn surf_face_set(x: [V], t: SurfTri) -> SurfFace {
+    let p0 = x[t.v0.to_u64()]; let p1 = x[t.v1.to_u64()]; let p2 = x[t.v2.to_u64()]
+    let e0 = v_sub(p1, p0); let e1 = v_sub(p2, p1); let e2 = v_sub(p0, p2)
+    SurfFace { p0, p1, p2, e0, e1, e2, n: v_cross(e0, e1) }
+}
+
+@inline(always)
+fn surf_face_ok(f: SurfFace) -> bool { v_dot(f.n, f.n) > 1.0e-24 }
+
+@derive(Copy)
+struct BvhNode {
+    box: BBox = BBox {},
+    begin: i32 = 0,
+    end: i32 = 0,
+    mid: i32 = -1
+}
+
+struct SurfBvh {
+    nodes: Vec<BvhNode> = [],
+    order: Vec<i32> = [],
+    boxes: Vec<BBox> = [],
+    faces: Vec<SurfFace> = []
+}
+
+priv fn bvh_axis_val(b: BBox, k: i32) -> f32 {
+    if k == 0 { b.h.x + b.l.x } else if k == 1 { b.h.y + b.l.y } else { b.h.z + b.l.z }
+}
+
+priv fn bvh_build_rec(mut bvh: SurfBvh, start: i32, end: i32) -> i32 {
+    let at = bvh.nodes.len().to_i32()
+    bvh.nodes.push(BvhNode {})
+    let range = BBox {}
+    for i in start.to_u64()..end.to_u64() { range = bbox_ext(range, bvh.boxes[bvh.order[i].to_u64()]) }
+    let right = -1i32
+    if end - start > 5 {
+        let span = v_sub(range.h, range.l)
+        let k = if span.x > span.y { 0i32 } else { 1i32 }
+        let k_span = if k == 0 { span.x } else { span.y }
+        if span.z > k_span { k = 2 }
+        let mid_val = 0.5 * bvh_axis_val(range, k)
+        let i = start.to_u64(); let j = end.to_u64()
+        while i < j {
+            let v = bvh_axis_val(bvh.boxes[bvh.order[i].to_u64()], k)
+            if v < mid_val { i += 1 }
+            else {
+                j -= 1
+                let tmp = bvh.order[i]; bvh.order.items.set(i, bvh.order[j]); bvh.order.items.set(j, tmp)
+            }
+        }
+        let split = i.to_i32()
+        if split <= start || split >= end { split = (start + end) / 2 }
+        let _ = bvh_build_rec(mut bvh, start, split)
+        right = bvh_build_rec(mut bvh, split, end)
+    }
+    bvh.nodes.items.set(at.to_u64(), BvhNode { box: range, begin: start, end, mid: right })
+    at
+}
+
+fn bvh_update(mut bvh: SurfBvh, x: [V], tris: [SurfTri], mut st: FitSurfaceStats) {
+    let n = tris.len()
+    bvh.boxes = Vec.filled(n, BBox {})
+    bvh.faces = Vec.filled(n, SurfFace {})
+    for k in 0u64..n {
+        let f = surf_face_set(x, tris[k])
+        if !surf_face_ok(f) { st.degenerate += 1 }
+        bvh.boxes.items.set(k, bbox_add(bbox_add(bbox_add(BBox {}, f.p0), f.p1), f.p2))
+        bvh.faces.items.set(k, move f)
+    }
+    if bvh.nodes.len() == 0 {
+        bvh.order = Vec.with_capacity(n)
+        for k in 0u64..n { bvh.order.push(k.to_i32()) }
+        if n > 0 { let _ = bvh_build_rec(mut bvh, 0, n.to_i32()) }
+    } else {
+        let k = bvh.nodes.len()
+        while k > 0 {
+            k -= 1
+            let u = bvh.nodes[k]
+            let b = BBox {}
+            if u.mid < 0 {
+                for j in u.begin.to_u64()..u.end.to_u64() { b = bbox_ext(b, bvh.boxes[bvh.order[j].to_u64()]) }
+            } else {
+                b = bbox_ext(bvh.nodes[k + 1].box, bvh.nodes[u.mid.to_u64()].box)
+            }
+            u.box = b
+            bvh.nodes.items.set(k, u)
+        }
+    }
+}
+
+@derive(Copy)
+struct Witness {
+    lo_h: f32 = 1.0e10,
+    hi_h: f32 = -1.0e10,
+    from_edge: bool = false
+}
+
+@inline(always)
+priv fn witness_offer(mut w: Witness, x: f32, edge: bool) {
+    if x > w.hi_h { w.hi_h = x; w.from_edge = edge }
+    if x < w.lo_h { w.lo_h = x }
+}
+
+priv fn witness_corners(mut w: Witness, a: SurfFace, b: SurfFace, dir: V, sign: f32) {
+    let d = v_dot(dir, b.n)
+    if d * d < 1.0e-12 * v_dot(b.n, b.n) { return }
+    let inv_d = 1.0 / d
+    let u = v_mul(v_cross(dir, b.e2), inv_d)
+    let v = v_mul(v_cross(dir, b.e0), inv_d)
+    let pts: [V; 3] = [a.p0, a.p1, a.p2]
+    for p in pts {
+        let r = v_sub(p, b.p0)
+        let x = v_dot(r, u); let y = v_dot(r, v)
+        if x >= -1.0e-5 && y >= -1.0e-5 && x + y <= 1.00001 {
+            witness_offer(mut w, -sign * v_dot(r, b.n) * inv_d, false)
+        }
+    }
+}
+
+fn witness_test(a: SurfFace, b: SurfFace, dir: V) -> Witness {
+    let w = Witness {}
+    witness_corners(mut w, a, b, dir, 1.0)
+    witness_corners(mut w, b, a, dir, -1.0)
+    let ap: [V; 3] = [a.p0, a.p1, a.p2]; let ae: [V; 3] = [a.e0, a.e1, a.e2]
+    let bp: [V; 3] = [b.p0, b.p1, b.p2]; let be: [V; 3] = [b.e0, b.e1, b.e2]
+    for i in 0u64..3u64 {
+        let e = ae[i]; let e2 = v_dot(e, e)
+        for j in 0u64..3u64 {
+            let f = be[j]
+            let n = v_cross(e, f)
+            let d = v_dot(n, dir)
+            if d * d <= 1.0e-12 * e2 * v_dot(f, f) { continue }
+            let r = v_sub(bp[j], ap[i])
+            let u = v_dot(dir, v_cross(r, f)) / d
+            if u < -0.00001 || u > 1.00001 { continue }
+            let v = v_dot(dir, v_cross(r, e)) / d
+            if v < -0.00001 || v > 1.00001 { continue }
+            witness_offer(mut w, v_dot(r, n) / d, true)
+        }
+    }
+    w
+}
+
+struct SurfacePanel {
+    no: u64 = 0,
+    received: bool = false,
+    is_parent: bool = false,
+    tris: Vec<SurfTri> = [],
+    tree: SurfBvh = SurfBvh {},
+    out: Vec<V> = [],
+    base: Vec<V> = [],
+    dir: Vec<V> = [],
+    depth: Vec<f32> = [],
+    next: Vec<f32> = [],
+    budget: Vec<f32> = [],
+    rep: Vec<i32> = [],
+    src_parent: Vec<i32> = [],
+    src_index: Vec<i32> = [],
+    src_gap: Vec<f32> = [],
+    src_search: Vec<f32> = []
+}
+
+priv fn panel_read_faces(ids: [i32], n: u64, mut dst: Vec<SurfTri>) -> bool {
+    let cnt = ids.len()
+    if cnt < 3 || cnt > 12000000 || (cnt % 3) != 0 { return false }
+    dst.clear()
+    let k = 0u64
+    while k < cnt {
+        let a = ids[k]; let b = ids[k + 1]; let c = ids[k + 2]
+        if a < 0 || a.to_u64() >= n || b < 0 || b.to_u64() >= n || c < 0 || c.to_u64() >= n { return false }
+        dst.push(SurfTri { v0: a, v1: b, v2: c })
+        k += 3
+    }
+    true
+}
+
+fn panel_inspect(
+    mut p: SurfacePanel, parent_tree: SurfBvh, gap: f32, search: f32, mut st: FitSurfaceStats, changed_only: bool
+) -> bool {
+    if parent_tree.nodes.len() == 0 { return false }
+    let changed = false
+    let extent = parent_tree.nodes[0].box
+    let span = v_sub(extent.h, extent.l)
+    let stack: [i32; 64] = [0; 64]
+    for t in p.tris {
+        let i = t.v0.to_u64(); let j = t.v1.to_u64(); let k = t.v2.to_u64()
+        let ri = p.rep[i].to_u64(); let rj = p.rep[j].to_u64(); let rk = p.rep[k].to_u64()
+        if changed_only && p.depth[ri] == 0.0 && p.depth[rj] == 0.0 && p.depth[rk] == 0.0 &&
+           hi(p.budget[ri], hi(p.budget[rj], p.budget[rk])) > 1.0e-6 { continue }
+        let f = surf_face_set(p.out, t)
+        if !surf_face_ok(f) { st.degenerate += 1; continue }
+        let d = v_unit_safe(v_add(v_add(p.dir[i], p.dir[j]), p.dir[k]))
+        if v_dot(p.dir[i], d) < 0.45 || v_dot(p.dir[j], d) < 0.45 || v_dot(p.dir[k], d) < 0.45 {
+            st.degenerate += 1; continue
+        }
+        let qbox = BBox {}
+        let pts: [V; 3] = [f.p0, f.p1, f.p2]
+        for pt in pts {
+            qbox = bbox_add(qbox, v_sub(pt, v_mul(d, gap)))
+            qbox = bbox_add(qbox, v_add(pt, v_mul(d, search)))
+        }
+        let sn = if v_dot(f.n, d) >= 0.0 { f.n } else { v_neg(f.n) }
+        let dn = v_dot(sn, d)
+        let norm1 = fabsf(sn.x) + fabsf(sn.y) + fabsf(sn.z)
+        let guard = (0.00025 + 0.00015 * (span.x + span.y + span.z) +
+                     0.00001 * (fabsf(f.p0.x) + fabsf(f.p0.y) + fabsf(f.p0.z))) * norm1
+        let prism = dn > 0.04 * norm1
+        let back = -gap * dn - guard
+        let front = search * dn + guard
+        let height = -1.0e10f32
+
+        let sp_n = 1u64
+        stack[0] = 0
+        while sp_n > 0 {
+            sp_n -= 1
+            let nid = stack[sp_n].to_u64()
+            let node = parent_tree.nodes[nid]
+            if !bbox_overlaps(node.box, qbox) { continue }
+            if node.mid >= 0 {
+                if sp_n + 2 <= 64 {
+                    stack[sp_n] = (nid + 1).to_i32(); sp_n += 1
+                    stack[sp_n] = node.mid; sp_n += 1
+                }
+                continue
+            }
+            for oi in node.begin.to_u64()..node.end.to_u64() {
+                let fid = parent_tree.order[oi].to_u64()
+                if !bbox_overlaps(parent_tree.boxes[fid], qbox) { continue }
+                let g = parent_tree.faces[fid]
+                if !surf_face_ok(g) { continue }
+                st.candidates += 1
+                if prism {
+                    let x0 = v_dot(v_sub(g.p0, f.p0), sn)
+                    let x1 = v_dot(v_sub(g.p1, f.p0), sn)
+                    let x2 = v_dot(v_sub(g.p2, f.p0), sn)
+                    if hi(x0, hi(x1, x2)) < back || lo(x0, lo(x1, x2)) > front { continue }
+                }
+                let w = witness_test(f, g, d)
+                if w.hi_h <= -gap + 0.0000009 || w.lo_h > search { continue }
+                let need = w.hi_h + gap
+                if w.from_edge { st.edge += 1 } else { st.point += 1 }
+                if need > search + gap { st.limited += 1 }
+                st.max_demand = hi(st.max_demand, need)
+                height = hi(height, need)
+            }
+        }
+        if height <= 0.0 { continue }
+        let vs: [u64; 3] = [i, j, k]
+        for u in vs {
+            let v = p.rep[u].to_u64()
+            let want = p.depth[v] + height / v_dot(p.dir[u], d)
+            if want > p.budget[v] + 1.0e-6 {
+                if p.budget[v] == 0.0 { st.blocked += 1 } else { st.limited += 1 }
+            }
+            let val = lo(p.budget[v], want)
+            if val > p.next[v] + 1.0e-7 {
+                p.next.items.set(v, val)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+fn panel_advance(mut p: SurfacePanel, slope: f32, smooth: i32) {
+    let nt = p.tris.len()
+    for it in 0i32..smooth {
+        let did = false
+        for q in 0u64..nt {
+            let t = p.tris[if (it & 1) != 0 { nt - 1 - q } else { q }]
+            let vs: [u64; 3] = [t.v0.to_u64(), t.v1.to_u64(), t.v2.to_u64()]
+            let i = vs[2]
+            for j in vs {
+                let u = p.rep[i].to_u64(); let v = p.rep[j].to_u64()
+                if p.next[u] < p.next[v] { let tmp = u; u = v; v = tmp }
+                let delta = p.next[u] - p.next[v]
+                if delta > 0.000001 && p.next[v] < p.budget[v] {
+                    let e = v_sub(p.base[i], p.base[j])
+                    let l2 = v_dot(e, e) * slope * slope
+                    if delta * delta > l2 {
+                        let y = lo(p.budget[v], p.next[u] - sqrtf(l2))
+                        if y > p.next[v] + 1.0e-6 { p.next.items.set(v, y); did = true }
+                    }
+                }
+                i = j
+            }
+        }
+        if !did { break }
+    }
+    for i in 0u64..p.no {
+        let d = p.next[i]
+        p.depth.items.set(i, d)
+    }
+    for i in 0u64..p.no {
+        p.out.items.set(i, v_add(p.base[i], v_mul(p.dir[i], p.depth[p.rep[i].to_u64()])))
+    }
+}
+
+@derive(Copy)
+struct SurfaceMasks {
+    has_mob: bool = false,
+    has_weld: bool = false
+}
+
+// Standalone 2-surface directional projection (fit_surface_project)
+fn surface_project_pair(
+    inner_pts: [V], inner_tri_ids: [i32], outer_pts: [V], outer_tri_ids: [i32],
+    dirs: [V], masks: SurfaceMasks, mob: [f32], weld: [i32],
+    gap: f32, search: f32, slope: f32, passes: i32, smooth: i32,
+    mut out_pts: Vec<V>, mut stats: FitSurfaceStats
+) -> i32 {
+    let has_mob = masks.has_mob
+    let has_weld = masks.has_weld
+    let ni = inner_pts.len(); let no = outer_pts.len()
+    if ni < 1 || no < 1 || dirs.len() != no || !(gap >= 0.0 && gap <= 0.25 && search > 0.0 && search <= 1.0 && slope >= 0.0 && slope <= 10.0) || passes < 1 || passes > 8 || smooth < 0 || smooth > 32 {
+        return -2
+    }
+    let in_tris: Vec<SurfTri> = []
+    let out_tris: Vec<SurfTri> = []
+    if !panel_read_faces(inner_tri_ids, ni, mut in_tris) || !panel_read_faces(outer_tri_ids, no, mut out_tris) {
+        return -1
+    }
+    for p in inner_pts { if !v_good(p) { return -3 } }
+    let panel = SurfacePanel {
+        no, tris: out_tris,
+        out: Vec.filled(no, v_zero()), base: Vec.filled(no, v_zero()), dir: Vec.filled(no, v_zero()),
+        depth: Vec.filled(no, 0.0), next: Vec.filled(no, 0.0),
+        budget: Vec.filled(no, 0.0), rep: Vec.filled(no, 0i32)
+    }
+    let max_step = gap + search
+    for i in 0u64..no {
+        let p = outer_pts[i]; let d = dirs[i]
+        let w = if has_mob { mob[i] } else { 1.0 }
+        if !v_good(p) || !v_good(d) || v_dot(d, d) < 1.0e-16 || !(w >= 0.0 && w <= 1.0) { return -3 }
+        let r = if has_weld { weld[i] } else { i.to_i32() }
+        if r < 0 || r.to_u64() >= no || (has_weld && weld[r.to_u64()] != r) { return -3 }
+        panel.out.items.set(i, p); panel.base.items.set(i, p)
+        panel.dir.items.set(i, v_unit_safe(d)); panel.budget.items.set(i, w * max_step)
+        panel.rep.items.set(i, r)
+    }
+    if has_weld {
+        for i in 0u64..no {
+            let r = panel.rep[i].to_u64()
+            if i != r {
+                if v_dot(panel.dir[i], panel.dir[r]) < 0.9999 || fabsf(panel.budget[i] - panel.budget[r]) > 1.0e-6 { return -3 }
+                panel.dir.items.set(i, panel.dir[r])
+            }
+        }
+    }
+    stats = FitSurfaceStats {}
+    let tree = SurfBvh {}
+    bvh_update(mut tree, inner_pts, in_tris, mut stats)
+    for _ in 0i32..passes {
+        stats.passes += 1
+        for i in 0u64..no { panel.next.items.set(i, panel.depth[i]) }
+        let changed = panel_inspect(mut panel, tree, gap, search, mut stats, false)
+        if !changed { break }
+        panel_advance(mut panel, slope, smooth)
+    }
+    for i in 0u64..no {
+        let d = panel.depth[panel.rep[i].to_u64()]
+        if d > 0.0 { stats.moved += 1; stats.max_push = hi(stats.max_push, d) }
+    }
+    out_pts.clear()
+    for p in panel.out { out_pts.push(p) }
+    0
+}
+
+// Multi-Panel Ordered Layers Group (OrderedLayers.inl: fit_layers_*)
+struct FitLayers {
+    phase: i32 = 0, // 0=CONFIG, 1=READY, 2=OPEN, 3=DONE
+    last: i32 = -1,
+    ready: u64 = 0,
+    passes: i32 = 3,
+    smooth: i32 = 4,
+    slope: f32 = 0.7,
+    total: FitLayersStats = FitLayersStats {},
+    panels: Vec<SurfacePanel> = [],
+    reports: Vec<FitContactStats> = []
+}
+
+fn fit_layers_open(count: u64) -> FitLayers fails { std.Malformed } {
+    if count < 2 || count > 128 { fail std.Malformed { at: 0 } }
+    let panels: Vec<SurfacePanel> = Vec.with_capacity(count)
+    for _ in 0u64..count { panels.push(SurfacePanel {}) }
+    FitLayers { panels }
+}
+
+fn fit_layers_panel(
+    mut g: FitLayers, id: u64, n: u64, faces: [i32], limit: f32,
+    masks: SurfaceMasks, mob: [f32], weld: [i32]
+) -> i32 {
+    let has_mob = masks.has_mob
+    let has_weld = masks.has_weld
+    if id >= g.panels.len() || n < 1 || n > 2000000 { return -1 }
+    if g.phase != 0 || g.panels[id].no > 0 { return -5 }
+    if !(limit >= 0.0 && limit <= 1.0) { return -2 }
+    for i in 0u64..n {
+        if has_mob && !(mob[i] >= 0.0 && mob[i] <= 1.0) { return -3 }
+        if has_weld {
+            let w = weld[i]
+            if w < 0 || w.to_u64() >= n || weld[w.to_u64()] != w { return -3 }
+            if has_mob && fabsf(mob[w.to_u64()] - mob[i]) > 1.0e-6 { return -3 }
+        }
+    }
+    let tris: Vec<SurfTri> = []
+    if !panel_read_faces(faces, n, mut tris) { return -3 }
+    let budget = Vec.filled(n, 0.0f32)
+    let rep = Vec.filled(n, 0i32)
+    for i in 0u64..n {
+        budget.items.set(i, (if has_mob { mob[i] } else { 1.0 }) * limit)
+        rep.items.set(i, if has_weld { weld[i] } else { i.to_i32() })
+    }
+    g.panels.items.set(id, SurfacePanel {
+        no: n, tris,
+        out: Vec.filled(n, v_zero()), base: Vec.filled(n, v_zero()), dir: Vec.filled(n, v_zero()),
+        depth: Vec.filled(n, 0.0), next: Vec.filled(n, 0.0), budget, rep
+    })
+    0
+}
+
+fn fit_layers_contact(mut g: FitLayers, inner: u64, outer: u64, gap: f32, search: f32) -> i32 {
+    if inner >= g.panels.len() || outer >= g.panels.len() || inner >= outer { return -1 }
+    if g.panels[inner].no == 0 || g.panels[outer].no == 0 || g.phase != 0 { return -5 }
+    if !(gap >= 0.0 && gap <= 0.25 && search > 0.0 && search <= 1.0) { return -2 }
+    for sp in g.panels[outer].src_parent {
+        if sp == inner.to_i32() { return -5 }
+    }
+    let idx = g.reports.len().to_i32()
+    g.panels.items[outer].src_parent.push(inner.to_i32())
+    g.panels.items[outer].src_index.push(idx)
+    g.panels.items[outer].src_gap.push(gap)
+    g.panels.items[outer].src_search.push(search)
+    g.panels.items[inner].is_parent = true
+    g.reports.push(FitContactStats { inner: inner.to_i32(), outer: outer.to_i32() })
+    0
+}
+
+fn fit_layers_begin(mut g: FitLayers, frame: i32, passes: i32, smooth: i32, slope: f32) -> i32 {
+    if passes < 1 || passes > 8 || smooth < 0 || smooth > 32 || !(slope >= 0.0 && slope <= 10.0) { return -2 }
+    if frame < 0 { return -1 }
+    if g.phase == 2 || g.last >= frame || g.reports.len() == 0 { return -5 }
+    for i in 0u64..g.panels.len() {
+        if g.panels[i].no == 0 || (!g.panels[i].is_parent && g.panels[i].src_parent.len() == 0) { return -5 }
+        g.panels.items[i].received = false
+    }
+    g.ready = 0; g.passes = passes; g.smooth = smooth; g.slope = slope
+    g.total = FitLayersStats { pairs: g.reports.len().to_i32() }
+    g.last = frame; g.phase = 2
+    0
+}
+
+fn fit_layers_put(mut g: FitLayers, id: u64, tick: i32, pts: [V], has_dir: bool, dirs: [V]) -> i32 {
+    if id >= g.panels.len() || pts.len() != g.panels[id].no { return -1 }
+    if g.phase != 2 || g.last != tick || g.panels[id].received { return -5 }
+    let need_dir = g.panels[id].src_parent.len() > 0
+    if need_dir && (!has_dir || dirs.len() != pts.len()) { return -3 }
+    let no = pts.len()
+    for i in 0u64..no {
+        let p = pts[i]
+        if !v_good(p) { return -3 }
+        g.panels.items[id].out.items.set(i, p)
+        g.panels.items[id].base.items.set(i, p)
+        g.panels.items[id].depth.items.set(i, 0.0)
+        if need_dir {
+            let d = dirs[i]
+            if !v_good(d) || v_dot(d, d) < 1.0e-16 { return -3 }
+            g.panels.items[id].dir.items.set(i, v_unit_safe(d))
+        }
+    }
+    if need_dir {
+        for i in 0u64..no {
+            let r = g.panels[id].rep[i].to_u64()
+            if i != r {
+                if v_dot(g.panels[id].dir[i], g.panels[id].dir[r]) < 0.9999 { return -3 }
+                let dr = g.panels[id].dir[r]
+                g.panels.items[id].dir.items.set(i, dr)
+            }
+        }
+    }
+    g.panels.items[id].received = true
+    0
+}
+
+priv fn fit_layers_finish(mut g: FitLayers, through: u64) -> i32 {
+    for i in g.ready..through {
+        if !g.panels[i].received { return -5 }
+    }
+    while g.ready < through {
+        let pid = g.ready
+        let nsrc = g.panels[pid].src_parent.len()
+        if nsrc > 0 {
+            let changed_only = false
+            for it in 0i32..(g.passes + 1) {
+                let no = g.panels[pid].no
+                for i in 0u64..no { g.panels.items[pid].next.items.set(i, g.panels[pid].depth[i]) }
+                let changed = false
+                let degen = 0i32
+                for s in 0u64..nsrc {
+                    let parent_id = g.panels[pid].src_parent[s].to_u64()
+                    let rep_idx = g.panels[pid].src_index[s].to_u64()
+                    let gap = g.panels[pid].src_gap[s]
+                    let search = g.panels[pid].src_search[s]
+                    let scan = FitSurfaceStats {}
+                    let p_tree = g.panels[parent_id].tree
+                    let mv = panel_inspect(mut g.panels[pid], p_tree, gap, search, mut scan, changed_only)
+                    if mv { changed = true }
+                    let rep = g.reports[rep_idx]
+                    if it == 0 {
+                        rep.before = scan.edge + scan.point
+                        rep.demand = scan.max_demand
+                        rep.edge = scan.edge
+                    }
+                    if scan.degenerate > degen { degen = scan.degenerate }
+                    rep.passes = it + 1
+                    rep.after = scan.edge + scan.point
+                    rep.remaining = scan.max_demand
+                    rep.blocked = scan.blocked
+                    rep.limited = scan.limited
+                    g.reports.items.set(rep_idx, rep)
+                }
+                if !changed || it == g.passes {
+                    g.total.degenerate += degen
+                    break
+                }
+                changed_only = degen == 0
+                panel_advance(mut g.panels[pid], g.slope, g.smooth)
+            }
+            for i in 0u64..g.panels[pid].no {
+                let dep = g.panels[pid].depth[g.panels[pid].rep[i].to_u64()]
+                if dep > 0.0 {
+                    g.total.moved += 1
+                    g.total.max_push = hi(g.total.max_push, dep)
+                }
+            }
+        }
+        if g.panels[pid].is_parent {
+            let scan = FitSurfaceStats {}
+            bvh_update(mut g.panels[pid].tree, g.panels[pid].out, g.panels[pid].tris, mut scan)
+            g.total.degenerate += scan.degenerate
+        }
+        g.ready += 1
+    }
+    0
+}
+
+// Query live contact half-space planes from already-corrected parent layers (fit_layers_planes)
+fn fit_layers_planes(
+    mut g: FitLayers, id: u64, tick: i32, base: [V], dirs: [V],
+    has_off: bool, offsets: [V], reach: f32, pad: f32, mut out: Vec<Plane>
+) -> i32 {
+    let n = base.len()
+    if id >= g.panels.len() || n < 1 || dirs.len() != n { return -1 }
+    if !(reach > 0.0 && reach <= 3.0 && pad >= 0.0 && pad <= 0.1) { return -2 }
+    if g.phase != 2 || tick != g.last || g.panels[id].received || g.panels[id].src_parent.len() == 0 { return -5 }
+    let rc = fit_layers_finish(mut g, id)
+    if rc != 0 { return rc }
+    out.clear()
+    let stack: [i32; 64] = [0; 64]
+    for i in 0u64..n {
+        let origin = base[i]; let d0 = dirs[i]
+        let w = if has_off { offsets[i] } else { v_zero() }
+        if !v_good(origin) || !v_good(d0) || !v_good(w) || v_dot(d0, d0) < 1.0e-16 { return -3 }
+        let d = v_unit_safe(d0)
+        w = v_sub(w, v_mul(d, v_dot(w, d)))
+        if v_dot(w, w) > reach * reach { w = v_mul(v_unit_safe(w), reach) }
+        let x = v_add(origin, w)
+        let top = -reach
+        let nsrc = g.panels[id].src_parent.len()
+        for s in 0u64..nsrc {
+            let pid = g.panels[id].src_parent[s].to_u64()
+            let margin = g.panels[id].src_gap[s] + pad
+            let search = g.panels[id].src_search[s]
+            let tree = g.panels[pid].tree
+            if tree.nodes.len() == 0 { continue }
+            let q = bbox_add(bbox_add(BBox {}, v_add(x, v_mul(d, top - margin))), v_add(x, v_mul(d, search)))
+            let sp_n = 1u64; stack[0] = 0
+            while sp_n > 0 {
+                sp_n -= 1
+                let nid = stack[sp_n].to_u64()
+                let node = tree.nodes[nid]
+                if !bbox_overlaps(node.box, q) { continue }
+                if node.mid >= 0 {
+                    if sp_n + 2 <= 64 {
+                        stack[sp_n] = (nid + 1).to_i32(); sp_n += 1
+                        stack[sp_n] = node.mid; sp_n += 1
+                    }
+                    continue
+                }
+                for oi in node.begin.to_u64()..node.end.to_u64() {
+                    let fid = tree.order[oi].to_u64()
+                    if !bbox_overlaps(tree.boxes[fid], q) { continue }
+                    let f = tree.faces[fid]
+                    if !surf_face_ok(f) { continue }
+                    let den = v_dot(d, f.n)
+                    if den * den <= 1.0e-10 * v_dot(f.n, f.n) { continue }
+                    let r = v_sub(x, f.p0)
+                    let sv = -v_dot(r, f.n) / den
+                    if sv > search || sv + margin <= top { continue }
+                    let uv = v_dot(r, v_cross(d, f.e2)) / den
+                    if uv < -0.00001 || uv > 1.00001 { continue }
+                    let vv = v_dot(r, v_cross(d, f.e0)) / den
+                    if vv < -0.00001 || vv + uv > 1.00001 { continue }
+                    top = sv + margin
+                }
+            }
+        }
+        out.push(Plane { normal: d, gap: -top })
+    }
+    0
+}
+
+fn fit_layers_solve(mut g: FitLayers) -> (i32, FitLayersStats) {
+    if g.phase != 2 { return (-5, FitLayersStats {}) }
+    let rc = fit_layers_finish(mut g, g.panels.len())
+    if rc != 0 { return (rc, FitLayersStats {}) }
+    for r in g.reports {
+        if r.after > 0 { g.total.unresolved += 1 }
+        g.total.remaining = hi(g.total.remaining, r.remaining)
+    }
+    g.phase = 3
+    (0, g.total)
+}
+
+fn fit_layers_reset(mut g: FitLayers) {
+    if g.phase != 0 { g.phase = 1 }
+    g.last = -1
+}

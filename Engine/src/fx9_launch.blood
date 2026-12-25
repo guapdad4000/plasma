@@ -1,0 +1,121 @@
+namespace plasma
+
+fn wave9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],origin:V,dt:f32,speed:f32,tilt:f32,duration:f32,color:V) {
+    if dt<=0.0 || dt>=duration {return}
+    let u=dt/duration
+    let strength=ease(0.0,0.075,u)*sq(1.0-u)
+    let r=speed*dt*(1.37-0.46*u)
+    let last=V {}
+    for i in 0u64..281 {
+        let a=TAU*i.to_f32()/280.0
+        let off=turn(vec(r*a.cos(),r*a.sin(),r*0.202*a.sin()),rad(tilt))
+        let p=fx_stage9(f,q,add(origin,off))
+        let gain=0.68+0.25*(a*2.0).cos()+0.07*(17.0*a+6.0*dt).sin()
+        if i>0 {
+            stroke9(mut ops,last,p,f.d*(2.1+8.0*u),scale(color,gain*strength*0.78))
+            stroke9(mut ops,last,p,f.d*(18.0+42.0*u),scale(color,gain*strength*0.117))
+        }
+        last=p
+    }
+}
+fn flare_decay9(dt:f32,decay:f32) -> f32 {ease(0.0,0.038,dt)*(-hi(0.0,dt)*decay).exp()}
+fn ballistic9(f:Optics9,q:[f32],origin:V,v:V,dt:f32) -> V {
+    fx_stage9(f,q,add(add(origin,scale(v,(1.0-(-1.66*dt).exp())*0.67)),V {z: -444.0*dt*dt}))
+}
+fn takeoff9(mut ops:Vec<Flare9>,f:Optics9,q:[f32]) {
+    let t=q[0]
+    let d=f.d
+    if t>7.29 && t<9.1 {
+        let warm=vec(1.0,0.63,0.069)
+        let white=vec(1.0,0.98,0.68)
+        let launch=vec(518.0,-186.0,133.0)
+        wave9(mut ops,f,q,launch,t-7.328,2140.0,0.0,1.24,white)
+        wave9(mut ops,f,q,add(launch,V {z:48.0}),t-7.393,1630.0,-4.0,0.82,warm)
+        wave9(mut ops,f,q,add(launch,V {x:305.0,z:870.0}),t-7.555,1840.0,32.0,0.79,white)
+        let origin=fx_stage9(f,q,launch)
+        let pulse=flare_decay9(t-7.326,6.2)
+        dab9(mut ops,origin,317.0*d,226.0*d,scale(warm,pulse*1.9))
+        star9(mut ops,origin,scale(white,pulse*1.59),44.0*d)
+        let dt=t-7.341
+        if dt>0.0 {
+            let seed=Stream {state:8134}
+            for _ in 0u64..477 {
+                let a=seed.next()*TAU
+                let speed=seed.between(460.0,2242.0)
+                let opacity=seed.next()
+                let v=scale(vec(a.cos(),a.sin(),seed.between(0.048,1.55)),speed)
+                let visible=opacity*ease(1.16,0.162,dt)*ease(0.0,0.048,dt)
+                stroke9(mut ops,ballistic9(f,q,launch,v,dt),ballistic9(f,q,launch,v,dt-0.024),
+                        (0.68+opacity)*d,scale(mix(white,warm,opacity),visible*1.4))
+            }
+        }
+    }
+    if t>9.34 && t<10.1 {
+        let foot=vec(1206.0,-439.0,484.0)
+        wave9(mut ops,f,q,foot,t-9.353,825.0,-4.0,0.63,vec(0.47,0.81,1.0))
+        let kick=flare_decay9(t-9.36,8.0)
+        dab9(mut ops,fx_stage9(f,q,foot),d*280.0,d*112.0,scale(vec(0.59,0.76,1.0),0.73*kick))
+    }
+}
+
+// Pin the graphic reaction and the final bevel reflection to the animated
+// porcelain mesh. 73 x 45 from the G.Porcelain patch in Flight.
+fn brow9(screen:[V]) -> V {
+    if screen.len()<427575 {return V {}}
+    let mn=splat(1.0e8)
+    let mx=splat(-1.0e8)
+    for i in 424290u64..427575 {
+        mn=vmin(mn,screen[i])
+        mx=vmax(mx,screen[i])
+    }
+    vec(0.5*(mx.x+mn.x),0.5*(mx.y+mn.y),0.5*(mx.x-mn.x))
+}
+fn alert9(mut rgb:Vec<V>,width:u64,f:Optics9,screen:[V]) {
+    let t=f.clock
+    if t<=7.38 || t>=9.50 {return}
+    let center=brow9(screen)
+    let r=center.z
+    if r<1.0 {return}
+    for stroke in 0u64..3 {
+        let i=stroke.to_f32()
+        let late=smooth(8.15,8.66,t)
+        let beat=bell((t-8.95)/0.07)
+        let age=t-7.396-0.04167*i
+        let opacity=ease(0.0,0.044,age)*ease(9.29,9.06,t-0.018*i)
+        if opacity<=0.0 {continue}
+        let pop=ease(0.0,0.098,age)+0.19*bell((age-0.116)/0.047)
+        let a=rad(-48.0-42.0*late+29.0*i+2.8*(age*11.0).sin()+10.0*(1.0-pop))
+        let dir=vec(a.sin(),-a.cos(),0.0)
+        let across=vec(-dir.y,dir.x,0.0)
+        let size=(1.09-0.62*late+0.11*beat)*r*pop*(1.0+0.034*(age*19.0).cos())
+        let start=add(center,scale(dir,(1.19+0.21*(1.0-opacity))*r))
+        let span=size*(if stroke==1 {1.05} else if stroke==0 {0.70} else {0.77})
+        let mid=add(start,scale(dir,0.5*span))
+        let pad=0.84*span+2.0
+        let weight=size*(if stroke==1 {0.148} else {0.13})
+        let border=hi(0.66,r*(0.065-0.035*late))
+        let x0=hi(0.0,mid.x-pad).to_u64()
+        let x1=hi(0.0,lo(f.w,mid.x+pad+1.0)).to_u64()
+        let y0=hi(0.0,mid.y-pad).to_u64()
+        let y1=hi(0.0,lo(f.h,mid.y+pad+1.0)).to_u64()
+        if x1<=x0 || y1<=y0 {continue}
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let v=sub(vec(x.to_f32()+0.5,y.to_f32()+0.5,0.0),start)
+                let along=dot(dir,v)
+                let u=sat(along/span)
+                let side=dot(across,v)+weight*0.17*(PI*u).sin()
+                let stroke_w=weight*(0.077+0.92*u)
+                let distance=hi(hi(-along,along-span+0.24*side),absf(side)-stroke_w)
+                let exterior=opacity*sat(0.5+border-distance)
+                if exterior>0.0 {
+                    let fill=mix(vec(1.36,0.29,0.009),vec(2.45,1.79,0.29),u)
+                    if side < -0.47*stroke_w {fill=mix(fill,vec(2.42,2.1,1.76),0.72*u)}
+                    let col=mix(vec(0.028,0.006,0.019),fill,sat(0.5-distance))
+                    let j=y*width+x
+                    rgb.items.set(j,mix(rgb[j],col,exterior))
+                }
+            }
+        }
+    }
+}

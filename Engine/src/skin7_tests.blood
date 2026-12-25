@@ -1,0 +1,43 @@
+namespace plasma
+
+fn skin_bits7(a:V,b:V) -> bool {
+    a.x.to_bits()==b.x.to_bits() && a.y.to_bits()==b.y.to_bits() && a.z.to_bits()==b.z.to_bits()
+}
+
+test "packed skinning preserves scalar results for one to four influences and all 128 joints" {
+    let rig=Rig4 {}
+    let rest:Vec<Vertex> = []
+    let output:Vec<Vertex> = []
+    let rng=Stream {state:45271}
+    for i in 0u64..128u64 {
+        let r=scale(rng.rnd(),360.0)
+        rig.rest.push(Joint {origin:rng.rnd(),pos:rng.rnd(),rotation:rig4_rot(r)})
+        let w=Bind {ids:[i.to_u8(),((i+29)%128).to_u8(),((i+84)%128).to_u8(),((i+19)%128).to_u8()],
+                    weights:[0.5,0.25,0.1875,0.0625]}
+        if i%4==0 {w.weights=[1.0,0.0,0.0,0.0]}
+        else if i%4==1 {w.weights=[0.7,0.3,0.0,0.0]}
+        else if i%4==2 {w.weights=[0.5,0.3,0.2,0.0]}
+        rig.weights.push(w)
+        rest.push(Vertex {p:sub(rng.rnd(),splat(0.5)),n:sub(rng.rnd(),splat(0.5))})
+        output.push(Vertex {local:splat(0.5),attr:splat(0.25)})
+    }
+    rig4_skin(rig,rig.rest,rest,mut output)
+    for i in 0u64..rest.len() {
+        let w=rig.weights[i]
+        let p=V {}
+        let n=V {}
+        for k in 0u64..4u64 {
+            let f=w.weights[k]
+            if f<=0.0 {break}
+            let j=rig.rest[w.ids[k].to_u64()]
+            let t=sub(j.pos,basis_mul(j.rotation,j.origin))
+            let pos=scale(add(basis_mul(j.rotation,rest[i].p),t),f)
+            let normal=scale(basis_mul(j.rotation,rest[i].n),f)
+            p=if k==0 {pos} else {add(p,pos)}
+            n=if k==0 {normal} else {add(n,normal)}
+        }
+        if w.weights[1]>0.0 {n=unit(n)}
+        assert skin_bits7(output[i].p,p) && skin_bits7(output[i].n,n)
+        assert skin_bits7(output[i].local,splat(0.5)) && skin_bits7(output[i].attr,splat(0.25))
+    }
+}

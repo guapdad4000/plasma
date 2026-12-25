@@ -1,0 +1,102 @@
+namespace plasma
+
+// Extinction-weighted ray length drives the chase camera shutter.
+@derive(Copy)
+struct SkyRay9 {color:V=V {},depth:f32=98.0}
+
+
+// The chase passes through two banks with different world origins.
+// Voxel rows run in X, then Z. Y is the long flight axis.
+fn sky_path9(v:SkyView9,ray:V,scatter:f32,horizon:V,stop:f32,jitter:f32,cells:[u16],sea:bool) -> SkyRay9 {
+    if cells.len()==0 {return SkyRay9 {color:horizon}}
+    let origin=if sea {vec(-17.385,177.115,-2.885)} else {vec(-20.9425,-4.9425,-12.9425)}
+    let cell=if sea {0.345f32} else {0.23f32}
+    let limit=if sea {vec(121.0,793.0,87.0)} else {vec(183.0,1191.0,131.0)}
+    let nx=if sea {122u64} else {184u64}
+    let plane=if sea {10736u64} else {24288u64}
+    let lit=add(vec(0.83,0.498,0.50),scale(vec(0.69,0.42,0.17),scatter))
+    let wind=scale(vec(0.31,0.09,0.12),v.clock)
+    let depth=0.0f32
+    let through=1.0f32
+    let total=V {}
+    let hop=0.18f32
+    let d=0.21+hop*jitter
+    while d<stop && through>0.007 {
+        let p=add(v.eye,scale(ray,d))
+        if v.clock>31.32 {
+            let front=vec(p.x-3.66,0.0,p.z-12.26)
+            let k=v.clock-31.32-0.013*(p.y-321.0)
+            p=sub(p,scale(front,0.49*smooth(0.023,0.78,k)*ease(13.0,1.0,length(front))))
+        }
+        let r=over(sub(p,origin),cell)
+        if r.x<0.0 || r.y<0.0 || r.z<0.0 || r.x>=limit.x || r.y>=limit.y || r.z>=limit.z {
+            if d>4.0 {break}
+            d+=0.22
+            continue
+        }
+        let step=hop+lo(0.66,0.014*d)
+        d+=step
+        let idx=(r.x+0.5).to_u64()+nx*(r.z+0.5).to_u64()+plane*(r.y+0.5).to_u64()
+        if (cells[idx]&255)<2 {continue}
+        let da=sky_tex9(cells,nx,plane,vec(r.x,r.z,r.y))
+        let curl=add(scale(p,4.62),wind)
+        let f=noise(curl)+0.52*noise(add(scale(curl,2.24),vec(11.0,3.0,6.0)))
+        let density=da.x+0.18*f
+        if density<0.008 {continue}
+        let alpha=through*(1.0-(-step*3.55*sat(density)*ease(0.0,0.168,da.x)).exp())
+        let l=sat(da.y+0.123*f+0.10*noise(scale(p,1.9)))
+        let silver=sq(l)*(0.97+scatter)
+        let color=mix(vec(0.051,0.053,0.133),vec(0.501,0.354,0.359),ease(0.008,0.66,l))
+        color=add(color,scale(vec(1.21,0.91,0.587),silver))
+        color=add(color,scale(vec(0.048,0.034,0.054),ease(-4.0,3.0,p.z)))
+        color=mix(color,lit,ease(0.0,49.0,d)*0.74)
+        color=add(color,scale(vec(1.0,0.574,0.217),scatter*(0.12+0.58*l)+0.10*sat(f+0.16)*l))
+        total=add(total,scale(color,alpha))
+        depth+=d*alpha
+        through-=alpha
+    }
+    SkyRay9 {color:add(total,scale(horizon,through)),depth:depth+through*98.0}
+}
+fn sky_chase9(v:SkyView9,s:SkyData9,x:f32,y:f32,jitter:f32,actor:V,foreground:bool) -> SkyRay9 {
+    let ray=sky_ray9(v,x,y)
+    let dir=unit(ray)
+    let facing=dot(dir,v.light)
+    let glare=hi(0.0,1.0-facing)
+    let scatter=0.28/(1.0+glare*14.0)+0.91/(1.0+glare*196.0)
+    let start=if foreground {mix(actor,vec(0.57,0.418,0.48),ease(2.0,35.0,v.stop)*0.47)} else {sky_dome9(v,dir,facing)}
+    let stop=if foreground {lo(66.0,v.stop)} else {66.0f32}
+    let out=SkyRay9 {color:start}
+    if v.ocean<1.0 {out=sky_path9(v,ray,scatter,start,stop,jitter,s.banks,false)}
+    if v.ocean>0.0 {
+        let sea=sky_path9(v,ray,scatter,start,stop,jitter,s.ocean,true)
+        out.color=mix(out.color,sea.color,v.ocean)
+        out.depth=mixf(out.depth,sea.depth,v.ocean)
+    }
+    if foreground {out.color=mix(start,out.color,0.84)}
+    out
+}
+
+// A second ray evaluates daylight above the board. The tracked rider
+// position is in stage units. Invert the rolled screen transform, then
+// follow the chase ray out to the rider's distance in metres.
+fn sky_key9(frame:u64,params:[f32],vols:SkyData9) -> f32 {
+    if params.len()<=80 || params[11]<=0.0 || vols.banks.len()==0 {return 1.0}
+    let v=sky_view9(frame,params)
+    if v.ocean>=1.0 {return 0.93}
+    let rider=sub(sky_vector9(params,28),v.aim)
+    let x=0.5+(rider.x*v.c+rider.z*v.s)/v.span
+    let y=0.5+(rider.x*v.s-rider.z*v.c)/(v.span*0.5625)
+    let p=add(add(v.eye,scale(sky_ray9(v,x,y),params[80])),vec(0.0,0.0,0.31))
+    let start=over(sub(p,vec(-20.9425,-4.9425,-12.9425)),0.23)
+    let d=0.14f32
+    let mass=0.0f32
+    while d<19.0 {
+        let step=0.13+0.082*d
+        let r=add(start,scale(v.light,d/0.23))
+        if r.x>=0.0 && r.x<183.0 && r.y>=0.0 && r.y<1191.0 && r.z>=0.0 && r.z<131.0 {
+            mass+=sky_tex9(vols.banks,184,24288,vec(r.x,r.z,r.y)).x*step
+        }
+        d+=step
+    }
+    mixf((-0.73*mass).exp(),0.93,v.ocean)
+}

@@ -1,0 +1,307 @@
+namespace plasma
+
+// Drive the same actions as the native loop without a display or a clock.
+// Locate controls from the live hit regions, and joints from the camera.
+fn edit_fixture4() -> Editor needs {std.sys.Fs} fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    let w=World4 {}
+    let actor=actor4("mannequin","")?
+    world_add4(mut w,move actor)?
+    editor4(move w,"/session.p4")?
+}
+fn edit_redraw4(mut app:Editor) needs {std.tasks.Tasks} {
+    draw_world4(mut app,true)
+    interface4(mut app.pad,app.world,app.ui,app.playing)
+    std.mem.swap(mut app.pixels,mut app.pad.pixels)
+}
+fn edit_control4(app:Editor,id:u32) -> Input fails {std.Malformed} {
+    for hot in app.pad.tools {
+        if hot.id==id {
+            let x=hot.x+hot.w/2
+            let y=hot.y+hot.h/2
+            if hit_pad4(app.pad,x,y)==id {return Input {kind:2,button:1,x,y}}
+        }
+    }
+    fail std.Malformed {at:id.to_u64()}
+}
+fn edit_key4(key:u32,mods:u32) -> Input {Input {kind:4,key,mods}}
+fn edit_joint4(app:Editor,j:u64) -> Input {
+    let p=joint_pos4(app.world.objects[app.world.selected],j,main_cam4(app))
+    Input {kind:2,button:1,x:p.x.round().to_i32(),y:p.y.round().to_i32()}
+}
+fn edit_click4(mut app:Editor,id:u32) needs {std.sys.Fs,std.tasks.Tasks}
+    fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    let click=edit_control4(app,id)?
+    handle4(mut app,click)?
+    handle4(mut app,Input {kind:3,button:1,x:click.x,y:click.y})?
+}
+
+test "editor controls hit the topmost region with half-open edges" {
+    let pad=Pad4 {}
+    hot4(mut pad,2,2,10,6,33)
+    hot4(mut pad,6,3,10,6,34)
+    assert hit_pad4(pad,1,2)==0 && hit_pad4(pad,2,2)==33
+    assert hit_pad4(pad,5,7)==33 && hit_pad4(pad,6,3)==34
+    assert hit_pad4(pad,5,8)==0 && hit_pad4(pad,15,8)==34
+    assert hit_pad4(pad,16,8)==0 && hit_pad4(pad,6,9)==0
+}
+
+test "editor control drags coalesce history and clear redo on a new edit" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        edit_redraw4(mut app)
+        let before=document4(app.world)
+        let press=edit_control4(app,20)?
+        handle4(mut app,press)?
+        for d in [4i32,8i32,15i32] {
+            handle4(mut app,Input {kind:1,x:press.x+d,y:press.y})?
+        }
+        handle4(mut app,Input {kind:7})?
+        let after=document4(app.world)
+        assert before!=after && app.world.objects[0].position.x>0.0
+        assert app.drag==0 && app.prev.len()==1 && app.ui.modified
+        handle4(mut app,edit_key4(122,4))?
+        assert document4(app.world)==before && app.prev.len()==0 && app.next.len()==1
+        handle4(mut app,edit_key4(122,5))?
+        assert document4(app.world)==after && app.next.len()==0
+        handle4(mut app,edit_key4(122,4))?
+        edit_click4(mut app,51)?
+        assert app.next.len()==0 && document4(app.world)!=before
+        handle4(mut app,edit_key4(115,4))?
+        assert !app.ui.modified && document4(open4("/session.p4")?)==document4(app.world)
+    }
+}
+
+test "editor playback keyboard timeline and joint keys share a frame" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        handle4(mut app,edit_key4(0xff09,0))?
+        assert app.ui.mode==1 && app.world.bones
+        handle4(mut app,edit_key4(0xff51,0))?
+        assert app.world.frame==31
+        handle4(mut app,edit_key4(0xff53,0))?
+        assert app.world.frame==0
+        let j=app.world.joint
+        handle4(mut app,edit_key4(107,0))?
+        assert has_key4(app.world.objects[0],j,0)
+        handle4(mut app,edit_key4(32,0))?
+        assert app.playing
+        edit_redraw4(mut app)
+        let track=edit_control4(app,37)?
+        handle4(mut app,track)?
+        assert !app.playing && app.world.frame>=14 && app.world.frame<=17
+        handle4(mut app,Input {kind:1,x:app.width.to_i32(),y:track.y})?
+        assert app.world.frame==31
+        handle4(mut app,Input {kind:1,x:0,y:track.y})?
+        assert app.world.frame==0
+        handle4(mut app,Input {kind:3,button:1})?
+        handle4(mut app,edit_key4(0xff53,0))?
+        let axis=edit_control4(app,28)?
+        handle4(mut app,axis)?
+        handle4(mut app,Input {kind:1,x:axis.x+16,y:axis.y})?
+        handle4(mut app,Input {kind:3,button:1})?
+        assert has_key4(app.world.objects[0],j,1)
+        assert actor_angles4(app.world.objects[0],1)[j].x>0.0
+        assert actor_angles4(app.world.objects[0],0)[j].x==0.0
+        handle4(mut app,edit_key4(107,0))?
+        assert !has_key4(app.world.objects[0],j,1) && has_key4(app.world.objects[0],j,0)
+    }
+}
+
+test "editor joint picks rotate in pose and commit a rest pivot only in bind" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        handle4(mut app,edit_key4(0xff09,0))?
+        edit_redraw4(mut app)
+        let id:u64=12
+        let press=edit_joint4(app,id)
+        let initial=app.world.objects[0].rig.rest[id].origin
+        handle4(mut app,press)?
+        assert app.drag==104 && app.world.joint==id
+        handle4(mut app,Input {kind:1,x:press.x+12,y:press.y+6})?
+        handle4(mut app,Input {kind:3,button:1})?
+        assert length(app.world.objects[0].angles[id])>0.0
+        assert length(sub(app.world.objects[0].rig.rest[id].origin,initial))==0.0
+        edit_click4(mut app,18)?
+        assert app.ui.tool==3 && !app.playing
+        handle4(mut app,edit_key4(107,0))?
+        assert app.world.objects[0].keys.len()==0
+        edit_redraw4(mut app)
+        let pivot=edit_joint4(app,id)
+        handle4(mut app,pivot)?
+        assert app.drag==106 && app.world.joint==id
+        handle4(mut app,Input {kind:1,x:pivot.x+10,y:pivot.y-5})?
+        handle4(mut app,Input {kind:3,button:1})?
+        let after=app.world.objects[0].rig.rest[id].origin
+        assert length(sub(after,initial))>0.01 && app.world.objects[0].custom
+        assert app.world.objects[0].rig.weights.len()==app.world.objects[0].rest.len()
+        handle4(mut app,edit_key4(122,4))?
+        assert length(sub(app.world.objects[0].rig.rest[id].origin,initial))<0.00001
+        assert length(app.world.objects[0].angles[id])>0.0
+        handle4(mut app,edit_key4(121,4))?
+        assert length(sub(app.world.objects[0].rig.rest[id].origin,after))<0.00001
+    }
+}
+
+test "editor IK dragging a hand bends its chain and preserves link lengths" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        handle4(mut app,edit_key4(0xff09,0))?
+        edit_redraw4(mut app)
+        edit_click4(mut app,16)?
+        let tip=edit_joint4(app,13)
+        let base=app.world.objects[0].joints[11].pos
+        let mid=app.world.objects[0].joints[12].pos
+        let end=app.world.objects[0].joints[13].pos
+        handle4(mut app,tip)?
+        assert app.drag==105 && app.world.joint==13
+        handle4(mut app,Input {kind:1,x:tip.x+20,y:tip.y-35})?
+        handle4(mut app,Input {kind:3,button:1})?
+        edit_redraw4(mut app)
+        let p=app.world.objects[0].joints
+        assert length(sub(p[13].pos,end))>0.01
+        assert absf(length(sub(p[13].pos,p[12].pos))-length(sub(end,mid)))<0.0001
+        assert absf(length(sub(p[12].pos,p[11].pos))-length(sub(mid,base)))<0.0001
+        handle4(mut app,edit_key4(107,0))?
+        assert has_key4(app.world.objects[0],11,0) && has_key4(app.world.objects[0],12,0)
+        assert !has_key4(app.world.objects[0],13,0) && app.world.objects[0].keys.len()==2
+        handle4(mut app,edit_key4(107,0))?
+        assert app.world.objects[0].keys.len()==0
+    }
+}
+
+fn edit_rejected4(mut app:Editor,path:str) -> bool needs {std.sys.Fs,std.tasks.Tasks} {
+    app.ui.input=path.clone()
+    try {
+        handle4(mut app,edit_key4(0xff0d,0))?
+        false
+    } catch {
+        std.Malformed {..} => true
+        std.Overflow {} => true
+        std.sys.IoError {..} => true
+    }
+}
+
+test "editor bad imports preserve the scene and allow a corrected mesh and custom rig" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        std.sys.Fs.write("/bad.obj",b"v 0 0 0\nf 1 2 3")?
+        std.sys.Fs.write("/arm.obj",b"v -1 0 0\nv 1 0 0\nv 0 2 0\nf 1 2 3")?
+        std.sys.Fs.write("/wrong.rig4",b"Tip Absent 0 0 0")?
+        std.sys.Fs.write("/arm.rig4",b"Base - 0 0 0\nLift Base 0 0 1\nTip Lift 0 0 2")?
+        let before=document4(app.world)
+        handle4(mut app,edit_key4(111,4))?
+        assert app.ui.prompt==1
+        assert edit_rejected4(mut app,"/missing.obj")
+        assert edit_rejected4(mut app,"/bad.obj")
+        assert document4(app.world)==before && app.ui.prompt==1
+        app.ui.input="/arm.obj"
+        handle4(mut app,edit_key4(0xff0d,0))?
+        assert app.ui.prompt==0 && app.world.selected==1 && app.world.objects.len()==2
+        handle4(mut app,edit_key4(0xff09,0))?
+        edit_redraw4(mut app)
+        edit_click4(mut app,13)?
+        let imported=document4(app.world)
+        assert app.ui.prompt==3 && edit_rejected4(mut app,"/wrong.rig4")
+        assert document4(app.world)==imported
+        app.ui.input="/arm.rig4"
+        handle4(mut app,edit_key4(0xff0d,0))?
+        assert app.ui.prompt==0 && app.ui.mode==1 && app.world.bones
+        assert app.world.objects[1].custom && app.world.objects[1].rig.names[2]=="Tip"
+        handle4(mut app,edit_key4(0xffff,0))?
+        assert app.world.objects.len()==1 && app.world.selected==0
+        handle4(mut app,edit_key4(122,4))?
+        assert app.world.objects.len()==2 && app.world.objects[1].rig.names[2]=="Tip"
+    }
+}
+
+test "editor save as protects existing files and modal keystrokes stay in the prompt" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        std.sys.Fs.write("/taken.p4",b"existing work")?
+        handle4(mut app,edit_key4(115,5))?
+        assert app.ui.prompt==2
+        handle4(mut app,edit_key4(107,1))?
+        handle4(mut app,edit_key4(45,1))?
+        handle4(mut app,edit_key4(32,0))?
+        handle4(mut app,edit_key4(0xff08,0))?
+        assert app.ui.input=="K_" && !app.playing && app.world.objects[0].keys.len()==0
+        app.ui.input="/taken.p4"
+        handle4(mut app,edit_key4(0xff0d,0))?
+        assert app.ui.prompt==2 && read4("/taken.p4",100)?=="existing work"
+        app.ui.input="/session.obj"
+        handle4(mut app,edit_key4(0xff0d,0))?
+        assert app.ui.prompt==2 && !std.sys.Fs.exists("/session.obj")?
+        handle4(mut app,edit_key4(0xff1b,0))?
+        assert app.ui.prompt==0 && app.ui.path=="/session.p4"
+    }
+}
+
+// Pick a visible object pixel outside any overlay without assuming a camera pose.
+fn edit_pick4(app:Editor,object:u32) -> Input fails {std.Malformed} {
+    for i in 0u64..app.ids.len() {
+        if app.ids[i]!=object {continue}
+        let x=(i%app.width).to_i32()
+        let y=(i/app.width).to_i32()
+        if hit_pad4(app.pad,x,y)==0 {return Input {kind:2,button:1,x,y}}
+    }
+    fail std.Malformed {at:object.to_u64()}
+}
+test "editor viewport pick move orbit zoom and resize use live scene coordinates" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        let other=actor4("mannequin","")?
+        add_item4(mut app,move other)?
+        assert app.world.selected==1
+        edit_redraw4(mut app)
+        let obj=edit_pick4(app,1)?
+        let a=app.world.objects[0].position
+        let b=app.world.objects[1].position
+        handle4(mut app,edit_key4(103,0))?
+        handle4(mut app,obj)?
+        assert app.world.selected==0 && app.drag==103
+        handle4(mut app,Input {kind:1,x:obj.x+33,y:obj.y-17})?
+        handle4(mut app,Input {kind:3,button:1})?
+        assert length(sub(app.world.objects[0].position,a))>0.01
+        assert length(sub(app.world.objects[1].position,b))==0.0
+        handle4(mut app,edit_key4(114,0))?
+        let yaw=app.world.yaw
+        let zoom=app.world.zoom
+        handle4(mut app,obj)?
+        handle4(mut app,Input {kind:1,x:obj.x+12,y:obj.y})?
+        handle4(mut app,Input {kind:3,button:1})?
+        assert app.world.yaw!=yaw
+        handle4(mut app,Input {kind:2,button:4,x:obj.x,y:obj.y})?
+        assert app.world.zoom>zoom
+        handle4(mut app,Input {kind:6,x:960,y:660})?
+        assert app.pad.tools.len()==0
+        edit_redraw4(mut app)
+        assert app.pixels.len()==960*660 && app.ids.len()==app.pixels.len()
+        edit_click4(mut app,35)?
+        assert app.world.wire
+    }
+}
+
+test "editor failed history reload keeps the current scene and permits a retry" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=edit_fixture4()?
+        let source="v -1 0 0\nv 1 0 0\nv 0 2 0\nf 1 2 3"
+        std.sys.Fs.write("/prop.obj",std.bytes.of_str(source))?
+        let prop=actor4("obj","/prop.obj")?
+        add_item4(mut app,move prop)?
+        handle4(mut app,edit_key4(0xffff,0))?
+        let state=document4(app.world)
+        let count=app.prev.len()
+        std.sys.Fs.write("/prop.obj",b"broken")?
+        let denied=try {
+            handle4(mut app,edit_key4(122,4))?
+            false
+        } catch {std.Malformed {..} => true
+                 _ => ?}
+        assert denied && app.prev.len()==count && app.next.len()==0
+        assert document4(app.world)==state
+        std.sys.Fs.write("/prop.obj",std.bytes.of_str(source))?
+        handle4(mut app,edit_key4(122,4))?
+        assert app.prev.len()+1==count && app.next.len()==1
+        assert app.world.objects.len()==2 && app.world.objects[1].path=="/prop.obj"
+    }
+}

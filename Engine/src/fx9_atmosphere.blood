@@ -1,0 +1,126 @@
+namespace plasma
+
+fn sky_clear9(f:Optics9,p:V,group:[u8]) -> bool {
+    if p.x<0.0 || p.y<0.0 || p.x>=f.w || p.y>=f.h {return false}
+    group[p.y.to_u64()*f.w.to_u64()+p.x.to_u64()]==5
+}
+fn ambient9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],screen:[V],group:[u8],depth:[f32]) {
+    let t=q[0]
+    let d=f.d
+    let seed=Stream {state:174}
+    let gold=ease(2.5,5.0,t)
+    for j in 0u64..300 {
+        let u=seed.rnd()
+        let a=f.clock*(0.66+u.y*0.47)+u.x*112.0
+        let z=seed.next()
+        let radius=sq(sq(z))*(0.8+1.12*seed.next())
+        let x=fract(u.x+0.0096*t+0.019*a.sin()-0.000089*q[1])
+        let y=fract(u.z-0.020*t+0.019*a.cos()+0.00017*q[3])
+        let weight=sq((a*1.89).sin())*(0.17+0.82*gold)*ease(16.0,14.85,t)
+        let p=vec(x*f.w,y*f.h,-100.0+seed.between(-830.0,1520.0))
+        let ink=scale(vec(1.0,0.777,0.299),weight)
+        if j<18 {
+            let r=(3.0+14.0*radius)*d
+            dab9(mut ops,p,r,r,scale(ink,0.062),true)
+        } else {
+            let r=0.49+d*(0.47+radius)
+            dab9(mut ops,p,r,r,scale(ink,0.33+0.33*z),true)
+            if radius>1.38 {dab9(mut ops,p,d*8.0,d*8.0,scale(ink,0.15),true)}
+        }
+    }
+    let sun=ease(3.9,6.8,t)
+    let pan=scale(sub(triplet9(q,1),vec(836.0,0.0,470.0)),0.000139)
+    pan.x+=0.062*bell((t-10.32)/0.46)-0.091*bell((t-11.75)/0.42)+0.12*bell((t-12.70)/0.43)-0.082*bell((t-14.16)/0.57)
+    pan.z+=0.042*bell((t-10.8)/0.59)-0.045*bell((t-12.27)/0.41)+0.067*bell((t-13.40)/0.60)-0.044*bell((t-14.56)/0.44)
+    let flare=vec((0.836-0.028*smooth(9.66,15.75,t)-pan.x*0.29)*f.w,(0.284+0.024*ease(4.55,8.15,t)+0.86*pan.z)*f.h,0.0)
+    if sun>0.0 && sky_clear9(f,flare,group) {
+        let offset=sub(vec(0.5*f.w,0.5*f.h,0.0),flare)
+        let power=0.036*sun+0.032*bell((t-7.8)/0.52)
+        dab9(mut ops,flare,d*411.0,d*7.0,scale(vec(1.0,0.636,0.24),power))
+        for _ in 0u64..7 {
+            let j=seed.between(1.024,2.09)
+            let r=d*seed.between(11.0,89.0)
+            dab9(mut ops,add(flare,scale(offset,j)),r,r,scale(vec(0.31,0.52,1.0),power*seed.next()))
+        }
+    }
+    if t>11.86 && t<12.67 && screen.len()>428970 {
+        let pin=screen[428970]
+        if pin.x>0.0 && pin.x<f.w && pin.y>0.0 && pin.y<f.h &&
+            depth[pin.y.to_u64()*f.w.to_u64()+pin.x.to_u64()]>pin.z-27.0 {
+            star9(mut ops,pin,scale(vec(0.75,0.92,1.32),bell((t-12.28)/0.091)),9.2*d,-0.24)
+        }
+    }
+    if t>14.62 && q[11]==0.0 {
+        let a=bell((t-15.62)/0.119)
+        let end=fx_stage9(f,q,triplet9(q,25))
+        star9(mut ops,end,scale(vec(1.0,0.796,0.32),a*1.54),d*13.0,-0.06)
+        dab9(mut ops,end,d*239.0,d*3.0,scale(vec(1.0,0.73,0.43),a*0.76))
+    }
+}
+fn rush9(mut ops:Vec<Flare9>,f:Optics9,t:f32) {
+    if t<=9.64 || t>=15.61 {return}
+    let speed=0.54*bell((t-10.24)/0.29)+bell((t-12.31)/0.28)+0.48*bell((t-14.81)/0.35)
+    if speed<=0.01 {return}
+    let seed=Stream {state:7721}
+    for _ in 0u64..123 {
+        let z=seed.rnd()
+        let phase=fract(z.x+(0.76+1.43*z.z)*t)
+        let y=if z.y<0.5 {z.y*0.59} else {0.705+0.59*(z.y-0.5)}
+        let slope=vec(-1.0,0.17-0.38*y+0.46*ease(12.28,12.72,t),0.0)
+        let p=vec((1.17-1.34*phase)*f.w,(y+slope.y*(phase-0.5))*f.h,-3350.0)
+        let energy=sq((PI*phase).sin())*speed*z.z*ease(0.24,0.43,absf(y-0.5))
+        let tip=add(p,scale(slope,speed*(22.0+138.0*z.z)*f.d))
+        stroke9(mut ops,p,tip,f.d*(0.6+1.3*z.z),scale(vec(1.0,0.84,0.62),0.33*energy),false)
+    }
+}
+
+// Freeze each grain in world coordinates and project it twice over a
+// 16 ms interval. The trails reverse naturally as the lens overtakes them.
+fn atmospheric_drift9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],track:[f32],power:f32,closing:bool) {
+    let t=f.clock
+    if power<0.0001 || t>=31.78 {return}
+    let old=sample_lens9(track,t-0.016)
+    let white=vec(1.0,0.919,0.765)
+    let lemon=vec(1.0,0.807,0.245)
+    let count=if closing {26u64} else {13u64}
+    let n=if closing {124u64} else {89u64}
+    let start=q[13].floor()-(if closing {13.0} else {2.0})
+    for j in 0u64..count {
+        let row=start+j.to_f32()
+        let hash_id=row.to_i32()+(if closing {11772} else {145937})
+        let seed=Stream {state:hash32(lattice_index(hash_id))}
+        for _ in 0u64..n {
+            let world=if closing {
+                vec(seed.between(-6.0,13.0),row+seed.next(),seed.between(6.0,18.0))
+            } else {
+                vec(seed.between(-8.0,8.0),row+seed.next(),seed.between(-7.0,14.0))
+            }
+            let u=seed.next()
+            let r=seed.next()
+            let p=lens9(f,q,world)
+            if p.z<(if closing {305.0} else {165.0}) || absf(p.x/f.w-0.5)>0.64 || absf(p.y/f.h-0.5)>0.65 {continue}
+            let b=lens9(f,old,world)
+            let size=(sq(p.x-b.x)+sq(p.y-b.y)).sqrt()
+            if size<1.0 || size>f.w*0.29 || b.z<(if closing {300.0} else {140.0}) {continue}
+            let rim=ease(0.12,0.44,(sq(p.x/f.w-0.5)+sq((p.y-0.5*f.h)/f.w)).sqrt())
+            let gain=(0.056+0.488*u*u)*rim*ease(12.0,2.0,p.z/930.0)*power
+            stroke9(mut ops,b,p,f.d*(0.63+1.34*r),scale(mix(white,lemon,u),gain))
+        }
+    }
+    if closing {return}
+    let seed=Stream {state:1181}
+    let focus=lens9(f,q,add(emitter9(q,0,V {}),scale(triplet9(q,19),9.0)))
+    for _ in 0u64..264 {
+        let a=seed.next()*TAU
+        let speed=seed.between(1.8,3.3)
+        let u=fract(seed.next()+speed*(t-15.0))
+        let r=0.13+0.545*sq(u)
+        let dir=vec(a.cos(),a.sin(),0.0)
+        let p=add(focus,scale(dir,r*f.w))
+        p.z=370.0
+        let strength=power*ease(0.212,0.437,r)*(0.12+0.5*q[83])*seed.next()
+        if strength<0.013 {continue}
+        let tip=add(p,scale(dir,f.w*(0.017+0.072*seed.next())*u))
+        stroke9(mut ops,p,tip,f.d*(0.55+1.01*seed.next()),scale(vec(1.0,0.887,0.756),strength))
+    }
+}

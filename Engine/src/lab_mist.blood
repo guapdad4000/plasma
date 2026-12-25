@@ -1,0 +1,116 @@
+namespace plasma
+
+// Prisma lab01 / scene.mjs. Match the generator's double precision all
+// the way through the four coupled shears, then quantize once to V.
+@derive(Copy)
+struct LabStream { state:u32 = 811 }
+fn LabStream.sample(mut s:LabStream) -> f64 {
+    s.state=s.state.wrapping_mul(1664525).wrapping_add(1013904223)
+    s.state.to_f64()/4294967296.0
+}
+
+fn lab_cloud(mist:bool,n:u64,frame:f32) -> Vec<V> {
+    let rng=LabStream {}
+    let points:Vec<V> = Vec.with_capacity(n)
+    let phase=frame.to_f64()/23.0*(if mist {1.55f64} else {2.6f64})
+    for _ in 0u64..n {
+        let h=rng.sample()*2.0-1.0
+        let a=rng.sample()*6.283185307179586
+        let radius=if mist {0.55f64} else {0.766f64}
+        let r=radius*(1.0-0.12*rng.sample().pow(4.0)+0.17*(rng.sample()-0.5)*rng.sample().pow(3.0))
+        let b=(1.0-h*h).sqrt()*r
+        let x=b*a.cos()
+        let y=h*r
+        let z=b*a.sin()
+        for i in 0u32..4u32 {
+            let k=i.to_f64()
+            let f=(if mist {5.6f64} else {3.55f64})+2.24*k
+            let w=(if mist {0.116f64} else {0.158f64})/(1.0+0.83*k)
+            x+=w*(f*y+phase+k).sin()*(f*z-1.3*k).cos()
+            y+=w*(f*z-1.17*phase+k+1.8).sin()*(f*x+1.9*k).cos()
+            z+=w*(f*x+phase*0.84+k).sin()*(f*y+1.17*k).cos()
+        }
+        let s=(phase+0.58*y).sin()
+        let c=(phase+0.58*y).cos()
+        points.push(vec((x*c+z*s).to_f32(),y.to_f32(),(z*c-x*s).to_f32()))
+    }
+    points
+}
+
+// The two light-space maps stay fixed when the camera zooms in.
+const LAB_SPAN:f32=2.24
+const LAB_RES:u64=205
+struct LabLight { z:V,x:V,y:V,depth:Vec<f32> }
+fn lab_light(dir:V) -> LabLight {
+    let z=unit(dir)
+    let x=perp(z)
+    LabLight {z,x,y:cross(z,x),depth:Vec.filled(LAB_RES*LAB_RES,-9.0)}
+}
+fn lab_project(l:LabLight,p:V) -> u64 {
+    let res=LAB_RES.to_f32()
+    let i=lo(res-2.0,hi(1.0,(dot(p,l.x)/LAB_SPAN+0.5)*res)).to_u64()
+    let j=lo(res-2.0,hi(1.0,(dot(p,l.y)/LAB_SPAN+0.5)*res)).to_u64()
+    i+j*LAB_RES
+}
+fn lab_occlude(mut l:LabLight,p:V) {
+    let k=lab_project(l,p)
+    let nearest=hi(l.depth[k],dot(p,l.z))
+    l.depth.items.set(k,nearest)
+}
+fn lab_light_fraction(l:LabLight,p:V) -> f32 {
+    let k=lab_project(l,p)-LAB_RES-1
+    let d=dot(p,l.z)
+    let sum:f32=0.0
+    for j in 0u64..3u64 {
+        for i in 0u64..3u64 {sum+=ease(0.14,0.003,l.depth[k+i+j*LAB_RES]-d)}
+    }
+    sum/9.0
+}
+fn lab_bound(x:f32,w:u64) -> u64 { lo(w.to_f32(),hi(0.0,x)).to_u64() }
+
+// Back-to-front premultiplied splats. Accumulate just one linear
+// channel and apply the optional tint once at output.
+fn lab_mist(name:str,w:u64,ctl:Controls) -> Encoded fails {std.Malformed} {
+    let pts=lab_points(name,ctl)?
+    let count=pts.len()
+    let key=lab_light(turn(vec(-0.9,2.7,-0.3),rad(ctl.light)))
+    let rim=lab_light(turn(vec(2.0,0.9,1.0),rad(ctl.light)))
+    for i in 0u64..count {
+        let p=turn(pts[i],rad(ctl.yaw))
+        pts.items.set(i,p)
+        lab_occlude(mut key,p)
+        lab_occlude(mut rim,p)
+    }
+    pts.sort_unstable_by({a,b=>
+        if a.z<b.z {std.Ordering.Less} else if a.z>b.z {std.Ordering.Greater} else {std.Ordering.Equal}
+    })
+    let buf=Vec.filled(w*w,0.0014f32)
+    let span=LAB_SPAN/ctl.scale
+    let radius=0.00265f32*w.to_f32()/span
+    for p in pts {
+        let x=(0.5+p.x/span)*w.to_f32()
+        let y=(0.5-p.y/span)*w.to_f32()
+        let light=0.004+(0.58*sq(lab_light_fraction(key,p))+0.24*sq(lab_light_fraction(rim,p)))*
+                          (0.18+0.82*ease(-0.58,0.47,p.y))
+        for j in lab_bound(y-radius-1.0,w)..lab_bound(y+radius+1.0,w) {
+            for i in lab_bound(x-radius-1.0,w)..lab_bound(x+radius+1.0,w) {
+                let d=(sq(i.to_f32()+0.5-x)+sq(j.to_f32()+0.5-y)).sqrt()
+                let a=sat(radius+0.5-d)*lo(1.0,2.0*radius)
+                let at_pixel=j*w+i
+                let value=mixf(buf[at_pixel],light*(1.16-0.42*d/(radius+0.5)),a)
+                buf.items.set(at_pixel,value)
+            }
+        }
+    }
+    let data=std.bytes.Bytes.with_capacity(w*w*3+32)
+    data.push_str("P6\n$w $w\n255\n")
+    let mono=ctl.red==ctl.green && ctl.red==ctl.blue
+    for v in buf {
+        if !v.is_finite() {fail std.Malformed {at:1}}
+        let red=print_channel(v*ctl.red)
+        data.push_byte(red)
+        data.push_byte(if mono {red} else {print_channel(v*ctl.green)})
+        data.push_byte(if mono {red} else {print_channel(v*ctl.blue)})
+    }
+    Encoded {data:move data,samples:w*w,finite:true}
+}

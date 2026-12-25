@@ -1,0 +1,99 @@
+namespace plasma
+
+fn pursuit9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],track:[f32],screen:[V],group:[u8]) {
+    let t=f.clock
+    let k=f.d
+    let early=q[11]*smooth(25.94,25.5,t)
+    let late=smooth(25.5,25.94,t)
+    let portrait=smooth(28.25,29.41,t)*smooth(30.91,30.45,t)
+    let fly=smooth(31.23,31.415,t)*smooth(32.31,31.82,t)
+    let gather=bell((t-31.165)/0.16)
+    // The packaged track has the bank angle in degrees, but no steering
+    // channel. Recover a bounded turn weight from the recorded board bank.
+    let turn_rate=sat(absf(q[79])/34.0)
+    let drive=(0.74+0.49*q[83]+0.22*turn_rate)*early
+    let power=late*(0.68+0.34*q[83]+0.32*turn_rate+1.5*fly)*(1.0-0.88*portrait)
+    let gold=vec(1.0,0.483,0.028)
+    let lemon=vec(1.0,0.807,0.245)
+    let honey=vec(1.0,0.85,0.34)
+    if t>25.5 {
+        currents9(mut ops,f,q,track,power,true)
+        let luggage=lens9(f,q,emitter9(q,1,V {}))
+        if airborne9(f,luggage) {
+            let size=lo(0.43*f.w,f.w*0.318/(q[15]*luggage.z/930.0))
+            let pulse=gather+0.42*bell((t-27.88)/0.12)+1.28*fly
+            let back=add(luggage,V {z:460.0})
+            dab9(mut ops,back,size*1.43,size*1.46,scale(gold,late*(0.209+0.26*pulse)),true)
+            dab9(mut ops,back,size*0.81,size*0.92,scale(lemon,late*0.21),true)
+            let glint=bell((t-26.156)/0.085)+bell((t-28.24)/0.103)+bell((t-31.208)/0.089)
+            let edge=lens9(f,q,emitter9(q,1,vec(-0.347,-0.068,0.349)))
+            if airborne9(f,edge) && glint>0.02 {
+                star9(mut ops,edge,scale(lemon,glint),k*(2.4+glint*7.45),0.13)
+            }
+        }
+        let wink=bell((t-29.686)/0.058)
+        if wink>0.008 {
+            let face=brow9(screen)
+            if face.z>0.0 {
+                let p=add(face,scale(vec(0.931,-0.181,0.0),face.z))
+                star9(mut ops,p,scale(vec(0.89,0.974,1.24),wink),k*(1.85+6.6*wink),0.107)
+            }
+        }
+        atmospheric_drift9(mut ops,f,q,track,power,true)
+        finale9(mut ops,f,q,fly,gather)
+    }
+    if t<25.94 {
+        currents9(mut ops,f,q,track,drive,false)
+        if t>15.32 {
+            let glow=fx_stage9(f,q,triplet9(q,7))
+            glow.z+=295.0*q[38]
+            let pulse=bell((t-24.33)/0.166)
+            let size=f.w/q[4]*q[38]*172.0
+            dab9(mut ops,glow,size*1.5,size*1.55,scale(gold,(0.21+0.125*pulse)*early),true)
+            dab9(mut ops,glow,size*0.75,size*0.72,scale(honey,0.17*early),true)
+            let flash=bell((t-18.087)/0.087)+0.78*bell((t-21.42)/0.061)+pulse
+            if flash>0.016 {
+                let edge=lens9(f,q,emitter9(q,1,scale(vec(-139.0,-44.0,139.0),2.41/930.0)))
+                star9(mut ops,edge,scale(honey,flash*1.26),k*(3.6+5.3*flash),-0.18)
+            }
+        }
+        let draft=drive*mixf(0.91,0.47,smooth(23.89,24.79,t))
+        atmospheric_drift9(mut ops,f,q,track,draft,false)
+    }
+    let sun=lens9(f,q,add(triplet9(q,12),scale(unit(vec(0.18,0.954,0.239)),150.0)))
+    if sun.z>0.0 && sky_clear9(f,sun,group) {
+        let glint=bell((t-22.66)/0.22)+0.9*bell((t-24.887)/0.103)
+        let off=sub(vec(0.5*f.w,0.5*f.h,sun.z),sun)
+        let rim=ease(0.0,0.045,lo(lo(sun.x,f.w-sun.x),lo(sun.y,f.h-sun.y))/f.w)
+        dab9(mut ops,sun,k*422.0,k*5.7,scale(honey,rim*(early*(0.11+0.44*glint)+late*0.219)))
+        dab9(mut ops,sun,k*282.0,k*282.0,scale(vec(1.0,0.532,0.171),rim*(early*0.144+late*0.151)))
+        let seed=Stream {state:1181}
+        for _ in 0u64..6 {
+            let j=seed.between(1.12,2.26)
+            let r=seed.between(12.0,66.0)*k
+            dab9(mut ops,add(sun,scale(off,j)),r,r,scale(vec(0.258,0.49,0.95),early*0.039*rim))
+        }
+    }
+}
+
+fn effects9(mut rgb:Vec<V>,depth:[f32],group:[u8],width:u64,height:u64,frame:u64,track:[f32],screen:[V])
+    needs {std.tasks.Tasks} {
+    if frame>=track.len()/84 || width==0 || height==0 {return}
+    let q=track[frame*84..frame*84+84]
+    let f=Optics9 {w:width.to_f32(),h:height.to_f32(),d:width.to_f32()/1920.0,clock:frame.to_f32()/24.0}
+    let ops:Vec<Flare9> = Vec.with_capacity(4096)
+    rush9(mut ops,f,q[0])
+    if q[11]<1.0 {
+        if q[0]>4.7 && q[0]<10.2 {
+            let strength=charge9(mut ops,f,q,screen)
+            aura9(mut rgb,group,width,height,strength)
+        }
+        takeoff9(mut ops,f,q)
+        pretrail9(mut ops,f,q,track,false)
+        pretrail9(mut ops,f,q,track,true)
+        ambient9(mut ops,f,q,screen,group,depth)
+    }
+    if q[11]>0.0 {pursuit9(mut ops,f,q,track,screen,group)}
+    composite9(mut rgb,depth,width,ops)
+    alert9(mut rgb,width,f,screen)
+}

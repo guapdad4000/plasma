@@ -1,0 +1,295 @@
+namespace plasma
+
+// glTF uses Y up and +Z forward. Apply the same basis change to every
+// vertex, bind matrix and animation key so the skinned node can stay at identity.
+fn glb_yup(v:V) -> V { vec(v.x,v.z,-v.y) }
+fn glb_inverse(b:Basis,p:V) -> V { vec(dot(b.x,p),dot(b.y,p),dot(b.z,p)) }
+fn glb_xyz(v:V) -> str {
+    let s="["
+    std.text.push_f32_shortest(mut s,v.x)
+    std.text.push(mut s,",")
+    std.text.push_f32_shortest(mut s,v.y)
+    std.text.push(mut s,",")
+    std.text.push_f32_shortest(mut s,v.z)
+    std.text.push(mut s,"]")
+    s
+}
+struct GlbList { items:str="", count:u64=0 }
+fn glb_item(mut values:GlbList,s:str) -> u64 {
+    let n=values.count
+    if n>0 {std.text.push(mut values.items,",")}
+    std.text.push(mut values.items,s)
+    values.count+=1
+    n
+}
+struct GlbFile {
+    bin:std.bytes.Bytes,
+    views:GlbList=GlbList{}, accessors:GlbList=GlbList{},
+    primitives:GlbList=GlbList{}, materials:GlbList=GlbList{},
+    nodes:GlbList=GlbList{}, samplers:GlbList=GlbList{}, channels:GlbList=GlbList{}
+}
+fn glb_vec(mut buffer:std.bytes.Bytes,v:V) {
+    buffer.push_u32_le(v.x.to_bits())
+    buffer.push_u32_le(v.y.to_bits())
+    buffer.push_u32_le(v.z.to_bits())
+}
+fn glb_view(mut g:GlbFile,start:u64,extra:str) -> u64 {
+    let size=g.bin.len()-start
+    while g.bin.len()%4!=0 {g.bin.push_byte(0)}
+    glb_item(mut g.views,"{\"buffer\":0,\"byteOffset\":$start,\"byteLength\":$size$extra}")
+}
+fn glb_attr(mut g:GlbFile,view:u64,n:u64,kind:str,fmt:u32,offset:u32,extra:str) -> u64 {
+    glb_item(mut g.accessors,"{\"bufferView\":$view,\"byteOffset\":$offset,\"componentType\":$fmt,\"count\":$n,\"type\":\"$kind\"$extra}")
+}
+fn glb_material(mut g:GlbFile,mat:u32) -> u64 {
+    let names:[str;19]=["Umber","Lips","Contours","Braids","Eyes","Amber","Catchlights",
+        "Wool","Pinstripe","Satin","Poplin","Silk tie","Polished calf","Soles","Nickel","Brass","Case","Horn","Tattoo"]
+    let roughness:[str;19]=["0.66","0.48","0.87","0.55","0.31","0.27","0.16","0.81","0.76",
+        "0.48","0.76","0.45","0.27","0.86","0.25","0.32","0.46","0.39","0.8"]
+    let name=names[mat.to_u64()]
+    let rough=roughness[mat.to_u64()]
+    let metal=if mat==MAT_METAL {"0.82"} else if mat==MAT_BRASS {"0.74"} else {"0"}
+    let tex=if mat==MAT_STRIPE {",\"baseColorTexture\":{\"index\":0}"} else {""}
+    let glow=if mat==MAT_GLINT {",\"emissiveFactor\":[0.95,0.86,0.75]"} else {""}
+    glb_item(mut g.materials,"{\"name\":\"$name\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"metallicFactor\":$metal,\"roughnessFactor\":$rough$tex}$glow}")
+}
+fn glb_unorm(x:f32) -> u16 { (65535.0*sat(x)).round().to_u16() }
+fn glb_vertex(mut b:std.bytes.Bytes,v:Vertex,mat:u32,weights:Bind) fails {std.Malformed} {
+    let n=glb_yup(v.n)
+    let gain=if mat==MAT_STRIPE {1.57f32} else if mat==MAT_EYE {1.39f32} else {1.0f32}
+    let c=scale(v.local,gain)
+    glb_vec(mut b,glb_yup(v.p))
+    glb_vec(mut b,if length(n)>0.0001 {unit(n)} else {V{y:1.0}})
+    b.push_u16_le(glb_unorm(c.x))
+    b.push_u16_le(glb_unorm(c.y))
+    b.push_u16_le(glb_unorm(c.z))
+    b.push_u16_le(65535)
+    // Quantize cumulative weights so every four weights sum to exactly 65535.
+    let w:[u16;4]=[0;4]
+    let sum:f32=0.0
+    let prior:u16=0
+    for k in 0u64..4u64 {
+        sum+=weights.weights[k]
+        let now=if k==3 || weights.weights[k+1]<=0.0 {65535u16} else {glb_unorm(sum)}
+        if now<prior {fail std.Malformed{at:k}}
+        w[k]=now-prior
+        let id=if w[k]>0 {weights.ids[k]} else {0u8}
+        if id>=59 {fail std.Malformed{at:k}}
+        b.push_byte(id)
+        prior=now
+    }
+    for value in w {b.push_u16_le(value)}
+    if mat==MAT_STRIPE {
+        b.push_u32_le(v.attr.x.to_bits())
+        b.push_u32_le(v.attr.y.to_bits())
+    }
+}
+
+// Group parts by material. Each pass keeps just one patch of the rest mesh
+// and the current material's index list, avoiding a copy of the whole model.
+fn glb_group(mut g:GlbFile,m:Model,rest:Pose,mat:u32) fails {std.Malformed} {
+    let start=g.bin.len()
+    let count:u32=0
+    let bounds3=box_empty()
+    let ids:Vec<u32> = []
+    let indices:Vec<u32> = []
+    let mesh=mesh_new()
+    for part_info in m.parts {
+        if part_info.mat!=mat {continue}
+        let n=(part_info.nu+1)*(part_info.nv+1)
+        let first=part_info.start
+        if first+n>m.points.len(){fail std.Malformed{at:first}}
+        mesh.points.clear()
+        mesh.faces.clear()
+        indices.clear()
+        for j in first..(first+n) {
+            let v=m.points[j]
+            v.p=skin_point(rest,v.p,m.binds[j])
+            mesh.points.push(v)
+            indices.push(0xffffffff)
+        }
+        let local=part_info
+        local.start=0
+        mesh_surface(mut mesh,[local])
+        for f in mesh.faces {
+            let tri=[f.a,f.b,f.c]
+            for id in tri {
+                let i=id.to_u64()
+                if indices[i]==0xffffffff {
+                    let v=mesh.points[i]
+                    bounds3=box_point(bounds3,glb_yup(v.p))
+                    glb_vertex(mut g.bin,v,mat,m.binds[first+i])?
+                    indices.items.set(i,count)
+                    count+=1
+                }
+                ids.push(indices[i])
+            }
+        }
+    }
+    if count==0 {return}
+    let stride=if mat==MAT_STRIPE {52u32} else {44u32}
+    let view=glb_view(mut g,start,",\"target\":34962,\"byteStride\":$stride")
+    let minpos=glb_xyz(bounds3.lo)
+    let maxpos=glb_xyz(bounds3.hi)
+    let normalized=",\"normalized\":true"
+    let n=count.to_u64()
+    let p=glb_attr(mut g,view,n,"VEC3",5126,0,",\"min\":$minpos,\"max\":$maxpos")
+    let normal_id=glb_attr(mut g,view,n,"VEC3",5126,12,"")
+    let c=glb_attr(mut g,view,n,"VEC4",5123,24,normalized)
+    let joints=glb_attr(mut g,view,n,"VEC4",5121,32,"")
+    let weights=glb_attr(mut g,view,n,"VEC4",5123,36,normalized)
+    let attrs="\"POSITION\":$p,\"NORMAL\":$normal_id,\"COLOR_0\":$c,\"JOINTS_0\":$joints,\"WEIGHTS_0\":$weights"
+    if mat==MAT_STRIPE {
+        let uv=glb_attr(mut g,view,n,"VEC2",5126,44,"")
+        std.text.push(mut attrs,",\"TEXCOORD_0\":$uv")
+    }
+    let index_start=g.bin.len()
+    if count<=65535 {
+        for i in ids {g.bin.push_u16_le(i.to_u16())}
+    } else {
+        for i in ids {g.bin.push_u32_le(i)}
+    }
+    let stream=glb_view(mut g,index_start,",\"target\":34963")
+    let fmt=if count<=65535 {5123u32} else {5125u32}
+    let ix=glb_attr(mut g,stream,ids.len(),"SCALAR",fmt,0,"")
+    let material=glb_material(mut g,mat)
+    let _=glb_item(mut g.primitives,"{\"material\":$material,\"indices\":$ix,\"attributes\":{$attrs}}")
+}
+
+fn glb_name(i:u64) -> str {
+    let bones:[str;23]=["Root","Hips","Spine","Chest","Neck","Head",
+        "Thigh.R","Shin.R","Foot.R","Toe.R","Clavicle.R","UpperArm.R","Forearm.R","Hand.R",
+        "Thigh.L","Shin.L","Foot.L","Toe.L","Clavicle.L","UpperArm.L","Forearm.L","Hand.L","Case"]
+    if i<23 {return bones[i].clone()}
+    let n=(i-23)/3+1
+    let j=(i-23)%3+1
+    "Plait.$n.$j"
+}
+fn glb_rig(mut g:GlbFile,rest:Pose) -> str {
+    let start=g.bin.len()
+    let joints=GlbList{}
+    for i in 0u64..59u64 {
+        let _=glb_item(mut joints,"$i")
+        let bone=rest.joints[i]
+        let delta=if bone.parent==255 {bone.origin} else {sub(bone.origin,bone_at(rest,bone.parent).origin)}
+        let name=glb_name(i)
+        let translation=glb_xyz(glb_yup(delta))
+        let children=GlbList{}
+        for k in 0u64..59u64 {
+            if rest.joints[k].parent==i.to_u32() {
+                let _=glb_item(mut children,"$k")
+            }
+        }
+        let parts=children.items
+        let child_json=if children.count>0 {",\"children\":[$parts]"} else {""}
+        let _=glb_item(mut g.nodes,"{\"name\":\"$name\",\"translation\":$translation$child_json}")
+        let t=glb_yup(neg(bone.origin))
+        let inverse_bind:[f32;16]=[1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, t.x,t.y,t.z,1.0]
+        for f in inverse_bind {g.bin.push_u32_le(f.to_bits())}
+    }
+    let view=glb_view(mut g,start,"")
+    let inv=glb_attr(mut g,view,59,"MAT4",5126,0,"")
+    let list=joints.items
+    "{\"name\":\"Pinstripe\",\"skeleton\":0,\"joints\":[$list],\"inverseBindMatrices\":$inv}"
+}
+fn glb_rotation(mut b:std.bytes.Bytes,parent:Basis,r:Basis) fails {std.Malformed} {
+    // Convert absolute axes to parent-relative glTF quaternions. All joints
+    // of this gait rotate by less than half a turn relative to their parent.
+    let x=glb_yup(glb_inverse(parent,r.x))
+    let y=glb_yup(glb_inverse(parent,r.z))
+    let z=glb_yup(glb_inverse(parent,neg(r.y)))
+    let q=[y.z-z.y,z.x-x.z,x.y-y.x,1.0+x.x+y.y+z.z]
+    let norm=sq(q[0])+sq(q[1])+sq(q[2])+sq(q[3])
+    if !norm.is_finite() || norm<1.0e-10 {fail std.Malformed{at:b.len()}}
+    let length_q=norm.sqrt()
+    for v in q {b.push_u32_le((v/length_q).to_bits())}
+}
+fn glb_track(mut g:GlbFile,start:u64,time:u64,i:u64,path:str,kind:str) {
+    let view=glb_view(mut g,start,"")
+    let output=glb_attr(mut g,view,33,kind,5126,0,"")
+    let sampler=glb_item(mut g.samplers,"{\"input\":$time,\"output\":$output,\"interpolation\":\"LINEAR\"}")
+    let _=glb_item(mut g.channels,"{\"sampler\":$sampler,\"target\":{\"node\":$i,\"path\":\"$path\"}}")
+}
+fn glb_walk(mut g:GlbFile,rest:Pose,anchors:[V]) fails {std.Malformed} {
+    let start=g.bin.len()
+    let poses:Vec<Pose> = Vec.with_capacity(33)
+    for f in 0u64..33u64 {
+        poses.push(walk_pose(anchors,f.to_f32()))
+        g.bin.push_u32_le((f.to_f32()/25.0).to_bits())
+    }
+    let view=glb_view(mut g,start,"")
+    let time=glb_attr(mut g,view,33,"SCALAR",5126,0,",\"min\":[0],\"max\":[1.28]")
+    for i in 1u64..59u64 {
+        let parent=rest.joints[i].parent.to_u64()
+        let rotations=g.bin.len()
+        for pose in poses {
+            glb_rotation(mut g.bin,pose.joints[parent].rotation,pose.joints[i].rotation)?
+        }
+        glb_track(mut g,rotations,time,i,"rotation","VEC4")
+        if i==HIPS.to_u64() {
+            let positions=g.bin.len()
+            for pose in poses {
+                let par=pose.joints[parent]
+                glb_vec(mut g.bin,glb_yup(glb_inverse(par.rotation,sub(pose.joints[i].pos,par.pos))))
+            }
+            glb_track(mut g,positions,time,i,"translation","VEC3")
+        }
+    }
+}
+
+fn glb_pinstripe(mut g:GlbFile) -> str {
+    // One repeat of the original 128 x 2 chalk stripe, RGB PNG.
+    let stripe:[u8;131]=[
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,128,0,0,0,2,8,2,
+        0,0,0,31,36,67,79,0,0,0,74,73,68,65,84,120,156,237,207,177,13,192,64,12,2,64,
+        3,191,255,196,193,78,129,242,202,6,41,62,87,88,72,208,24,51,51,51,221,221,221,182,109,95,
+        143,100,219,169,50,155,151,170,170,170,29,14,4,96,135,141,36,0,73,36,37,173,181,114,67,82,
+        170,204,248,237,3,191,27,229,44,63,1,24,89,97,150,0,0,0,0,73,69,78,68,174,66,96,130]
+    let start=g.bin.len()
+    g.bin.push_bytes(stripe)
+    let view=glb_view(mut g,start,"")
+    ",\"images\":[{\"name\":\"Chalk stripe\",\"mimeType\":\"image/png\",\"bufferView\":$view}],\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}],\"textures\":[{\"source\":0,\"sampler\":0}]"
+}
+
+fn export_glb(m:Model) -> std.bytes.Bytes fails {std.Malformed} {
+    if m.points.len()==0 || m.binds.len()!=m.points.len() || m.points.len()>6000000 {fail std.Malformed{at:0}}
+    let rest=walk_pose(m.anchors,-1.0)
+    let g=GlbFile{bin:std.bytes.Bytes.with_capacity(m.points.len()*64+65536)}
+    let textured=false
+    for mat in 0u32..19u32 {
+        let before=g.materials.count
+        glb_group(mut g,m,rest,mat)?
+        if mat==MAT_STRIPE && g.materials.count>before {textured=true}
+    }
+    if g.materials.count==0 {fail std.Malformed{at:0}}
+    let skin=glb_rig(mut g,rest)
+    let root=glb_item(mut g.nodes,"{\"name\":\"Pinstripe\",\"mesh\":0,\"skin\":0}")
+    glb_walk(mut g,rest,m.anchors)?
+    let texture=if textured {glb_pinstripe(mut g)} else {""}
+    let n=g.bin.len()
+    let nodes=g.nodes.items
+    let primitives=g.primitives.items
+    let channels=g.channels.items
+    let samplers=g.samplers.items
+    let materials=g.materials.items
+    let accessors=g.accessors.items
+    let views=g.views.items
+    let json="{\"asset\":{\"version\":\"2.0\",\"generator\":\"Pinstripe / Plasma (Blood)\"},\"scene\":0,\"scenes\":[{\"name\":\"Pinstripe\",\"nodes\":[0,$root]}],"
+    std.text.push(mut json,"\"nodes\":[$nodes],\"skins\":[$skin],\"meshes\":[{\"name\":\"Pinstripe\",\"primitives\":[$primitives]}],")
+    std.text.push(mut json,"\"animations\":[{\"name\":\"Walk\",\"channels\":[$channels],\"samplers\":[$samplers]}],")
+    std.text.push(mut json,"\"materials\":[$materials]$texture,\"accessors\":[$accessors],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":$n}]}")
+    while json.len()%4!=0 {std.text.push(mut json," ")}
+    let size=28+json.len()+n
+    if size>0xffffffff {fail std.Malformed{at:size}}
+    let data=std.bytes.Bytes.with_capacity(size)
+    data.push_u32_le(0x46546c67)
+    data.push_u32_le(2)
+    data.push_u32_le(size.to_u32())
+    data.push_u32_le(json.len().to_u32())
+    data.push_u32_le(0x4e4f534a)
+    data.push_str(json)
+    data.push_u32_le(n.to_u32())
+    data.push_u32_le(0x004e4942)
+    data.push_bytes(g.bin.view_of())
+    data
+}

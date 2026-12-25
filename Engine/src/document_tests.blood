@@ -1,0 +1,163 @@
+namespace plasma
+
+test "document imported assets convert to Z up, center at ground and invert composed transforms" {
+    provide {std.sys.MemFs} {
+        let source="v 1 2 3\nv 3 2 3\nv 2 6 3\nvn 0 0 1\nf 1//1 2//1 3//1"
+        std.sys.Fs.write("/plane.obj",std.bytes.of_str(source))?
+        let a=actor4("obj","/plane.obj")?
+        assert a.rest.len()==0 && a.rig.rest.len()==0 && absf(a.height-4.0)<0.00001
+        assert length(sub(a.mesh.points[0].p,vec(1.0,-3.0,2.0)))<0.00001
+        assert length(sub(a.mesh.points[0].n,V {y: -1.0}))<0.00001
+        assert length(scene_world4(a,vec(2.0,-3.0,2.0)))<0.00001
+        assert length(sub(scene_world4(a,a.mesh.points[2].p),V {z:1.85}))<0.00001
+        a.position=vec(7.2,1.3,-0.7)
+        a.size=1.7
+        a.rotation=vec(35.0,-27.0,114.0)
+        for v in a.mesh.points {
+            let p=scene_local4(a,scene_world4(a,v.p))
+            assert length(sub(v.p,p))<0.00001
+        }
+        a.rotation=V {z:90.0}
+        assert length(sub(scene_world4(a,V {x:1.0}),add(a.position,V {y:1.7})))<0.00001
+    }
+}
+
+test "document shortest arc crosses frame zero, key edits replace and refresh cached poses" {
+    provide {std.sys.MemFs} {
+        let a=actor4("mannequin","")?
+        assert a.walk && actor_time4(a,10)==10.0
+        a.walk=false
+        assert actor_time4(a,10)<0.0
+        actor_angle4(mut a,5,0,V {x:13.0})
+        assert a.keys.len()==0
+        actor_key4(mut a,12,28,V {z:170.0})
+        actor_key4(mut a,12,4,V {z: -170.0})
+        actor_key4(mut a,13,9,V {y:43.0})
+        let first=actor_angles4(a,0)
+        let seam=actor_angles4(a,32)
+        assert absf(first[12].z-180.0)<0.00001
+        assert length(sub(first[12],seam[12]))==0.0
+        assert first[13].y==43.0 && first[5].x==13.0
+        assert actor_angles4(a,28)[12].z==170.0 && actor_angles4(a,4)[12].z== -170.0
+        actor_refresh4(mut a,4)
+        let prev=a.joints[13].pos
+        actor_angle4(mut a,12,4,V {z:30.0})
+        assert a.keys.len()==3 && has_key4(a,12,4)
+        actor_refresh4(mut a,4)
+        assert length(sub(prev,a.joints[13].pos))>0.1
+        actor_angle4(mut a,12,2,V {z:90.0})
+        assert a.keys.len()==4 && has_key4(a,12,2)
+    }
+}
+
+test "document custom rebind uses rest geometry and clears old animation" {
+    provide {std.sys.MemFs} {
+        let a=actor4("mannequin","")?
+        actor_key4(mut a,5,0,V {x:30.0})
+        actor_refresh4(mut a,7)
+        let before=a.rest.clone()
+        actor_bind4(mut a,"Root - 0 0 0\nPivot Root 0 0 1\nTip Pivot 0 0 1.5")?
+        assert a.custom && !a.walk && a.keys.len()==0 && a.angles.len()==3
+        actor_refresh4(mut a,7)
+        assert a.joints.len()==3 && a.rig.names[1]=="Pivot"
+        for i in 0u64..before.len() {
+            assert length(sub(a.mesh.points[i].p,before[i].p))<0.00001
+        }
+    }
+}
+
+test "document relative OBJ paths with spaces, custom bones, selection and animation round trip" {
+    provide {std.sys.MemFs} {
+        std.sys.Fs.create_dir("/show")?
+        std.sys.Fs.write("/show/my prop.obj",b"v -1 0 0\nv 1 0 0\nv 0 2 0\nf 1 2 3")?
+        let text="PLASMA4 1\nview 0.2 0.55 0.95 13 22 0.8 55 0 1 1\nitem obj\nasset my prop.obj\nbone Base - 0 0 0\nbone Lift Base 0 0 1\nbone Tip Lift 0 0 2\ntransform 2 1 -1 16 45 102 1.3 0.7 0.5 1 1 0\nangle 0 5 20 -5\nkey 1 26 0 17 0\nkey 1 6 0 39 0\nitem triangle\ntransform -2 1 0 0 0 0 0.25 0.61 1 1 0 0\nselect 0 2 31\n"
+        std.sys.Fs.write("/show/scene.p4",std.bytes.of_str(text))?
+        let world=open4("/show/scene.p4")?
+        assert world.objects.len()==2 && world.selected==0 && world.joint==2 && world.frame==31
+        assert !world.grid && world.bones && world.wire && world.pitch==22.0 && world.light==55.0
+        assert world.objects[0].custom && world.objects[0].path=="/show/my prop.obj"
+        assert world.objects[0].rig.names[1]=="Lift" && world.objects[0].keys.len()==2
+        assert !world.objects[1].visible && world.objects[1].size==0.25
+        actor_refresh4(mut world.objects[0],world.frame)
+        let before=document4(world)
+        save4(world,"/show/scene.p4")?
+        let restored=open4("/show/scene.p4")?
+        actor_refresh4(mut restored.objects[0],restored.frame)
+        assert document4(restored)==before
+        for i in 0u64..3u64 {
+            let a=world.objects[0].mesh.points[i].p
+            let b=restored.objects[0].mesh.points[i].p
+            assert length(sub(a,b))<0.00001
+        }
+    }
+}
+
+fn doc_rejected4(text:str) -> bool needs {std.sys.Fs} {
+    try {
+        let _=parse4(text,"/")?
+        false
+    } catch {
+        std.Malformed {..} => true
+        std.Overflow {} => true
+        std.sys.IoError {..} => true
+    }
+}
+test "document rejects bad ordering, missing assets, broken hierarchies and invalid tracks" {
+    provide {std.sys.MemFs} {
+        let start="PLASMA4 1\n"
+        let item="item triangle\n"
+        let tx="transform 0 0 0 0 0 0 1 1 1 1 1 0\n"
+        let scene="$start$item$tx"
+        assert !doc_rejected4(scene)
+        assert doc_rejected4("$item$tx")
+        assert doc_rejected4("$start$tx")
+        assert doc_rejected4("$start$item")
+        assert doc_rejected4("${start}item obj\n$tx")
+        assert doc_rejected4("${start}item obj\nasset missing.obj\n$tx")
+        assert doc_rejected4("$start${item}bone End Missing 0 0 2\n$tx")
+        assert doc_rejected4("$start${item}transform 0 0 0 0 0 0 0 1 1 1 1 0")
+        assert doc_rejected4("$start${item}transform 0 0 0 0 0 0 1 1 1 1 1 1")
+        let custom="$start${item}bone Base - 0 0 0\n$tx"
+        assert !doc_rejected4(custom)
+        for line in ["angle 1 0 0 0","angle 0 NaN 0 0","key 0 32 0 0 0","select 1 0 0","select 0 1 0",
+                     "select 0 0 32","select 0 0 0\nitem triangle","key 0 3 0 1 2\nkey 0 3 2 1 0"] {
+            assert doc_rejected4("$custom$line")
+        }
+    }
+}
+
+test "document auto fitting survives an OBJ round trip, pose change and reload" {
+    provide {std.sys.MemFs} {
+        // Exercise the importer and binding, without baked weights or the
+        // mannequin's procedural source tag.
+        let model=rig4_dummy()
+        for v in mut model.points {
+            v.p=glb_yup(v.p)
+            v.n=glb_yup(v.n)
+        }
+        let obj_text=obj(model)?
+        std.sys.Fs.write("/robot.obj",std.bytes.of_str(obj_text))?
+        let actor=actor4("obj","/robot.obj")?
+        assert actor.angles.len()==0
+        actor_bind4(mut actor,"")?
+        assert actor.walk && actor.source=="auto" && !actor.custom
+        assert actor.angles.len()==22 && actor.rig.weights.len()==actor.mesh.points.len()
+        actor_refresh4(mut actor,0)
+        let before=actor.joints[8].pos
+        actor_refresh4(mut actor,16)
+        let after=actor.joints[8].pos
+        assert length(sub(before,after))>0.2
+        let world=World4 {frame:16}
+        world_add4(mut world,move actor)?
+        save4(world,"/take.p4")?
+        let loaded=open4("/take.p4")?
+        actor_refresh4(mut loaded.objects[0],loaded.frame)
+        assert length(sub(loaded.objects[0].joints[8].pos,after))<0.00001
+        let denied=try {
+            save4(loaded,"/robot.obj")?
+            false
+        } catch {std.Malformed {..} => true
+                 _ => ?}
+        assert denied && read4("/robot.obj",8000000)?==obj_text
+    }
+}

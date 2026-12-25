@@ -1,0 +1,134 @@
+namespace plasma
+
+// Nectar's procedural recipe stays in double precision until mesh ingestion.
+// Filament counts use the areas of the rounded, single precision triangles.
+const NECTAR_TAU:f64 = 6.283185307179586476925286766559
+@derive(Copy)
+struct ND { x:f64, y:f64, z:f64 }
+fn nd(x:f64,y:f64,z:f64) -> ND { ND {x,y,z} }
+fn nd_float(p:ND) -> V { vec(p.x.to_f32(),p.y.to_f32(),p.z.to_f32()) }
+fn nd_add(a:ND,b:ND) -> ND { nd(a.x+b.x,a.y+b.y,a.z+b.z) }
+fn nd_sub(a:ND,b:ND) -> ND { nd(a.x-b.x,a.y-b.y,a.z-b.z) }
+fn nd_mul(a:ND,k:f64) -> ND { nd(a.x*k,a.y*k,a.z*k) }
+fn nd_dot(a:ND,b:ND) -> f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+fn nd_cross(a:ND,b:ND) -> ND { nd(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x) }
+fn nd_unit(a:ND) -> ND {
+    let size=nd_dot(a,a).sqrt()
+    if size==0.0 {a} else {nd_mul(a,1.0/size)}
+}
+fn nd_rx(p:ND,a:f64) -> ND {
+    nd(p.x,p.y*a.cos()-p.z*a.sin(),p.y*a.sin()+p.z*a.cos())
+}
+fn nd_rz(p:ND,a:f64) -> ND {
+    nd(p.x*a.cos()-p.y*a.sin(),p.x*a.sin()+p.y*a.cos(),p.z)
+}
+fn nd_pose(p:ND) -> ND {
+    let x=p.x*0.947+0.044*p.y*p.y+0.036
+    if p.y<0.0 {x-=0.069*p.y*p.y}
+    nd_sub(nd_rz(nd_rx(nd_mul(nd(x,p.y,p.z),0.978),0.148),0.105),nd(0.0,0.021,0.0))
+}
+fn nd_power(x:f64,p:f64) -> f64 { if x<0.0 {-(-x).pow(p)} else {x.pow(p)} }
+
+@derive(Copy)
+struct NectarRandom { state:u32=1924 }
+fn NectarRandom.roll(mut gen:NectarRandom) -> f64 {
+    gen.state=gen.state.wrapping_mul(1664525).wrapping_add(1013904223)
+    gen.state.to_f64()/4294967296.0
+}
+@derive(Copy)
+struct NectarRing { count:u64, radius:f64, y:f64, w:f64, h:f64, d:f64 }
+fn nectar_ring(count:u64,radius:f64,y:f64,w:f64,h:f64,d:f64) -> NectarRing {
+    NectarRing {count,radius,y,w,h,d}
+}
+struct Drupelet {
+    sa:f64, ca:f64, radius:f64, y:f64, w:f64, h:f64, d:f64,
+    bank:f64, lean:f64, seed:f64, power:f64, side:f64, len:f64,
+    swing:f64, hook:f64, reach:f64, style:bool
+}
+
+fn nectar_recipe() -> Vec<Drupelet> {
+    let layers = [
+        nectar_ring(18,0.523,0.683,0.137,0.183,0.219),
+        nectar_ring(16,0.578,0.416,0.164,0.189,0.216),
+        nectar_ring(15,0.546,0.205,0.172,0.167,0.214),
+        nectar_ring(14,0.517,-0.012,0.174,0.180,0.195),
+        nectar_ring(12,0.443,-0.229,0.186,0.176,0.205),
+        nectar_ring(11,0.381,-0.430,0.172,0.161,0.216),
+        nectar_ring(8,0.316,-0.607,0.169,0.166,0.177),
+        nectar_ring(6,0.232,-0.761,0.178,0.168,0.185),
+        nectar_ring(1,0.0,-0.812,0.165,0.129,0.149)
+    ]
+    let cells:Vec<Drupelet> = Vec.with_capacity(101)
+    let gen=NectarRandom {}
+    for j in 0u64..layers.len() {
+        let ring=layers[j]
+        let phase=gen.roll()*0.4+(j%2).to_f64()*0.51+(j%3).to_f64()*0.204+0.29+((j+1)%4).to_f64()*0.061
+        for k in 0u64..ring.count {
+            let a=(k.to_f64()+phase+0.34*(gen.roll()-0.5))*NECTAR_TAU/ring.count.to_f64()
+            let sa=a.sin()
+            let ca=a.cos()
+            let radius=ring.radius+0.063*(gen.roll()-0.5)+0.022*(3.0*a+0.83*j.to_f64()).sin()
+            let y=ring.y
+            if j==0 {
+                y+=0.026*(a-0.61).sin()+0.014*(a-0.83).cos()+0.028*(3.0*a+0.38).sin()-0.024*(2.0*a-0.45).cos()-0.013
+            }
+            let jitter:f64=if j==0 {0.036} else {0.071}
+            y+=jitter*(gen.roll()-0.5)
+            y+=0.021*(3.0*a-0.49*j.to_f64()).sin()
+            if j<2 { y+=0.029*(2.0*a-0.7).sin()*(0.57-0.48*ca) }
+            if j==0 {y-=0.015*ca}
+            let w=ring.w*(0.955+0.174*gen.roll())
+            let h=ring.h*(0.93+0.17*gen.roll())
+            let d=ring.d*(0.93+0.16*gen.roll())
+            let bank=(gen.roll()-0.5)*(if j==0 {0.51} else {0.905})
+            let lean=0.167+0.417*(gen.roll()-0.5)-j.to_f64()*0.062
+            let seed=gen.roll()*NECTAR_TAU
+            let power:f64=if j==0 {0.772} else if j<3 {0.848} else {0.839}
+            power+=0.18*gen.roll()
+            let side=(gen.roll()-0.5)*0.172
+            let len=(0.137+0.125*gen.roll())*(if j==0 {0.895} else if j<5 {1.15} else {0.817})*(0.794+0.292*(3.22*seed).cos())
+            let swing=(0.043+0.028*gen.roll())*(if j<5 {1.0} else {0.85})
+            let hook=0.052*(gen.roll()-0.5)
+            let reach:f64=if j<5 {0.061} else {0.038}
+            let style=gen.roll()<(if j==0 {0.69} else {0.984})
+            cells.push(Drupelet {sa,ca,radius,y,w,h,d,bank,lean,seed,power,side,len,swing,hook,reach,style})
+        }
+    }
+    cells
+}
+fn nectar_local(c:Drupelet,p:ND) -> ND {
+    let q=nd_rx(nd_rz(p,c.bank),-c.lean)
+    nd_pose(nd((c.radius+q.z)*c.sa+q.x*c.ca,c.y+q.y,(c.radius+q.z)*c.ca-q.x*c.sa))
+}
+
+// Sweep a narrow, hooked tube along each surviving style.
+fn nectar_stem(c:Drupelet,t:f64) -> ND {
+    nd(c.side*t*t+0.017*(c.seed+3.0*t).sin()+0.022*t*(1.77*c.seed+3.0*t).sin()+0.0024*(c.seed+7.0*t).sin()*t,
+       -0.045-c.len*t+c.hook*(t*4.1).sin()+0.021*t*(c.seed+4.0*t).sin()+0.003*(7.0*t+c.seed).sin(),
+       c.d*0.841+c.swing*(1.0-(-10.0*t).exp())+c.reach*t+0.011*(4.0*t+c.seed).sin())
+}
+fn nectar_point(c:Drupelet,u:f64,t:f64,style:bool) -> ND {
+    if style {
+        let tangent=nd_unit(nd_sub(nectar_stem(c,t+0.0001),nectar_stem(c,t-0.0001)))
+        let up=nd_unit(nd_cross(nd(1.0,0.0,0.0),tangent))
+        let side=nd_cross(tangent,up)
+        let h=t-0.954
+        let b=(0.00322+0.00087*c.seed.sin())*(1.0-0.37*t)+0.00278*(-970.0*(h*h)).exp()
+        let offset=nd_add(nd_mul(up,u.cos()),nd_mul(side,u.sin()))
+        return nectar_local(c,nd_add(nectar_stem(c,t),nd_mul(offset,b)))
+    }
+    let f=(t-0.5)*(NECTAR_TAU*0.5-0.044)
+    let r=f.cos().pow(c.power)
+    let shift=(2.0*f+c.seed).sin()
+    let y=c.h*nd_power(f.sin(),c.power)
+    if t<=0.002 || t>=0.998 {
+        return nectar_local(c,nd(c.w*r*u.cos()+0.014*shift,y,-c.d*r*u.sin()+0.01*shift))
+    }
+    let skin=1.0+0.023*(3.0*u+c.seed+f).sin()+0.021*(6.0*u-2.0*f+c.seed).cos()+0.009*(9.0*u+2.0*f).sin()
+    let q=r*skin*(1.0+0.016*(u*2.0+c.seed+f*4.0).cos()+0.016*(f*3.0+c.seed+u).sin()*f.cos()*f.cos())
+    let gx=u.cos()+0.17*shift
+    let groove=(-45.0*(gx*gx)).exp()
+    nectar_local(c,nd(c.w*q*nd_power(u.cos(),c.power)+0.014*shift,
+                       y+0.013*(u+c.seed).cos()*f.cos(),
+                       -c.d*q*nd_power(u.sin(),c.power)*(1.0-0.015*groove)+0.01*shift))
+}

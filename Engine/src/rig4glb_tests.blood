@@ -1,0 +1,59 @@
+namespace plasma
+
+test "rig glTF rotation keys stay on one hemisphere through 180 degrees on every axis" {
+    let axes=[V {x:1.0},V {y:1.0},V {z:1.0},unit(vec(-0.7,0.3,0.4))]
+    let parent=rot(17.0,95.0,-123.0)
+    for axis in axes {
+        let q=[0.0f32,0.0f32,0.0f32,1.0f32]
+        for i in 0u64..33u64 {
+            let v=scale(axis,i.to_f32()*11.25)
+            let r=compose(parent,rot(v.x,v.y,v.z))
+            let p=rig4_quaternion(parent,r,q)?
+            assert p[0]*q[0]+p[1]*q[1]+p[2]*q[2]+p[3]*q[3]>0.98
+            assert absf(sq(p[0])+sq(p[1])+sq(p[2])+sq(p[3])-1.0)<0.00001
+            let target=glb_yup(axis)
+            if i==16 && axis.y>=0.0 && axis.x>=0.0 {
+                assert length(sub(vec(p[0],p[1],p[2]),target))<0.00001 && absf(p[3])<0.00001
+            }
+            q=p
+        }
+    }
+}
+
+test "rig glTF exports custom hierarchies beyond Pinstripe, Y-up, with normalized skin" {
+    let m=triangle_mesh()
+    let text="Base - 0 0 0\n"
+    for i in 1u64..79u64 {std.text.push(mut text,"child$i Base 0 0 $i\n")}
+    std.text.push(mut text,"Tip Base -0.8 -0.65 0")
+    let rig=rig4_custom(m,text)?
+    let frames:Vec<Vec<Joint>> = []
+    for i in 0u64..33u64 {
+        let pose=rig4_pose(rig,-1.0,[V {y:i.to_f32()*11.25}])
+        frames.push(move pose)
+    }
+    let data=skin_file6(m,rig,frames,false,V {x:1.0},25,Look6 {})?
+    let d=data.view_of()
+    assert std.bytes.load_u32_le(d,0)==0x46546c67 && std.bytes.load_u32_le(d,4)==2
+    assert std.bytes.load_u32_le(d,8).to_u64()==d.len()
+    let end=20+std.bytes.load_u32_le(d,12).to_u64()
+    let doc=std.json.Doc.parse_bytes(d[20..end])?
+    assert doc.root().is_object()
+    let json=std.text.from_utf8_slice(d[20..end])?
+    assert std.text.contains(json,"\"JOINTS_0\"") && std.text.contains(json,"\"WEIGHTS_0\"")
+    assert std.text.contains(json,"\"node\":79,\"path\":\"rotation\"")
+    assert std.text.contains(json,"\"count\":33") && std.text.contains(json,"\"max\":[1.28]")
+    let start=end+8
+    assert start+std.bytes.load_u32_le(d,end).to_u64()==d.len()
+    assert length(sub(read_vector(d,start),vec(-0.8,0.0,0.65)))<0.00001
+    assert length(sub(read_vector(d,start+12),V {y:1.0}))<0.00001
+    assert std.bytes.load_u16_le(d,start+24)>45000 && std.bytes.load_u16_le(d,start+26)==0
+    for i in 0u64..3u64 {
+        let sum:u32=0
+        for k in 0u64..4u64 {
+            let w=std.bytes.load_u16_le(d,start+44*i+36+2*k)
+            assert d[start+44*i+32+k]<80
+            sum+=w.to_u32()
+        }
+        assert sum==65535
+    }
+}

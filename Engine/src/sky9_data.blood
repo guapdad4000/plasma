@@ -1,0 +1,105 @@
+namespace plasma
+
+// The archive contains linear extinction and key-light visibility, never
+// pictures. X is contiguous in a row. Empty and occupied runs are bounded
+// by the end of that row so corrupt data cannot expand without a limit.
+struct SkyData9 {
+    realm:Vec<u16> = [],banks:Vec<u16> = [],ocean:Vec<u16> = [],
+    near:Vec<f32> = [],far:Vec<f32> = []
+}
+priv fn sky_decode9(b:[u8],mut pos:u64,nx:u64,ny:u64,nz:u64) -> Vec<u16> fails {std.Malformed} {
+    if pos+12>b.len() || std.bytes.load_u32_le(b,pos).to_u64()!=nx ||
+       std.bytes.load_u32_le(b,pos+4).to_u64()!=ny || std.bytes.load_u32_le(b,pos+8).to_u64()!=nz {
+        fail std.Malformed {at:pos}
+    }
+    pos+=12
+    let out=Vec.filled(nx*ny*nz,0u16)
+    for j in 0u64..(ny*nz) {
+        let i=j*nx
+        let end=i+nx
+        while i<end {
+            if pos+2>b.len() {fail std.Malformed {at:pos}}
+            let run=std.bytes.load_u16_le(b,pos)
+            pos+=2
+            let n=(run&32767).to_u64()
+            if n==0 || i+n>end {fail std.Malformed {at:pos}}
+            if run>=32768 {
+                if pos+2*n>b.len() {fail std.Malformed {at:pos}}
+                for k in i..(i+n) {
+                    out.items.set(k,std.bytes.load_u16_le(b,pos))
+                    pos+=2
+                }
+            }
+            i+=n
+        }
+    }
+    out
+}
+// Build conservative intervals per XZ column. The halo accounts for
+// turbulence and the trilinear read radius, even on a deformed ray.
+priv fn sky_envelope9(mut s:SkyData9) {
+    let first=Vec.filled(405*270,4000.0f32)
+    let last=Vec.filled(405*270,-2000.0f32)
+    for z in 0u64..270u64 {
+        for y in 0u64..173u64 {
+            let off=(z*173+y)*405
+            let d=14.0*y.to_f32()-896.5
+            for x in 0u64..405u64 {
+                if (s.realm[off+x]&255)==0 {continue}
+                let j=z*405+x
+                if first[j]>d {first[j]=d-56.0}
+                last[j]=d+56.0
+            }
+        }
+    }
+    for axis9 in 0u64..2u64 {
+        let front=first.clone()
+        let back=last.clone()
+        for j in 0u64..(405u64*270u64) {
+            let step=if axis9==0 {1u64} else {405u64}
+            let maxdim=if axis9==0 {405u64} else {270u64}
+            let start=(j/step)%maxdim
+            let lower=if start>7 {start-7} else {0u64}
+            let upper=if start+8<maxdim {start+8} else {maxdim}
+            for i in lower..upper {
+                let k=j+(i*step)-(start*step)
+                first[j]=lo(first[j],front[k])
+                last[j]=hi(last[j],back[k])
+            }
+        }
+    }
+    s.near=move first
+    s.far=move last
+}
+fn load_sky9(base:str) -> SkyData9 needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    let file=std.sys.Fs.read_regular_bounded(std.path.join(base,"sky.vol"),128000000)?
+    let b=file.view_of()
+    if b.len()<4 || std.bytes.load_u32_le(b,0)!=0x39594b53 {fail std.Malformed {at:0}}
+    let i=4u64
+    let s=SkyData9 {}
+    s.realm=sky_decode9(b,mut i,405,173,270)?
+    s.banks=sky_decode9(b,mut i,184,132,1192)?
+    s.ocean=sky_decode9(b,mut i,122,88,794)?
+    if i!=b.len() {fail std.Malformed {at:i}}
+    sky_envelope9(mut s)
+    s
+}
+
+// The low byte is density. The high byte stores transported sunlight.
+@inline(always)
+fn sky_tap9(cells:[u16],i:u64,t:f32) -> V {
+    let a=cells[i].to_u32()
+    let b=cells[i+1].to_u32()
+    vec(mixf((a&255).to_f32(),(b&255).to_f32(),t),
+        mixf((a>>8).to_f32(),(b>>8).to_f32(),t),0.0)
+}
+@inline(always)
+fn sky_tex9(cells:[u16],nx:u64,plane:u64,r:V) -> V {
+    let i=r.x.to_u64()+r.y.to_u64()*nx+r.z.to_u64()*plane
+    let a=fract(r.x)
+    let b=fract(r.y)
+    let top=mix(sky_tap9(cells,i,a),sky_tap9(cells,i+nx,a),b)
+    let j=i+plane
+    let bottom=mix(sky_tap9(cells,j,a),sky_tap9(cells,j+nx,a),b)
+    scale(mix(top,bottom,fract(r.z)),1.0/255.0)
+}

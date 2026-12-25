@@ -1,0 +1,101 @@
+namespace plasma
+
+test "face8 closes, holds and opens asymmetrically across a deterministic 384 tick loop" {
+    let plain=Expression8 {}
+    assert !expressive8(plain)
+    let f=Expression8 {blink:true,alive:true}
+    assert expressive8(f) && acting8(plain,108).blink==0.0
+    assert acting8(f,92).blink==0.0 && acting8(f,99).blink==0.5
+    assert acting8(f,106).blink==1.0 && acting8(f,111).blink==1.0
+    assert acting8(f,123).blink==0.5 && acting8(f,135).blink==0.0
+    assert acting8(f,60).gaze>0.2 && acting8(f,180).gaze< -0.3
+    for i in 0u64..384u64 {
+        let a=acting8(f,i)
+        let b=acting8(f,i+384)
+        assert a.blink==b.blink && a.gaze==b.gaze && a.smile==b.smile && a.brow==b.brow
+        assert absf(a.smile)<0.15 && absf(a.brow)<0.24 && absf(a.gaze)<0.36
+    }
+}
+
+test "face8 deforms only the face, blinks without walking and resets cleanly at all mesh densities" {
+    for level in 0u64..3u64 {
+        let a=if level==2 {crowd_pin7()} else if level==1 {stage_pin6()} else {pin_actor4()}
+        if level==1 {a.look.head=1.11;shape6(mut a)}
+        a.walk=false
+        sample_actor5(mut a,0)
+        let base=a.mesh.points.clone()
+        assert a.facial.count==0
+        a.face=Expression8 {smile:1.0,brow:0.9,gaze:0.95,blink:true}
+        a.cache= -2
+        sample_actor5(mut a,0)
+        assert a.facial.count==base.len() && a.facial.head==a.look.head
+        assert a.facial.mouth.len()>20 && a.facial.brows.len()>20
+        assert a.facial.eyes.len()>20 && a.facial.lids.len()>20
+        let lift=0.0f32
+        let glance=0.0f32
+        let arch=0.0f32
+        for i in 0u64..base.len() {
+            let v=a.mesh.points[i]
+            assert valid_v(v.p) && valid_v(v.n)
+            let delta=sub(v.p,base[i].p)
+            if a.rig.weights[i].ids[0].to_u32()!=HEAD {
+                assert length(delta)==0.0 && length(sub(v.n,base[i].n))==0.0
+            }
+            let mat=a.rest[i].attr.z.to_u32()
+            if mat==MAT_LIP {lift=hi(lift,delta.z)}
+            if mat==MAT_EYE {glance=hi(glance,delta.x)}
+            if mat==MAT_HAIR && mask_space8(a.rest[i].p,a.look.head).z>0.0 {arch=hi(arch,delta.z)}
+        }
+        assert lift>0.006 && glance>0.005 && arch>0.005
+        let eye=a.facial.eyes[0].id.to_u64()
+        let open=a.mesh.points[eye].p
+        sample_actor5(mut a,108)
+        assert a.mesh.points[eye].p.y-open.y>0.006
+        let closed=0.0f32
+        for r in a.facial.lids {
+            let i=r.id.to_u64()
+            closed=hi(closed,base[i].p.z-a.mesh.points[i].p.z)
+        }
+        assert closed>0.006
+        a.face=Expression8 {}
+        a.cache= -2
+        sample_actor5(mut a,0)
+        for i in 0u64..base.len() {
+            let v=a.mesh.points[i]
+            assert length(sub(v.p,base[i].p))==0.0 && length(sub(v.n,base[i].n))==0.0
+        }
+    }
+}
+
+test "face8 seeks backward while walking with phase offset, actor keys and breathing" {
+    let a=crowd_pin7()
+    a.walk=true
+    a.phase=3
+    a.sway=true
+    actor_key4(mut a,5,6,vec(9.0,-8.0,18.0))
+    a.face=Expression8 {smile: -0.9,brow: -0.6,alive:true,blink:true}
+    let rest=a.rest.clone()
+    sample_actor5(mut a,72)
+    let base=a.mesh.points.clone()
+    sample_actor5(mut a,21)
+    sample_actor5(mut a,456)
+    for i in 0u64..base.len() {
+        assert length(sub(a.mesh.points[i].p,base[i].p))==0.0
+        assert length(sub(a.mesh.points[i].n,base[i].n))==0.0
+        assert length(sub(a.rest[i].p,rest[i].p))==0.0 && length(sub(a.rest[i].n,rest[i].n))==0.0
+    }
+}
+
+test "face8 orbital approximation tracks the sculpt to under 0.05 mm" {
+    let g=socket_grid8()
+    let err=0.0f32
+    for j in 0u64..32u64 {
+        let z=0.008*j.to_f32()-0.116
+        let section=face_section(z)
+        for i in 0u64..80u64 {
+            let x=0.164+0.008*i.to_f32()
+            err=hi(err,absf(socket8(g,x,z)-face_anterior(x,z,section))*0.075)
+        }
+    }
+    assert err<0.00005
+}

@@ -1,0 +1,1211 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// ThreadFit Core Physics Solver (100% Pure Blood + AVX2 8-Wide SIMD)
+// Exact port of Dynamics.h, batches.inl, Project8.inl, Wind.inl, WindBatch.inl,
+// Inertia.inl, and Pressure.inl.
+// =============================================================================
+
+@derive(Copy)
+struct Spring {
+    i: i32 = 0,
+    j: i32 = 0,
+    alpha: f32 = 0.0,
+    scale: f32 = 0.0,
+    w1: f32 = 0.0,
+    w2: f32 = 0.0,
+    rest_l: f32 = 0.0,
+    lambda: f32 = 0.0
+}
+
+@derive(Copy)
+struct ParticleState {
+    delta: V = V {},
+    v: V = V {},
+    prev: V = V {}
+}
+
+// =============================================================================
+// AVX2 8-Wide Disjoint XPBD Batch Schedule (batches.inl)
+// Reorders only disjoint constraints; shared endpoints keep exact predecessor order.
+// =============================================================================
+
+struct EightBatch {
+    i: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    j: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    alpha: simd<f32, 8>,
+    scale: simd<f32, 8>,
+    w1: simd<f32, 8>,
+    w2: simd<f32, 8>,
+    rest_l: simd<f32, 8>,
+    lambda: simd<f32, 8>
+}
+
+@inline(always)
+fn eight_solve(mut b: EightBatch, mut x: [V]) {
+    let pa = t8_gather_v(x, b.i)
+    let pb = t8_gather_v(x, b.j)
+    let d = t8_sub(pb, pa)
+    let r2 = t8_dot(d, d)
+    let len = std.simd.f32x8.sqrt(r2 + splat8(1.0e-18))
+    let step = ((b.rest_l - len) - b.alpha * b.lambda) * b.scale
+    b.lambda = b.lambda + step
+    let v = t8_mul(d, step / len)
+    t8_scatter_v(mut x, b.i, t8_sub(pa, t8_mul(v, b.w1)))
+    t8_scatter_v(mut x, b.j, t8_add(pb, t8_mul(v, b.w2)))
+}
+
+fn eight_set_lengths(mut b: EightBatch, base: [V]) {
+    let ls: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 0u64..8u64 {
+        let diff = v_sub(base[b.j[k].to_u64()], base[b.i[k].to_u64()])
+        ls[k] = sqrtf(v_dot(diff, diff) + 1.0e-18)
+    }
+    b.rest_l = std.simd.f32x8.load_slice(ls, 0)
+}
+
+@derive(Copy)
+struct RunGroup {
+    b: i32 = 0,
+    e: i32 = 0,
+    r: i32 = 0,
+    s: i32 = 0
+}
+
+struct Schedule {
+    blocks: Vec<EightBatch> = [],
+    tail: Vec<Spring> = [],
+    groups: Vec<RunGroup> = []
+}
+
+@derive(Copy)
+priv struct DepNode {
+    to0: i32 = -1,
+    to1: i32 = -1,
+    incoming: i32 = 0,
+    kids: i32 = 0,
+    depth: i32 = 1
+}
+
+priv fn heap_less(graph: [DepNode], a: i32, b: i32) -> bool {
+    let da = graph[a.to_u64()].depth
+    let db = graph[b.to_u64()].depth
+    if da != db { da < db } else { a > b }
+}
+
+priv fn heap_push(mut heap: Vec<i32>, graph: [DepNode], val: i32) {
+    let i = heap.len()
+    heap.push(val)
+    while i > 0 {
+        let p = (i - 1) / 2
+        if heap_less(graph, heap[p], heap[i]) {
+            let tmp = heap[p]
+            heap.items.set(p, heap[i])
+            heap.items.set(i, tmp)
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<i32>, graph: [DepNode]) -> i32 {
+    let top = heap[0]
+    let last = heap.pop() ?? top
+    let n = heap.len()
+    if n > 0 {
+        heap.items.set(0, last)
+        let i = 0u64
+        while true {
+            let l = 2 * i + 1
+            let r = l + 1
+            let best = i
+            if l < n && heap_less(graph, heap[best], heap[l]) { best = l }
+            if r < n && heap_less(graph, heap[best], heap[r]) { best = r }
+            if best == i { break }
+            let tmp = heap[i]
+            heap.items.set(i, heap[best])
+            heap.items.set(best, tmp)
+            i = best
+        }
+    }
+    top
+}
+
+fn schedule_prepare(mut sched: Schedule, n: u64, input: [Spring]) {
+    sched.blocks.clear(); sched.tail.clear(); sched.groups.clear()
+    let m = input.len()
+    if m == 0 { return }
+    let last = Vec.filled(n, -1i32)
+    let graph = Vec.filled(m, DepNode {})
+    for k in 0u64..m {
+        let ki = k.to_i32()
+        let vs: [i32; 2] = [input[k].i, input[k].j]
+        for v in vs {
+            let vu = v.to_u64()
+            let prev_k = last[vu]
+            if prev_k >= 0 && prev_k != ki {
+                let fn_node = graph[prev_k.to_u64()]
+                if fn_node.kids == 0 { fn_node.to0 = ki } else { fn_node.to1 = ki }
+                fn_node.kids += 1
+                graph.items.set(prev_k.to_u64(), fn_node)
+                let cur_node = graph[k]
+                cur_node.incoming += 1
+                graph.items.set(k, cur_node)
+            }
+            last.items.set(vu, ki)
+        }
+    }
+    let open: Vec<i32> = Vec.with_capacity(m)
+    let k = m
+    while k > 0 {
+        k -= 1
+        let u = graph[k]
+        if u.kids >= 1 {
+            let d0 = graph[u.to0.to_u64()].depth + 1
+            if d0 > u.depth { u.depth = d0 }
+        }
+        if u.kids >= 2 {
+            let d1 = graph[u.to1.to_u64()].depth + 1
+            if d1 > u.depth { u.depth = d1 }
+        }
+        graph.items.set(k, u)
+        if u.incoming == 0 { heap_push(mut open, graph, k.to_i32()) }
+    }
+
+    let newly: Vec<i32> = Vec.with_capacity(16)
+    let slice_ids: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    while open.len() > 0 || newly.len() > 0 {
+        let cnt = 0u64
+        while cnt < 8 && open.len() > 0 {
+            slice_ids[cnt] = heap_pop(mut open, graph)
+            cnt += 1
+        }
+        for nk in newly { heap_push(mut open, graph, nk) }
+        newly.clear()
+        while cnt < 8 && open.len() > 0 {
+            slice_ids[cnt] = heap_pop(mut open, graph)
+            cnt += 1
+        }
+        for sidx in 0u64..cnt {
+            let node_k = graph[slice_ids[sidx].to_u64()]
+            if node_k.kids >= 1 {
+                let t0 = node_k.to0.to_u64()
+                let tn = graph[t0]; tn.incoming -= 1; graph.items.set(t0, tn)
+                if tn.incoming == 0 { newly.push(node_k.to0) }
+            }
+            if node_k.kids >= 2 {
+                let t1 = node_k.to1.to_u64()
+                let tn = graph[t1]; tn.incoming -= 1; graph.items.set(t1, tn)
+                if tn.incoming == 0 { newly.push(node_k.to1) }
+            }
+        }
+        if cnt == 8 {
+            let bi: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            let bj: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            let ba: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let bs: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let bw1: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let bw2: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for sidx in 0u64..8u64 {
+                let sp = input[slice_ids[sidx].to_u64()]
+                bi[sidx] = sp.i; bj[sidx] = sp.j
+                ba[sidx] = sp.alpha; bs[sidx] = sp.scale
+                bw1[sidx] = sp.w1; bw2[sidx] = sp.w2
+            }
+            let b_idx = sched.blocks.len().to_i32()
+            sched.blocks.push(EightBatch {
+                i: bi, j: bj,
+                alpha: std.simd.f32x8.load_slice(ba, 0),
+                scale: std.simd.f32x8.load_slice(bs, 0),
+                w1: std.simd.f32x8.load_slice(bw1, 0),
+                w2: std.simd.f32x8.load_slice(bw2, 0),
+                rest_l: splat8(0.0),
+                lambda: splat8(0.0)
+            })
+            let gl = sched.groups.len()
+            if gl > 0 && sched.groups[gl - 1].e > sched.groups[gl - 1].b {
+                let g = sched.groups[gl - 1]; g.e = b_idx + 1; sched.groups.items.set(gl - 1, g)
+            } else {
+                sched.groups.push(RunGroup { b: b_idx, e: b_idx + 1, r: 0, s: 0 })
+            }
+        } else {
+            let r0 = sched.tail.len().to_i32()
+            for sidx in 0u64..cnt { sched.tail.push(input[slice_ids[sidx].to_u64()]) }
+            let r1 = sched.tail.len().to_i32()
+            sched.groups.push(RunGroup { b: 0, e: 0, r: r0, s: r1 })
+        }
+    }
+}
+
+fn schedule_rescale(mut sched: Schedule, factor: f32) {
+    let f8 = splat8(factor)
+    let one = splat8(1.0)
+    for k in 0u64..sched.tail.len() {
+        let e = sched.tail[k]
+        e.alpha *= factor
+        e.scale = 1.0 / (e.alpha + e.w1 + e.w2)
+        sched.tail.items.set(k, e)
+    }
+    for k in 0u64..sched.blocks.len() {
+        let b = sched.blocks[k]
+        b.alpha = b.alpha * f8
+        b.scale = one / (b.alpha + b.w1 + b.w2)
+        sched.blocks.items.set(k, b)
+    }
+}
+
+fn schedule_reset(mut sched: Schedule, base: [V], shape_change: bool) {
+    if shape_change {
+        for k in 0u64..sched.blocks.len() {
+            let b = sched.blocks[k]
+            eight_set_lengths(mut b, base)
+            b.lambda = splat8(0.0)
+            sched.blocks.items.set(k, b)
+        }
+        for k in 0u64..sched.tail.len() {
+            let e = sched.tail[k]
+            let d = v_sub(base[e.j.to_u64()], base[e.i.to_u64()])
+            e.rest_l = sqrtf(v_dot(d, d) + 1.0e-18)
+            e.lambda = 0.0
+            sched.tail.items.set(k, e)
+        }
+    } else {
+        for k in 0u64..sched.blocks.len() {
+            let b = sched.blocks[k]; b.lambda = splat8(0.0); sched.blocks.items.set(k, b)
+        }
+        for k in 0u64..sched.tail.len() {
+            let e = sched.tail[k]; e.lambda = 0.0; sched.tail.items.set(k, e)
+        }
+    }
+}
+
+// =============================================================================
+// Project8 — AVX2 8-Wide Plane Contact, Coulomb Friction, Tether & Floor
+// =============================================================================
+
+struct Project8 {
+    i: [i32; 8],
+    base: Triple8,
+    normal: Triple8,
+    last: Triple8,
+    gap: simd<f32, 8>,
+    mu: simd<f32, 8>,
+    radius: simd<f32, 8>,
+    min_z: simd<f32, 8>
+}
+
+fn project8_new(ids: [i32; 8]) -> Project8 {
+    let z8 = splat8(0.0)
+    Project8 { i: ids, base: t8_zero(), normal: t8_zero(), last: t8_zero(), gap: z8, mu: z8, radius: z8, min_z: z8 }
+}
+
+fn project8_prepare(mut p8: Project8, ref_pts: [V], states: [ParticleState], planes: [Plane], props: [Params]) {
+    let bx: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let by: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let bz: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let nx: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ny: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let nz: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let lx: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ly: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let lz: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let g: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let m: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let r: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for j in 0u64..8u64 {
+        let k = p8.i[j].to_u64()
+        let rv = ref_pts[k]; let pl = planes[k]; let st = states[k]; let pr = props[k]
+        bx[j] = rv.x; by[j] = rv.y; bz[j] = rv.z
+        nx[j] = pl.normal.x; ny[j] = pl.normal.y; nz[j] = pl.normal.z
+        lx[j] = st.prev.x; ly[j] = st.prev.y; lz[j] = st.prev.z
+        g[j] = pl.gap; m[j] = pr.mu; r[j] = pr.radius
+    }
+    p8.base = Triple8 { x: std.simd.f32x8.load_slice(bx, 0), y: std.simd.f32x8.load_slice(by, 0), z: std.simd.f32x8.load_slice(bz, 0) }
+    p8.normal = Triple8 { x: std.simd.f32x8.load_slice(nx, 0), y: std.simd.f32x8.load_slice(ny, 0), z: std.simd.f32x8.load_slice(nz, 0) }
+    p8.last = Triple8 { x: std.simd.f32x8.load_slice(lx, 0), y: std.simd.f32x8.load_slice(ly, 0), z: std.simd.f32x8.load_slice(lz, 0) }
+    p8.gap = std.simd.f32x8.load_slice(g, 0)
+    p8.mu = std.simd.f32x8.load_slice(m, 0)
+    p8.radius = std.simd.f32x8.load_slice(r, 0)
+    p8.min_z = splat8(0.008) - p8.base.z
+}
+
+@inline(always)
+fn project8_apply(p8: Project8, mut x: [V]) {
+    let d = t8_sub(t8_gather_v(x, p8.i), p8.base)
+    let h = t8_dot(d, p8.normal) + p8.gap
+    let zero = splat8(0.0)
+    let contact = h < zero
+    let w = t8_sub(d, t8_mul(p8.normal, h))
+    let slip0 = t8_sub(w, p8.last)
+    let slip = t8_sub(slip0, t8_mul(p8.normal, t8_dot(slip0, p8.normal)))
+    let r = (zero - h) * p8.mu * splat8(0.35)
+    let resolved = t8_sub(w, t8_limit(slip, r))
+    let d1 = t8_select(contact, resolved, d)
+    let d2 = t8_limit(d1, p8.radius)
+    let d3 = Triple8 { x: d2.x, y: d2.y, z: std.simd.f32x8.max(d2.z, p8.min_z) }
+    t8_scatter_v(mut x, p8.i, t8_add(p8.base, d3))
+}
+
+// =============================================================================
+// Multi-Source Spatial Wind & History (Wind.inl + WindBatch.inl)
+// =============================================================================
+
+@derive(Copy)
+struct WindSlot {
+    a: WindSource = WindSource {},
+    b: WindSource = WindSource {},
+    t: f32 = 0.0,
+    fading: bool = false
+}
+
+struct WindStep {
+    count: i32 = 0,
+    uniform: bool = true,
+    spatial: bool = false,
+    root: V = V {},
+    spin: V = V {},
+    pivot: V = V {},
+    s0: WindSlot = WindSlot {},
+    s1: WindSlot = WindSlot {},
+    s2: WindSlot = WindSlot {},
+    s3: WindSlot = WindSlot {}
+}
+
+struct WindState {
+    count: i32 = 0,
+    uniform: bool = true,
+    spatial: bool = false,
+    single: V = V {},
+    root: V = V {},
+    spin: V = V {},
+    pivot: V = V {},
+    s0: WindSource = WindSource {},
+    s1: WindSource = WindSource {},
+    s2: WindSource = WindSource {},
+    s3: WindSource = WindSource {}
+}
+
+struct WindHistory {
+    prev: WindState = WindState {},
+    valid: bool = false,
+    nsub: i32 = 4
+}
+
+fn ws_get(ws: WindState, k: i32) -> WindSource {
+    if k == 0 { ws.s0 } else if k == 1 { ws.s1 } else if k == 2 { ws.s2 } else { ws.s3 }
+}
+
+fn wstep_get(ws: WindStep, k: i32) -> WindSlot {
+    if k == 0 { ws.s0 } else if k == 1 { ws.s1 } else if k == 2 { ws.s2 } else { ws.s3 }
+}
+
+fn wind_state_finish(mut st: WindState) {
+    let active = 0i32
+    let spatial = false
+    let only = v_zero()
+    for j in 0i32..4i32 {
+        let s = ws_get(st, j)
+        if !wind_active(s) { continue }
+        active += 1
+        let has_grad = v_dot(s.gradient, s.gradient) > 1.0e-10
+        if has_grad { spatial = true }
+        let m = if has_grad { 1.0 } else { ramp(s.bias) }
+        only = v_mul(s.velocity, m)
+    }
+    st.count = 0
+    for j in 0i32..4i32 {
+        if wind_active(ws_get(st, j)) { st.count = j + 1 }
+    }
+    let has_spin = v_dot(st.spin, st.spin) > 1.0e-10
+    st.spatial = spatial
+    st.uniform = active <= 1 && !spatial && !has_spin
+    st.single = if active == 1 && !spatial { only } else { v_zero() }
+}
+
+fn wind_state_make(srcs: [WindSource], root: V, spin: V, pivot: V) -> WindState {
+    let n = srcs.len()
+    let st = WindState {
+        root, spin, pivot,
+        s0: if n > 0 { srcs[0] } else { WindSource {} },
+        s1: if n > 1 { srcs[1] } else { WindSource {} },
+        s2: if n > 2 { srcs[2] } else { WindSource {} },
+        s3: if n > 3 { srcs[3] } else { WindSource {} }
+    }
+    wind_state_finish(mut st)
+    st
+}
+
+fn wind_history_prepare(mut h: WindHistory, next: WindState, mut steps_out: Vec<WindStep>) -> bool {
+    let prev = if h.valid { h.prev.clone() } else { next.clone() }
+    h.prev = next.clone()
+    h.valid = true
+    let need_field = !prev.uniform || !next.uniform
+    steps_out.clear()
+    if !need_field { return false }
+    let sub = h.nsub.to_u64()
+    let max_c = if next.count > prev.count { next.count } else { prev.count }
+    for s in 0u64..sub {
+        let u = (s + 1).to_f32() / sub.to_f32()
+        let ws = WindStep {
+            count: max_c,
+            uniform: false,
+            spatial: prev.spatial || next.spatial,
+            root: v_mix(prev.root, next.root, u),
+            spin: v_mix(prev.spin, next.spin, u),
+            pivot: v_mix(prev.pivot, next.pivot, u)
+        }
+        for j in 0i32..max_c {
+            let a = ws_get(prev, j)
+            let b = ws_get(next, j)
+            let fading = v_len2(v_sub(a.gradient, b.gradient)) > 1.0e-10 || fabsf(a.bias - b.bias) > 1.0e-5
+            let slot = if fading {
+                WindSlot { a, b, t: u, fading: true }
+            } else {
+                WindSlot { a: WindSource { velocity: v_mix(a.velocity, b.velocity, u), gradient: b.gradient, bias: b.bias }, b, t: 0.0, fading: false }
+            }
+            if j == 0 { ws.s0 = slot } else if j == 1 { ws.s1 = slot } else if j == 2 { ws.s2 = slot } else { ws.s3 = slot }
+        }
+        steps_out.push(ws)
+    }
+    true
+}
+
+@inline(always)
+fn wind_sample_scalar(p: V, s: WindSource) -> V {
+    let v = sat(v_dot(p, s.gradient) + s.bias)
+    v_mul(s.velocity, v * v * (3.0 - 2.0 * v))
+}
+
+@inline(always)
+fn wind_normal_speed(sn: f32, rel: V, incidence: f32) -> f32 {
+    let k = fabsf(sn)
+    if incidence != 0.0 { k + (sqrtf(v_dot(rel, rel) + 1.0e-18) - k) * incidence } else { k }
+}
+
+@inline(always)
+fn wind_exposure_scalar(air: V, cloth_v: V, normal: V, tangent: f32, lee: f32, incidence: f32, divisor: f32) -> V {
+    let d = v_sub(air, cloth_v)
+    let sn = v_dot(d, normal)
+    let tang = v_sub(d, v_mul(normal, sn))
+    let w = sat(0.5 + 0.5 * v_dot(air, normal) / divisor)
+    let k = wind_normal_speed(sn, d, incidence)
+    let t_norm = sqrtf(v_dot(tang, tang) + 1.0e-18)
+    let f = v_add(v_mul(normal, 1.06 * sn * k), v_mul(tang, tangent * t_norm))
+    v_mul(f, 1.0 + w * (lee - 1.0))
+}
+
+fn wind_eval_scalar(point: V, base_v: V, cloth_v: V, normal: V, tangent: f32, lee: f32, unposed: bool, incidence: f32, f: WindStep) -> V {
+    let vframe0 = v_add(f.root, v_cross(f.spin, v_sub(point, f.pivot)))
+    let vframe = if unposed { vframe0 } else { v_add(vframe0, base_v) }
+    let moving = v_dot(vframe, vframe) > 0.0
+    let streams: [V; 4] = [v_zero(), v_zero(), v_zero(), v_zero()]
+    let keep: [bool; 4] = [false, false, false, false]
+    let speed: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let total = v_zero()
+    let one = v_zero()
+    let energy = 0.0f32
+    let hi_e = 100.0f32
+    let active_n = 0i32
+
+    for j in 0i32..f.count {
+        let sl = wstep_get(f, j)
+        let u0 = wind_sample_scalar(point, sl.a)
+        let u = if sl.fading { v_mix(u0, wind_sample_scalar(point, sl.b), sl.t) } else { u0 }
+        let e = v_dot(u, u)
+        if e > 1.0e-10 {
+            let sp = sqrtf(e)
+            keep[j.to_u64()] = true
+            speed[j.to_u64()] = sp
+            streams[j.to_u64()] = u
+            total = v_add(total, v_mul(u, sp))
+            one = v_add(one, u)
+            energy += e
+            hi_e = hi(hi_e, e)
+            active_n += 1
+        }
+    }
+    let multi = active_n > 1
+    let den = hi(energy, 1.0e-10)
+    let scale = if energy > hi_e { hi_e / den } else { 1.0 }
+    let bulk = if multi { v_mul(total, sqrtf(scale / den)) } else { one }
+    let rel = v_sub(bulk, vframe)
+    let speed0 = if multi { sqrtf(v_dot(bulk, bulk) + 1.0e-18) } else { sqrtf(energy) }
+    let div0 = 0.7 + 0.25 * (if moving { sqrtf(v_dot(rel, rel) + 1.0e-18) } else { speed0 })
+    let flow = wind_exposure_scalar(rel, cloth_v, normal, tangent, lee, incidence, div0)
+    if !multi { return flow }
+    let q_div = if moving { 0.7 + 0.25 * sqrtf(v_dot(vframe, vframe) + 1.0e-18) } else { 0.7 }
+    let quiet = wind_exposure_scalar(v_neg(vframe), cloth_v, normal, tangent, lee, incidence, q_div)
+    let extra = v_zero()
+    for j in 0i32..f.count {
+        if keep[j.to_u64()] {
+            let loc = v_sub(streams[j.to_u64()], vframe)
+            let r_sp = if moving { sqrtf(v_dot(loc, loc) + 1.0e-18) } else { speed[j.to_u64()] }
+            let a = wind_exposure_scalar(loc, cloth_v, normal, tangent, lee, incidence, 0.7 + 0.25 * r_sp)
+            extra = v_add(extra, v_sub(a, quiet))
+        }
+    }
+    v_mix(flow, v_add(quiet, v_mul(extra, scale)), 0.21)
+}
+
+@inline(always)
+priv fn wind_sample_x8(p: Triple8, s: WindSource) -> Triple8 {
+    let v = f8_sat(t8_dot(p, t8_splat(s.gradient)) + splat8(s.bias))
+    let w = v * v * (splat8(3.0) - splat8(2.0) * v)
+    t8_mul(t8_splat(s.velocity), w)
+}
+
+@inline(always)
+priv fn wind_exposure_x8(
+    air: Triple8, cloth: Triple8, normal: Triple8,
+    tangent: simd<f32, 8>, lee: simd<f32, 8>, incidence: f32, divisor: simd<f32, 8>
+) -> Triple8 {
+    let d = t8_sub(air, cloth)
+    let sn = t8_dot(d, normal)
+    let tang = t8_sub(d, t8_mul(normal, sn))
+    let w = f8_sat(splat8(0.5) + splat8(0.5) * t8_dot(air, normal) / divisor)
+    let k0 = f8_abs(sn)
+    let k = if incidence != 0.0 { k0 + (t8_norm(d) - k0) * splat8(incidence) } else { k0 }
+    let f = t8_add(t8_mul(normal, splat8(1.06) * sn * k), t8_mul(tang, tangent * t8_norm(tang)))
+    t8_mul(f, splat8(1.0) + w * (lee - splat8(1.0)))
+}
+
+// AVX2 8-wide wind load evaluation (WindBatch.inl)
+fn fill_wind_simd(
+    mut load: [V], x: [V], states: [ParticleState], rim: [Rim], props: [Params],
+    incidence: f32, f: WindStep
+) {
+    let n = x.len()
+    let a = 0u64
+    let px: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let py: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let pz: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let cx: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let cy: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let cz: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let nx: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ny: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let nz: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let tang: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let lee: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ox: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let oy: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let oz: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    while a < n {
+        for j in 0u64..8u64 {
+            let i = if a + j < n { a + j } else { n - 1 }
+            let r = rim[i]
+            let pt = x[i]
+            let cl = states[i].v
+            let nr = v_mul(v_unit(v_cross(v_sub(x[r.r.to_u64()], x[r.l.to_u64()]), v_sub(x[r.d.to_u64()], x[r.u.to_u64()]))), props[i].cover)
+            px[j] = pt.x; py[j] = pt.y; pz[j] = pt.z
+            cx[j] = cl.x; cy[j] = cl.y; cz[j] = cl.z
+            nx[j] = nr.x; ny[j] = nr.y; nz[j] = nr.z
+            tang[j] = props[i].tangent; lee[j] = props[i].lee
+        }
+        let pt8 = Triple8 { x: std.simd.f32x8.load_slice(px, 0), y: std.simd.f32x8.load_slice(py, 0), z: std.simd.f32x8.load_slice(pz, 0) }
+        let cl8 = Triple8 { x: std.simd.f32x8.load_slice(cx, 0), y: std.simd.f32x8.load_slice(cy, 0), z: std.simd.f32x8.load_slice(cz, 0) }
+        let nr8 = Triple8 { x: std.simd.f32x8.load_slice(nx, 0), y: std.simd.f32x8.load_slice(ny, 0), z: std.simd.f32x8.load_slice(nz, 0) }
+        let tg8 = std.simd.f32x8.load_slice(tang, 0)
+        let le8 = std.simd.f32x8.load_slice(lee, 0)
+
+        let zero8 = splat8(0.0)
+        let tzero = t8_zero()
+        let vframe = t8_add(t8_splat(f.root), t8_cross(t8_splat(f.spin), t8_sub(pt8, t8_splat(f.pivot))))
+        let moving = t8_dot(vframe, vframe) > zero8
+
+        let st0 = tzero; let st1 = tzero; let st2 = tzero; let st3 = tzero
+        let sp0 = zero8; let sp1 = zero8; let sp2 = zero8; let sp3 = zero8
+        let kp0 = zero8 > splat8(1.0); let kp1 = kp0; let kp2 = kp0; let kp3 = kp0
+        let total = tzero; let one = tzero
+        let hi_e = splat8(100.0); let energy = zero8; let cnt8 = zero8
+
+        for sidx in 0i32..f.count {
+            let sl = wstep_get(f, sidx)
+            let u0 = wind_sample_x8(pt8, sl.a)
+            let u1 = if sl.fading { t8_blend(u0, wind_sample_x8(pt8, sl.b), splat8(sl.t)) } else { u0 }
+            let e0 = t8_dot(u1, u1)
+            let kp = e0 > splat8(1.0e-10)
+            let u = t8_select(kp, u1, tzero)
+            let e = std.simd.f32x8.select(kp, e0, zero8)
+            let sp = std.simd.f32x8.sqrt(e)
+            if sidx == 0 { st0 = u; sp0 = sp; kp0 = kp }
+            else if sidx == 1 { st1 = u; sp1 = sp; kp1 = kp }
+            else if sidx == 2 { st2 = u; sp2 = sp; kp2 = kp }
+            else { st3 = u; sp3 = sp; kp3 = kp }
+            total = t8_add(total, t8_mul(u, sp))
+            one = t8_add(one, u)
+            energy = energy + e
+            hi_e = std.simd.f32x8.max(hi_e, e)
+            cnt8 = cnt8 + std.simd.f32x8.select(kp, splat8(1.0), zero8)
+        }
+        let multi = cnt8 > splat8(1.0)
+        let den = std.simd.f32x8.max(energy, splat8(1.0e-10))
+        let scale = std.simd.f32x8.select(energy > hi_e, hi_e / den, splat8(1.0))
+        let bulk = t8_select(multi, t8_mul(total, std.simd.f32x8.sqrt(scale / den)), one)
+        let rel = t8_sub(bulk, vframe)
+        let speed0 = std.simd.f32x8.select(multi, t8_norm(bulk), std.simd.f32x8.sqrt(energy))
+        let div0 = splat8(0.7) + splat8(0.25) * std.simd.f32x8.select(moving, t8_norm(rel), speed0)
+        let flow = wind_exposure_x8(rel, cl8, nr8, tg8, le8, incidence, div0)
+
+        let res = flow
+        if f.count > 1 {
+            let qdiv = std.simd.f32x8.select(moving, splat8(0.7) + splat8(0.25) * t8_norm(vframe), splat8(0.7))
+            let quiet = wind_exposure_x8(t8_sub(tzero, vframe), cl8, nr8, tg8, le8, incidence, qdiv)
+            let extra = tzero
+            for sidx in 0i32..f.count {
+                let ss = if sidx == 0 { st0 } else if sidx == 1 { st1 } else if sidx == 2 { st2 } else { st3 }
+                let ssp = if sidx == 0 { sp0 } else if sidx == 1 { sp1 } else if sidx == 2 { sp2 } else { sp3 }
+                let skp = if sidx == 0 { kp0 } else if sidx == 1 { kp1 } else if sidx == 2 { kp2 } else { kp3 }
+                let loc = t8_sub(ss, vframe)
+                let ramp_s = std.simd.f32x8.select(moving, t8_norm(loc), ssp)
+                let a8 = wind_exposure_x8(loc, cl8, nr8, tg8, le8, incidence, splat8(0.7) + splat8(0.25) * ramp_s)
+                extra = t8_add(extra, t8_select(skp, t8_sub(a8, quiet), tzero))
+            }
+            let blended = t8_blend(flow, t8_add(quiet, t8_mul(extra, scale)), splat8(0.21))
+            res = t8_select(multi, blended, flow)
+        }
+        std.simd.f32x8.store_slice(res.x, mut ox, 0)
+        std.simd.f32x8.store_slice(res.y, mut oy, 0)
+        std.simd.f32x8.store_slice(res.z, mut oz, 0)
+        for j in 0u64..8u64 {
+            if a + j < n { load[a + j] = v3(ox[j], oy[j], oz[j]) }
+        }
+        a += 8
+    }
+}
+
+// =============================================================================
+// Co-Moving Non-Inertial Frame Dynamics (Inertia.inl)
+// =============================================================================
+
+@derive(Copy)
+struct FrameLoad {
+    active: bool = false,
+    linear: V = V {},
+    spin: V = V {},
+    alpha: V = V {},
+    pivot: V = V {},
+    angular_gain: f32 = 0.0,
+    cap_acc: f32 = 360.0
+}
+
+@inline(always)
+fn frame_load_accel(fl: FrameLoad, pos: V, vel: V) -> V {
+    let a = fl.linear
+    if fl.angular_gain > 0.0 {
+        let r = v_sub(pos, fl.pivot)
+        let rot = v_add(v_add(v_cross(fl.alpha, r), v_cross(fl.spin, v_cross(fl.spin, r))), v_mul(v_cross(fl.spin, vel), 2.0))
+        a = v_sub(a, v_mul(rot, fl.angular_gain))
+    }
+    v_cap(a, fl.cap_acc)
+}
+
+@derive(Copy)
+struct FrameMotion {
+    linear_gain: f32 = 1.0,
+    angular_gain: f32 = 1.0,
+    spin: V = V {},
+    pivot: V = V {},
+    last_v: V = V {},
+    last_spin: V = V {},
+    valid: bool = false
+}
+
+fn frame_motion_clear(mut fm: FrameMotion) {
+    fm.spin = v_zero()
+    fm.pivot = v_zero()
+    fm.last_v = v_zero()
+    fm.last_spin = v_zero()
+    fm.valid = false
+}
+
+fn frame_motion_sample(mut fm: FrameMotion, root_v: V, hz: f32) -> FrameLoad {
+    let dt = 1.0 / hz
+    let lin = v_zero()
+    let alp = v_zero()
+    if fm.valid {
+        let prior_v = transport_rodrigues(fm.last_v, v_mul(v_add(fm.last_spin, fm.spin), 0.5), dt)
+        lin = v_mul(v_sub(prior_v, root_v), hz * fm.linear_gain)
+        alp = v_mul(v_sub(fm.spin, fm.last_spin), hz)
+    }
+    fm.last_v = root_v
+    fm.last_spin = fm.spin
+    fm.valid = true
+    let active = v_dot(lin, lin) > 1.0e-10 ||
+        (fm.angular_gain > 0.0 && (v_dot(fm.spin, fm.spin) > 1.0e-10 || v_dot(alp, alp) > 1.0e-10))
+    FrameLoad {
+        active,
+        linear: lin,
+        spin: fm.spin,
+        alpha: alp,
+        pivot: fm.pivot,
+        angular_gain: fm.angular_gain,
+        cap_acc: 6.0 * hz
+    }
+}
+
+// =============================================================================
+// Aerodynamic Pocket Cavity Pressure Solver (Pressure.inl)
+// =============================================================================
+
+@derive(Copy)
+struct Pocket {
+    pressure: f32 = 0.0,
+    height: f32 = 0.0,
+    speed: f32 = 0.0,
+    active: f32 = 0.0
+}
+
+struct PressureSolver {
+    inlets: Vec<Inlet> = [],
+    pockets: Vec<Pocket> = [],
+    enable: f32 = 1.0,
+    vent_scale: f32 = 1.0,
+    normal_scale: f32 = 1.0,
+    edge_scale: f32 = 1.0,
+    avg0: f32 = 0.0,
+    avg1: f32 = 0.0,
+    max_pressure: f32 = 0.0,
+    flux: f32 = 0.0,
+    aperture: f32 = 0.0
+}
+
+fn pressure_init(mut ps: PressureSolver, ports: [Inlet], n_scale: f32, e_scale: f32) {
+    ps.inlets.clear()
+    for p in ports { ps.inlets.push(p) }
+    ps.pockets = Vec.filled(ports.len(), Pocket {})
+    ps.normal_scale = n_scale
+    ps.edge_scale = e_scale
+}
+
+fn pressure_clear(mut ps: PressureSolver) {
+    for k in 0u64..ps.pockets.len() { ps.pockets.items.set(k, Pocket {}) }
+    ps.avg0 = 0.0; ps.avg1 = 0.0; ps.max_pressure = 0.0; ps.flux = 0.0; ps.aperture = 0.0
+}
+
+fn wind_inlet_speed(p: V, air: V, has_field: bool, f: WindStep) -> V {
+    if !has_field { return air }
+    let vframe = v_add(f.root, v_cross(f.spin, v_sub(p, f.pivot)))
+    let total = v_zero(); let one = v_zero()
+    let energy = 0.0f32; let hi_e = 100.0f32; let active = 0i32
+    for j in 0i32..f.count {
+        let sl = wstep_get(f, j)
+        let u0 = wind_sample_scalar(p, sl.a)
+        let u = if sl.fading { v_mix(u0, wind_sample_scalar(p, sl.b), sl.t) } else { u0 }
+        let e = v_dot(u, u)
+        if e > 1.0e-10 {
+            total = v_add(total, v_mul(u, sqrtf(e)))
+            one = v_add(one, u)
+            energy += e; hi_e = hi(hi_e, e); active += 1
+        }
+    }
+    let bulk = if active > 1 {
+        let den = hi(energy, 1.0e-10)
+        let sc = if energy > hi_e { hi_e / den } else { 1.0 }
+        v_mul(total, sqrtf(sc / den))
+    } else { one }
+    v_sub(bulk, vframe)
+}
+
+fn pressure_eval(
+    mut ps: PressureSolver, x: [V], states: [ParticleState], planes: [Plane], props: [Params],
+    air: V, has_field: bool, field: WindStep, h: f32, mut acc: [V]
+) {
+    let count = ps.inlets.len()
+    if count < 2 || ps.enable <= 0.0 { return }
+    let rho_air = 1.225f32
+    let sum0 = 0.0f32; let sum1 = 0.0f32; let max_p = 0.0f32; let ap_sum = 0.0f32; let fl_sum = 0.0f32
+    for r in 0u64..count {
+        let q = ps.inlets[r]
+        let sum_h = 0.0f32; let sum_v = 0.0f32
+        let mid_p = v_zero(); let mid_n = v_zero()
+        let cols = q.columns.to_u64()
+        for k in 0u64..cols {
+            let a = (q.plus + k.to_i32() * q.stride_plus).to_u64()
+            let b = (q.minus + k.to_i32() * q.stride_minus).to_u64()
+            let ga = hi(0.0, v_dot(states[a].delta, planes[a].normal) + planes[a].gap)
+            let gb = hi(0.0, v_dot(states[b].delta, planes[b].normal) + planes[b].gap)
+            sum_h += 0.5 * (ga + gb)
+            sum_v += 0.5 * (v_dot(states[a].v, planes[a].normal) + v_dot(states[b].v, planes[b].normal))
+            if k == 0 {
+                mid_p = v_mul(v_add(x[a], x[b]), 0.5)
+                mid_n = v_unit(v_add(planes[a].normal, planes[b].normal))
+            }
+        }
+        let inv_c = 1.0 / hi(1.0, cols.to_f32())
+        let gap = sum_h * inv_c
+        let v_n = sum_v * inv_c
+        let rel = wind_inlet_speed(mid_p, air, has_field, field)
+        let speed = v_len(rel)
+        let inlet_proj = hi(0.0, -v_dot(rel, mid_n))
+        let q_dyn = 0.5 * rho_air * ps.enable * (inlet_proj * speed * 0.72 + speed * speed * 0.28 * q.porosity)
+        let target_p = q_dyn * q.discharge * q.multiplier * ps.vent_scale
+        let prev_p = ps.pockets[r].pressure
+        let vol_rate = (gap - ps.pockets[r].height) / hi(1.0e-4, h)
+        let dp = (target_p - prev_p - 0.18 * rho_air * v_n * fabsf(v_n) - 0.08 * vol_rate) * clamp(h * 18.0, 0.0, 0.85)
+        let next_p = clamp(prev_p + dp, -12.0, 28.0)
+        ps.pockets.items.set(r, Pocket { pressure: next_p, height: gap, speed, active: if gap > 0.0005 { 1.0 } else { 0.0 } })
+        if r * 2 < count { sum0 += next_p } else { sum1 += next_p }
+        max_p = hi(max_p, fabsf(next_p))
+        ap_sum += gap
+        fl_sum += gap * speed
+
+        for k in 0u64..cols {
+            let edge_w = if k == 0 { ps.edge_scale } else { ps.normal_scale * (1.0 - k.to_f32() / hi(1.0, cols.to_f32())) }
+            let a = (q.plus + k.to_i32() * q.stride_plus).to_u64()
+            let b = (q.minus + k.to_i32() * q.stride_minus).to_u64()
+            let fa = v_mul(planes[a].normal, next_p * edge_w / hi(0.005, props[a].rho))
+            let fb = v_mul(planes[b].normal, next_p * edge_w / hi(0.005, props[b].rho))
+            acc[a] = v_add(acc[a], fa)
+            acc[b] = v_add(acc[b], fb)
+        }
+    }
+    let half = hi(1.0, (count / 2).to_f32())
+    ps.avg0 = sum0 / half
+    ps.avg1 = sum1 / hi(1.0, (count - count / 2).to_f32())
+    ps.max_pressure = max_p
+    ps.aperture = ap_sum / count.to_f32()
+    ps.flux = fl_sum
+}
+
+// =============================================================================
+// Core XPBD System (Exact match to Dynamics.h)
+// =============================================================================
+
+struct System {
+    n: u64 = 0,
+    h: f32 = 0.004166667,
+    drag: f32 = 1.0,
+    incidence: f32 = 0.0,
+    use_simd: bool = true,
+    unposed: bool = false,
+    standing: bool = false,
+    has_cut: bool = false,
+    props: Vec<Params> = [],
+    rim: Vec<Rim> = [],
+    links: Vec<Spring> = [],
+    plan: Schedule = Schedule {},
+    proj8: Vec<Project8> = [],
+    proj_tail: Vec<i32> = [],
+    states: Vec<ParticleState> = [],
+    base: Vec<V> = [],
+    base_v: Vec<V> = [],
+    acc: Vec<V> = [],
+    preloaded: Vec<V> = [],
+    x: Vec<V> = [],
+    wind_batch: Vec<V> = [],
+    contacts: Vec<Plane> = [],
+    cut: Vec<V> = [],
+    pressure: PressureSolver = PressureSolver {}
+}
+
+fn system_new(n: u64, h: f32, edges: [EdgeSpec], props_in: [Params], rim_in: [Rim], use_simd: bool) -> System {
+    let props: Vec<Params> = Vec.with_capacity(n)
+    for p in props_in { props.push(p) }
+    let rim: Vec<Rim> = Vec.with_capacity(n)
+    for r in rim_in { rim.push(r) }
+    let links: Vec<Spring> = Vec.with_capacity(edges.len())
+    let inv_h2 = 1.0 / (h * h)
+    for e in edges {
+        let w1 = props[e.i.to_u64()].invm
+        let w2 = props[e.j.to_u64()].invm
+        if w1 + w2 > 0.0 {
+            let alpha = e.compliance * inv_h2
+            links.push(Spring {
+                i: e.i, j: e.j, alpha,
+                scale: 1.0 / (alpha + w1 + w2),
+                w1, w2, rest_l: 0.0, lambda: 0.0
+            })
+        }
+    }
+    let plan = Schedule {}
+    schedule_prepare(mut plan, n, links)
+
+    let proj8: Vec<Project8> = []
+    let proj_tail: Vec<i32> = []
+    let batch_ids: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let bcnt = 0u64
+    for i in 0u64..n {
+        if props[i].invm > 0.0 {
+            batch_ids[bcnt] = i.to_i32()
+            bcnt += 1
+            if bcnt == 8 {
+                proj8.push(project8_new(batch_ids))
+                bcnt = 0
+            }
+        }
+    }
+    for j in 0u64..bcnt { proj_tail.push(batch_ids[j]) }
+
+    System {
+        n, h, drag: 1.0, incidence: 0.0, use_simd, unposed: false, standing: false, has_cut: false,
+        props, rim, links, plan, proj8, proj_tail,
+        states: Vec.filled(n, ParticleState {}),
+        base: Vec.filled(n, v_zero()),
+        base_v: Vec.filled(n, v_zero()),
+        acc: Vec.filled(n, v_zero()),
+        preloaded: Vec.filled(n, v_zero()),
+        x: Vec.filled(n, v_zero()),
+        wind_batch: Vec.filled(n, v_zero()),
+        contacts: Vec.filled(n, Plane {}),
+        cut: [],
+        pressure: PressureSolver {}
+    }
+}
+
+@inline(always)
+fn system_solve_spring_scalar(mut e: Spring, mut x: [V]) {
+    let a = x[e.i.to_u64()]
+    let b = x[e.j.to_u64()]
+    let d = v_sub(b, a)
+    let len = sqrtf(v_dot(d, d) + 1.0e-18)
+    let dl = (e.rest_l - len - e.alpha * e.lambda) * e.scale
+    e.lambda += dl
+    let v = v_mul(d, dl / len)
+    x[e.i.to_u64()] = v_sub(a, v_mul(v, e.w1))
+    x[e.j.to_u64()] = v_add(b, v_mul(v, e.w2))
+}
+
+@inline(always)
+fn system_project_scalar(sys: System, i: u64, mut x: [V], f: f32) {
+    let r = sys.props[i]
+    if r.invm <= 0.0 { return }
+    let base = sys.base[i]
+    let d = v_sub(x[i], base)
+    let pl = sys.contacts[i]
+    let dn = v_dot(d, pl.normal) + pl.gap
+    if dn < 0.0 {
+        let w = v_sub(d, v_mul(pl.normal, dn))
+        let slip0 = v_sub(w, sys.states[i].prev)
+        let slip = v_sub(slip0, v_mul(pl.normal, v_dot(slip0, pl.normal)))
+        d = v_sub(w, v_cap(slip, -dn * r.mu * f))
+    }
+    d = v_cap(d, r.radius)
+    let min_z = 0.008 - base.z
+    if d.z < min_z { d.z = min_z }
+    x[i] = v_add(base, d)
+}
+
+fn system_rescale_dt(mut sys: System, next_h: f32) {
+    if fabsf(sys.h - next_h) < 1.0e-9 { return }
+    let k = sys.h / next_h
+    let factor = k * k
+    for idx in 0u64..sys.links.len() {
+        let e = sys.links[idx]
+        e.alpha *= factor
+        e.scale = 1.0 / (e.alpha + e.w1 + e.w2)
+        sys.links.items.set(idx, e)
+    }
+    schedule_rescale(mut sys.plan, factor)
+    sys.h = next_h
+}
+
+// Phase 1 of Dynamics.h advance(): prepare + forces + pressure + integrate + project(1.0) + batch reset
+fn system_predict(
+    mut sys: System,
+    a_ctrl: [V], b_ctrl: [V], va: [V], vb: [V], aa: [V], ab: [V],
+    ca: [Plane], cb: [Plane],
+    air: V, imp: V, q: f32, tick: i32, max_acc: f32,
+    motion: FrameLoad, has_field: bool, field: WindStep
+) {
+    let n = sys.n
+    let h = sys.h
+    if sys.unposed && tick == 0 {
+        for i in 0u64..n {
+            sys.base.items.set(i, a_ctrl[i])
+            sys.base_v.items.set(i, v_zero())
+            let pl = sys.contacts[i]
+            pl.normal = v_unit(ca[i].normal)
+            sys.contacts.items.set(i, pl)
+            sys.preloaded.items.set(i, v_unit(v_sub(a_ctrl[sys.rim[i].u.to_u64()], a_ctrl[i])))
+        }
+    }
+    if sys.unposed {
+        for i in 0u64..n {
+            let st = sys.states[i]
+            st.prev = st.delta
+            sys.states.items.set(i, st)
+            sys.x.items.set(i, v_add(sys.base[i], st.delta))
+            let pl = sys.contacts[i]
+            pl.gap = ca[i].gap + (cb[i].gap - ca[i].gap) * q
+            sys.contacts.items.set(i, pl)
+            sys.acc.items.set(i, if sys.props[i].invm > 0.0 { imp } else { v_zero() })
+        }
+    } else {
+        for i in 0u64..n {
+            let b = v_mix(a_ctrl[i], b_ctrl[i], q)
+            sys.base.items.set(i, b)
+            let st = sys.states[i]
+            st.prev = st.delta
+            sys.states.items.set(i, st)
+            sys.x.items.set(i, v_add(b, st.delta))
+            sys.contacts.items.set(i, Plane {
+                normal: v_unit(v_mix(ca[i].normal, cb[i].normal, q)),
+                gap: ca[i].gap + (cb[i].gap - ca[i].gap) * q
+            })
+            let pr = sys.props[i]
+            if pr.invm <= 0.0 {
+                sys.acc.items.set(i, v_zero())
+                continue
+            }
+            sys.base_v.items.set(i, v_mix(va[i], vb[i], q))
+            sys.acc.items.set(i, v_sub(imp, v_mul(v_cap(v_mix(aa[i], ab[i], q), 95.0), pr.mobility)))
+        }
+    }
+
+    let batched_wind = sys.use_simd && sys.unposed && has_field && !field.uniform
+    if batched_wind {
+        fill_wind_simd(mut sys.wind_batch, sys.x, sys.states, sys.rim, sys.props, sys.incidence, field)
+    }
+
+    let static_scale = 0.7 + 0.25 * sqrtf(v_dot(air, air) + 1.0e-18)
+    for i in 0u64..n {
+        let r = sys.props[i]
+        if r.invm <= 0.0 { continue }
+        let rm = sys.rim[i]
+        let st = sys.states[i]
+        let acc_i = sys.acc[i]
+        if motion.active {
+            acc_i = v_add(acc_i, v_mul(frame_load_accel(motion, sys.x[i], v_add(sys.base_v[i], st.v)), r.mobility))
+        }
+        if batched_wind {
+            acc_i = v_add(acc_i, v_cap(v_mul(sys.wind_batch[i], (0.5 * 1.20 * sys.drag * r.air) / r.rho), max_acc))
+        } else {
+            let rl = rm.l.to_u64(); let rr = rm.r.to_u64(); let ru = rm.u.to_u64(); let rd = rm.d.to_u64()
+            let normal = v_mul(v_unit(v_cross(v_sub(sys.x[rr], sys.x[rl]), v_sub(sys.x[rd], sys.x[ru]))), r.cover)
+            if has_field {
+                let pload = wind_eval_scalar(sys.x[i], sys.base_v[i], st.v, normal, r.tangent, r.lee, sys.unposed, sys.incidence, field)
+                acc_i = v_add(acc_i, v_cap(v_mul(pload, (0.5 * 1.20 * sys.drag * r.air) / r.rho), max_acc))
+            } else {
+                let rel_air = v_sub(air, sys.base_v[i])
+                let wind = v_sub(rel_air, st.v)
+                let sn = v_dot(wind, normal)
+                let tang = v_sub(wind, v_mul(normal, sn))
+                let div = if sys.unposed { static_scale } else { 0.7 + 0.25 * sqrtf(v_dot(rel_air, rel_air) + 1.0e-18) }
+                let c = sat(0.5 + 0.5 * v_dot(rel_air, normal) / div)
+                let expose = sys.drag * r.air * (1.0 + c * (r.lee - 1.0))
+                let t_len = sqrtf(v_dot(tang, tang) + 1.0e-18)
+                let force = v_add(v_mul(normal, 1.06 * sn * wind_normal_speed(sn, wind, sys.incidence)), v_mul(tang, r.tangent * t_len))
+                acc_i = v_add(acc_i, v_cap(v_mul(force, (0.5 * 1.20 * expose) / r.rho), max_acc))
+            }
+        }
+        sys.acc.items.set(i, acc_i)
+        if r.preload > 0.0 && rm.u.to_u64() != i {
+            let ru = rm.u.to_u64()
+            let rest_up = if sys.unposed { sys.preloaded[i] } else { v_unit(v_sub(sys.base[ru], sys.base[i])) }
+            let tension = v_mul(v_sub(v_unit(v_sub(sys.x[ru], sys.x[i])), rest_up), 9.81 * r.preload)
+            sys.acc.items.set(i, v_add(sys.acc[i], tension))
+            let ratio = sys.props[ru].invm / hi(0.001, r.invm)
+            sys.acc.items.set(ru, v_sub(sys.acc[ru], v_mul(tension, ratio)))
+        }
+    }
+
+    if sys.pressure.inlets.len() >= 2 {
+        pressure_eval(mut sys.pressure, sys.x, sys.states, sys.contacts, sys.props, air, has_field, field, h, mut sys.acc)
+    }
+
+    // Integrate + initial plane/tether projection
+    for i in 0u64..n {
+        let r = sys.props[i]
+        if r.invm <= 0.0 { continue }
+        let st = sys.states[i]
+        let rm = sys.rim[i]
+        let rl = rm.l.to_u64(); let rr = rm.r.to_u64(); let ru = rm.u.to_u64(); let rd = rm.d.to_u64()
+        let dd = v_sub(
+            v_mul(v_add(v_add(sys.states[rl].delta, sys.states[rr].delta), v_add(sys.states[ru].delta, sys.states[rd].delta)), 0.25),
+            st.delta
+        )
+        let vs = v_sub(
+            v_mul(v_add(v_add(sys.states[rl].v, sys.states[rr].v), v_add(sys.states[ru].v, sys.states[rd].v)), 0.25),
+            st.v
+        )
+        let t = v_add(v_sub(sys.acc[i], v_mul(st.delta, r.k)), v_add(v_mul(dd, 520.0), v_mul(vs, 24.0)))
+        let step_v = v_cap(v_mul(v_add(st.v, v_mul(t, h)), h / (1.0 + r.damping * h)), h * 6.0)
+        sys.x.items.set(i, v_add(sys.x[i], step_v))
+        system_project_scalar(sys, i, mut sys.x, 1.0)
+    }
+
+    let shape_change = tick == 0 || (!sys.has_cut && !sys.standing)
+    if sys.use_simd {
+        if sys.has_cut { schedule_reset(mut sys.plan, sys.cut, shape_change) }
+        else { schedule_reset(mut sys.plan, sys.base, shape_change) }
+        for k in 0u64..sys.proj8.len() {
+            let p8 = sys.proj8[k]
+            project8_prepare(mut p8, sys.base, sys.states, sys.contacts, sys.props)
+            sys.proj8.items.set(k, p8)
+        }
+    } else {
+        for k in 0u64..sys.links.len() {
+            let e = sys.links[k]
+            let pa = if sys.has_cut { sys.cut[e.i.to_u64()] } else { sys.base[e.i.to_u64()] }
+            let pb = if sys.has_cut { sys.cut[e.j.to_u64()] } else { sys.base[e.j.to_u64()] }
+            let d = v_sub(pb, pa)
+            e.rest_l = sqrtf(v_dot(d, d) + 1.0e-18)
+            e.lambda = 0.0
+            sys.links.items.set(k, e)
+        }
+    }
+}
+
+fn system_solve_pass(mut sys: System, forward: bool) {
+    if sys.use_simd {
+        let gcount = sys.plan.groups.len()
+        for idx in 0u64..gcount {
+            let g = sys.plan.groups[if forward { idx } else { gcount - 1 - idx }]
+            if forward {
+                let j = g.b
+                while j < g.e {
+                    let b = sys.plan.blocks[j.to_u64()]
+                    eight_solve(mut b, mut sys.x)
+                    sys.plan.blocks.items.set(j.to_u64(), b)
+                    j += 1
+                }
+            } else {
+                let j = g.e
+                while j > g.b {
+                    j -= 1
+                    let b = sys.plan.blocks[j.to_u64()]
+                    eight_solve(mut b, mut sys.x)
+                    sys.plan.blocks.items.set(j.to_u64(), b)
+                }
+            }
+            let r = g.r
+            while r < g.s {
+                let e = sys.plan.tail[r.to_u64()]
+                system_solve_spring_scalar(mut e, mut sys.x)
+                sys.plan.tail.items.set(r.to_u64(), e)
+                r += 1
+            }
+        }
+        for k in 0u64..sys.proj8.len() {
+            project8_apply(sys.proj8[k], mut sys.x)
+        }
+        for tid in sys.proj_tail {
+            system_project_scalar(sys, tid.to_u64(), mut sys.x, 0.35)
+        }
+    } else {
+        let m = sys.links.len()
+        for k in 0u64..m {
+            let idx = if forward { k } else { m - 1 - k }
+            let e = sys.links[idx]
+            system_solve_spring_scalar(mut e, mut sys.x)
+            sys.links.items.set(idx, e)
+        }
+        for i in 0u64..sys.n {
+            system_project_scalar(sys, i, mut sys.x, 0.35)
+        }
+    }
+}
+
+fn system_commit(mut sys: System) {
+    let inv_h = 1.0 / sys.h
+    for i in 0u64..sys.n {
+        if sys.props[i].invm <= 0.0 { continue }
+        let st = sys.states[i]
+        st.delta = v_sub(sys.x[i], sys.base[i])
+        st.v = v_cap(v_mul(v_sub(st.delta, st.prev), inv_h), 6.0)
+        sys.states.items.set(i, st)
+    }
+}

@@ -1,0 +1,99 @@
+namespace plasma
+
+// Frame numbers in the document refer to authoring frames. Rendering uses
+// the same 384-tick loop for camera, light, geometry and secondary effects.
+@derive(Copy)
+struct ShotKey6 {at:u64,center:V,yaw:f32,pitch:f32,zoom:f32,light:f32}
+struct Director6 {water:bool=false,particles:bool=false,keys:Vec<ShotKey6> = []}
+
+fn capture6(w:World4) -> ShotKey6 {
+    ShotKey6 {at:w.frame%32,center:w.center,yaw:w.yaw,pitch:w.pitch,zoom:w.zoom,light:w.light}
+}
+fn restore6(mut w:World4,k:ShotKey6) {
+    w.center=k.center
+    w.yaw=k.yaw
+    w.pitch=k.pitch
+    w.zoom=k.zoom
+    w.light=k.light
+}
+fn has_shot6(d:Director6,frame:u64) -> bool {
+    for k in d.keys {if k.at==frame {return true}}
+    false
+}
+fn set_shot6(mut w:World4) {
+    let next=capture6(w)
+    for k in mut w.director.keys {
+        if k.at==next.at {k=next;return}
+    }
+    w.director.keys.push(next)
+}
+fn cut_shot6(mut w:World4) {
+    for i in 0u64..w.director.keys.len() {
+        let k=w.director.keys[i]
+        if k.at==w.frame {
+            let _=w.director.keys.remove(i) ?? k
+            return
+        }
+    }
+}
+// Find neighbors on a circle, independent of the order in which the editor
+// recorded the keys. Returning exact keys avoids 360-degree wrap surprises.
+fn apply_shot6(mut w:World4,tick:u64) {
+    if w.director.keys.len()==0 {return}
+    let t=tick%384
+    let prev=w.director.keys[0]
+    let next=prev
+    let before=385u64
+    let after=385u64
+    for k in w.director.keys {
+        let delta=(t+384-k.at*12)%384
+        if delta<before {prev=k;before=delta}
+        if 384-delta<after {next=k;after=384-delta}
+    }
+    if before==0 || prev.at==next.at {restore6(mut w,prev);return}
+    let u=ease(0.0,(before+after).to_f32(),before.to_f32())
+    // Interpolate center in projected coordinates. A zoom toward an off-axis
+    // point keeps that target on a straight path across the frame.
+    w.zoom=within4(mixf(prev.zoom,next.zoom,u),0.05,80.0)
+    w.center=limit4(mix(prev.center,next.center,sat(u*next.zoom/w.zoom)))
+    w.pitch=mixf(prev.pitch,next.pitch,u)
+    w.yaw=turn4(prev.yaw+arc4(prev.yaw,next.yaw)*u)
+    w.light=turn4(prev.light+arc4(prev.light,next.light)*u)
+}
+
+fn director_text6(d:Director6) -> str {
+    let out=""
+    if d.water || d.particles {
+        let water=flag4(d.water)
+        let particles=flag4(d.particles)
+        std.text.push(mut out,"effects $water $particles\n")
+    }
+    for k in d.keys {
+        let at=k.at
+        let c=triple4(k.center)
+        let v=triple4(vec(k.yaw,k.pitch,k.zoom))
+        let l=fmt4(k.light)
+        std.text.push(mut out,"shot $at $c $v $l\n")
+    }
+    out
+}
+fn director_read6(mut d:Director6,words:[str]) fails {std.Malformed,std.Overflow} {
+    if words.len()==3 && words[0]=="effects" && !d.water && !d.particles {
+        let water=docflag4(words[1])?
+        let particles=docflag4(words[2])?
+        // A document without any effects omits this record.
+        if !water && !particles {fail std.Malformed {at:1}}
+        d.water=water
+        d.particles=particles
+        return
+    }
+    if words.len()!=9 || words[0]!="shot" {fail std.Malformed {at:0}}
+    let at=whole(words[1],0,31)?
+    if has_shot6(d,at) {fail std.Malformed {at:1}}
+    let center=docvec4(words,2,-10000.0,10000.0)?
+    let yaw=within(words[5],-36000.0,36000.0)?
+    let pitch=within(words[6],-89.0,89.0)?
+    let zoom=within(words[7],0.05,80.0)?
+    let light=within(words[8],-36000.0,36000.0)?
+    d.keys.push(ShotKey6 {at,center,yaw,pitch,zoom,light})
+}

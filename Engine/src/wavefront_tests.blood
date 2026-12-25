@@ -1,0 +1,76 @@
+namespace plasma
+
+fn wf_refused(d: [u8]) -> bool {
+    try {
+        let m = wavefront_mesh(d)?
+        m.faces.len() == 0
+    } catch {
+        std.Malformed { .. } => true
+        std.Overflow {} => true
+    }
+}
+
+test "OBJ regular file with comments and metadata never reads its material library" {
+    provide { std.sys.MemFs } {
+        let body = "mtllib absent.mtl\r\no test\r\ns off\r\nv -.5 0 0\r\nv 1. 0 0\r\nv 0 +1e0 0\r\nusemtl absent\r\n f\t-3  -2 -1 # face"
+        std.sys.Fs.write("/a.obj",std.bytes.of_str(body))?
+        let m = load_wavefront("/a.obj")?
+        assert m.points.len() == 3 && m.faces.len() == 1 && m.nodes.len() == 0
+        assert m.points[0].local.x == -0.5 && m.points[2].local.y == 1.0
+        assert m.faces[0].kind == SOLID && length(m.points[0].n) == 0.0
+        assert build(mut m)
+        let ray = Ray { o:vec(0.1,0.1,2.0), d:V { z:-1.0 } }
+        let h = trace(m,ray,VISIBLE,1.0e15,false)
+        assert h.id >= 0 && sample(m,h).n.z > 0.99999
+    }
+}
+
+test "OBJ resolves relative position, UV and normal indices and splits hard seams" {
+    let m = wavefront_mesh(b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 .5\nvn 0 0 3\nvn 0 1 0\nf 1//1 2//1 3//1\nf -4/-1/-1 -2/-1/-1 -1/-1/-1")?
+    assert m.faces.len() == 2 && m.points.len() == 6
+    assert m.points[0].n.z == 1.0 && m.points[3].n.y == 1.0
+    assert length(sub(m.points[0].p,m.points[3].p)) == 0.0
+    let flat = wavefront_mesh(b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 1\nf 1/1 2/1 3/1 4/1")?
+    assert flat.faces.len() == 2 && flat.points.len() == 4
+    assert flat.faces[0].a == 0 && flat.faces[1].b == 2 && flat.faces[1].c == 3
+    let mixed = wavefront_mesh(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 1 0 0\nf 1//1 2 3")?
+    assert length(mixed.points[0].n) == 0.0
+}
+
+test "OBJ triangulates a convex clockwise face and restores exported geometry" {
+    let m = wavefront_mesh(b"v 100 100 100\nv 0 0 1\nv 0 1 1\nv 1 2 1\nv 2 1 1\nv 2 0 1\nf 2 3 4 5 6")?
+    assert m.faces.len() == 3 && m.points.len() == 5
+    assert build(mut m)
+    assert geometric_normal(m,Hit { id:0 }).z < -0.99
+    let exported = obj(knot_mesh())?
+    let restored = wavefront_mesh(std.bytes.of_str(exported))?
+    assert restored.points.len() == 12288 && restored.faces.len() == 24576
+    assert absf(length(restored.points[100].n)-1.0) < 0.00001
+}
+
+test "OBJ rejects invalid numbers and references, empty and malformed records" {
+    assert wf_refused(b"")
+    assert wf_refused(b"v 1 2 3\n")
+    let initial = "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+    for bad in ["f 0 2 3","f 1 2 4","f 1 2 -4","f 1 2","f 1 2 2","f 1 2 /3",
+                "f 1 2 3/","f 1 2 3//","f 1 2 3/1","f 1 2 3//1","f 1 2 3/1/1",
+                "f 1 2 3///1","f 1 2 3.0","f 1 2 9223372036854775808",
+                "f 1 2 -9223372036854775808","f 1 2 999999999999999999999999",
+                "v nan 0 1\nf 1 2 3","v 1 1 -inf\nf 1 2 3","v 1 1 1e900\nf 1 2 3",
+                "v 1 1 -1000001\nf 1 2 3","v 1 1\nf 1 2 3","vn 0 0 0\nf 1 2 3",
+                "vt 1 2 3 4\nf 1 2 3","vt nan\nf 1 2 3"] {
+        assert wf_refused(std.bytes.of_str("$initial$bad"))
+    }
+}
+
+test "OBJ rejects crossed, concave, degenerate or excessive polygons and oversized lines" {
+    assert wf_refused(b"v 0 0 0\nv 1 1 0\nv 0 1 0\nv 1 0 0\nf 1 2 3 4")
+    assert wf_refused(b"v 0 0 0\nv 1 0 0\nv 0.2 0.2 0\nv 0 1 0\nf 1 2 3 4")
+    assert wf_refused(b"v 0 0 0\nv 1 1 1\nv 2 2 2\nf 1 2 3")
+    let polygon = "v 0 0 0\nf"
+    for _i in 0u64..65 { std.text.push(mut polygon," 1") }
+    assert wf_refused(std.bytes.of_str(polygon))
+    let long = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n#"
+    for _i in 0u64..WF_LINE { std.text.push(mut long,"x") }
+    assert wf_refused(std.bytes.of_str(long))
+}

@@ -1,0 +1,116 @@
+namespace plasma
+
+// Fit a Z-up biped to the silhouette. Outer arm samples determine whether
+// the source is in an A pose or T pose. Feet and head are excluded from
+// the wrist estimate so shoes and hair cannot masquerade as hands.
+fn rig4_auto(m:Mesh) -> Rig4 fails {std.Malformed} {
+    let box=rig4_bounds(m)?
+    let dims=sub(box.hi,box.lo)
+    let h=dims.z
+    if !(h>0.0001 && dims.x>h*0.045 && dims.x<2.2*h && dims.y<1.7*h) {fail std.Malformed {at:0}}
+    let center=scale(add(box.lo,box.hi),0.5)
+    center.z=box.lo.z
+    let torso=box_empty()
+    for v in m.points {
+        let p=over(sub(v.p,center),h)
+        if p.z>0.55 && p.z<0.78 && absf(p.x)<0.11 {torso=box_point(torso,v.p)}
+    }
+    if torso.lo.y<=torso.hi.y {center.y=0.5*(torso.lo.y+torso.hi.y)}
+    let rig=rig4_empty()
+    let ref_pose=walk_pose([V {};36],-1.0)
+    let p:[V;22]=[V {};22]
+    p[1]=V {z:0.517}
+    p[2]=V {z:0.58}
+    p[3]=V {z:0.707}
+    p[4]=V {z:0.845}
+    p[5]=vec(0.0,-0.014,0.902)
+    for side in 0u64..2u64 {
+        let s=2.0f32*side.to_f32()-1.0
+        let id=6+side*8
+        let reach:f32=0.0
+        let foot=box_empty()
+        for v in m.points {
+            let q=over(sub(v.p,center),h)
+            if q.z>0.327 && q.z<0.93 {reach=hi(reach,s*q.x)}
+            if q.z<=0.095 && s*q.x>0.0 {foot=box_point(foot,q)}
+        }
+        let x=if foot.hi.x>=foot.lo.x {
+            s*lo(0.16,hi(0.039,s*(foot.lo.x+foot.hi.x)*0.5))
+        } else {s*0.077}
+        p[id]=vec(s*0.054,0.0,0.517)
+        p[id+1]=vec((x+s*0.054)*0.5,-0.013,0.286)
+        p[id+2]=vec(x,0.0,0.057)
+        p[id+3]=vec(x+s*0.007,-0.078,0.025)
+        p[id+4]=V {z:0.806}
+        let shoulder=vec(s*lo(0.108,reach*0.62),0.0,0.811)
+        p[id+5]=shoulder
+        let distal=box_empty()
+        for v in m.points {
+            let q=over(sub(v.p,center),h)
+            if q.z>0.327 && q.z<0.93 && s*q.x>reach-0.025 {distal=box_point(distal,q)}
+        }
+        let end_z=if distal.hi.z>=distal.lo.z {0.5*(distal.lo.z+distal.hi.z)} else {0.51}
+        let along=hi(0.05,reach-s*shoulder.x-0.031)
+        let dz=if reach>0.32 {end_z-shoulder.z} else {lo(-0.25,end_z-shoulder.z)}
+        let axis_v=unit(vec(s*along,0.0,dz))
+        let len=if reach>0.32 {lo(0.52,hi(0.205,length(vec(along,0.0,dz))-0.026))} else {0.322}
+        p[id+6]=add(add(shoulder,scale(axis_v,len*0.51)),V {y:0.012})
+        p[id+7]=add(add(shoulder,scale(axis_v,len)),V {y: -0.007})
+    }
+    for i in 0u64..22u64 {
+        rig4_add(mut rig,glb_name(i),ref_pose.joints[i].parent,add(center,scale(p[i],h)))
+    }
+    rig4_rebind(mut rig,m)?
+    rig
+}
+
+fn rig4_shell(mut m:Model,a:V,b:V,r:f32,c:V) {
+    let span=sub(b,a)
+    let frame=rig4_aim(V {z:1.0},span)
+    ball(mut m,MAT_METAL,bind(0),scale(add(a,b),0.5),vec(r,r,0.5*length(span)+0.011),c,frame)
+}
+// A second character generated independently of Pinstripe. Intentionally
+// discard the primitive bindings so every influence is inferred from shape.
+fn rig4_dummy() -> Mesh {
+    let m=Model {points:[],binds:[],parts:[],anchors:[V {};36]}
+    let pearl=srgb(0xdce6f2)
+    let graphite=srgb(0x1a2133)
+    let teal=srgb(0x098fa2)
+    let sun=srgb(0xff8734)
+    let b=bind(0)
+    let axes=Basis {}
+    ball(mut m,MAT_METAL,b,V {z:1.04},vec(0.135,0.103,0.234),graphite,axes)
+    ball(mut m,MAT_METAL,b,V {z:0.91},vec(0.183,0.123,0.128),teal,axes)
+    ball(mut m,MAT_METAL,b,V {z:1.29},vec(0.223,0.141,0.249),pearl,axes)
+    ball(mut m,MAT_METAL,b,vec(0.0,-0.135,1.325),vec(0.061,0.016,0.061),graphite,axes)
+    ball(mut m,MAT_GLINT,b,vec(0.0,-0.15,1.325),vec(0.035,0.014,0.035),sun,axes)
+    ball(mut m,MAT_METAL,b,V {z:1.50},vec(0.076,0.076,0.12),graphite,axes)
+    ball(mut m,MAT_METAL,b,V {z:1.66},vec(0.153,0.137,0.163),pearl,axes)
+    ball(mut m,MAT_METAL,b,vec(0.0,-0.088,1.664),vec(0.149,0.083,0.081),graphite,axes)
+    for side in 0u64..2u64 {
+        let s=2.0f32*side.to_f32()-1.0
+        ball(mut m,MAT_GLINT,b,vec(s*0.052,-0.165,1.662),vec(0.012,0.009,0.032),sun,axes)
+        ball(mut m,MAT_METAL,b,vec(s*0.145,0.002,1.657),vec(0.032,0.064,0.064),teal,axes)
+        let hip=vec(s*0.099,0.0,0.923)
+        let knee=vec(s*0.131,-0.021,0.510)
+        let foot=vec(s*0.162,0.0,0.096)
+        let shoulder=vec(s*0.2,0.0,1.449)
+        let elbow=vec(s*0.397,0.021,1.205)
+        let hand=vec(s*0.575,-0.014,0.98)
+        rig4_shell(mut m,hip,knee,0.10,pearl)
+        rig4_shell(mut m,knee,foot,0.081,teal)
+        ball(mut m,MAT_METAL,b,knee,splat(0.066),graphite,axes)
+        ball(mut m,MAT_METAL,b,foot,splat(0.054),graphite,axes)
+        ball(mut m,MAT_METAL,b,vec(foot.x,-0.049,0.060),vec(0.084,0.16,0.060),pearl,axes)
+        ball(mut m,MAT_METAL,b,shoulder,splat(0.096),teal,axes)
+        rig4_shell(mut m,shoulder,elbow,0.072,pearl)
+        ball(mut m,MAT_METAL,b,elbow,splat(0.062),graphite,axes)
+        rig4_shell(mut m,elbow,hand,0.073,teal)
+        ball(mut m,MAT_METAL,b,hand,splat(0.046),graphite,axes)
+        rig4_shell(mut m,hand,add(hand,vec(s*0.076,0.0,-0.112)),0.061,pearl)
+    }
+    let mesh=mesh_new()
+    std.mem.swap(mut mesh.points,mut m.points)
+    mesh_surface(mut mesh,m.parts)
+    mesh
+}

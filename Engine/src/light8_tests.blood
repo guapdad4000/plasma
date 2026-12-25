@@ -1,0 +1,53 @@
+namespace plasma
+
+test "light8 backdrop changes mode, preserves actor flags and fills odd viewport edges" {
+    let cam=View4 {width:133,height:81,center:V {},upper7:1u64<<32,stitch6:3u64}
+    let pad=Pad4 {w:133,h:81,pixels:Vec.filled(133*81,0xffffffffu32)}
+    let cache=Backdrop5 {}
+    stage_back5(mut pad,mut cache,cam,false)
+    let old=pad.pixels.clone()
+    set_live8(mut cam,true)
+    set_live8(mut cam,true)
+    assert live_mode8(cam)
+    assert cam.stitch6==3 && cam.upper7==(LIVE_MASK8|(1u64<<32))
+    stage_back5(mut pad,mut cache,cam,false)
+    let warm=pad.pixels.clone()
+    assert old[0]!=warm[0] && old[867]!=warm[867]
+    for color in warm {assert color>0 && color<=0xffffff}
+    pad.pixels=Vec.filled(133*81,0u32)
+    stage_back5(mut pad,mut cache,cam,false)
+    for i in 0u64..warm.len() {assert pad.pixels[i]==warm[i]}
+    set_live8(mut cam,false)
+    assert cam.stitch6==3 && cam.upper7==1u64<<32
+    stage_back5(mut pad,mut cache,cam,false)
+    for i in 0u64..old.len() {assert pad.pixels[i]==old[i]}
+}
+
+test "light8 serial and tiled views agree on a moving face and the key never moves a pixel" {
+    provide {std.tasks.PoolTasks} {
+        let actor=stage_pin6()
+        sample_actor5(mut actor,96)
+        let cam=View4 {width:219,height:163,center:vec(0.0,-0.078,1.662),pitch:1.0,yaw:12.0,zoom:15.5}
+        set_live8(mut cam,true)
+        let style=paint_actor4(actor,2,0.0,false)
+        let n=cam.width*cam.height
+        let p=Vec.filled(n,0u32)
+        let z=Vec.filled(n,-1.0e20f32)
+        let ids=Vec.filled(n,0u32)
+        raster_actor8(mut p,mut z,mut ids,cam,actor.mesh,style,actor.rest)
+        for k in 0u64..3u64 {
+            let pixels=Vec.filled(n,0u32)
+            let depth=Vec.filled(n,-1.0e20f32)
+            let hits=Vec.filled(n,0u32)
+            if k==1 {style.light=112.0}
+            if k==2 {style.light=0.0;set_live8(mut cam,false)}
+            let _=fast_actor8(mut pixels,mut depth,mut hits,cam,actor.mesh,style,actor.rest)
+            let changed=0u64
+            for i in 0u64..n {
+                assert z[i].to_bits()==depth[i].to_bits() && ids[i]==hits[i]
+                if pixels[i]!=p[i] {changed+=1}
+            }
+            if k==0 {assert changed==0} else {assert changed>n/4}
+        }
+    }
+}

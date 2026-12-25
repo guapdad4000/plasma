@@ -1,0 +1,89 @@
+namespace plasma
+
+// World-space targeting and analytic contact shadows use the actual pose.
+fn contact_shadow(mut camera:Camera,p:V,sx:f32,sy:f32,weight:f32) {
+    let q=sub(vec(p.x,p.y,0.0),camera.aim)
+    let center=vec(dot(q,camera.right),dot(q,camera.up),0.0)
+    camera.patches.push(Patch {center,sx,sy,weight})
+}
+fn lens_tilt(lens:str) -> f32 {
+    if lens=="full" {5.0} else if lens=="head" {1.0} else if lens=="weave" {18.0}
+    else if lens=="grip" {13.0} else if lens=="case" {7.0} else if lens=="compare" {4.9}
+    else if lens=="compareHead" {0.0} else {4.0}
+}
+fn camera_for(pose:Pose,lens:str,yaw:f32) -> Camera fails {std.Malformed} {
+    let aim=V {}
+    let span:f32=0.0
+    let head=bone_at(pose,HEAD)
+    if lens=="full" { aim=vec(-0.039,-0.015,0.899); span=2.055 }
+    else if lens=="head" { aim=place(head,vec(0.0,-0.047,1.68)); span=0.363 }
+    else if lens=="bust" { aim=place(head,vec(0.0,-0.043,1.60)); span=0.542 }
+    else if lens=="weave" { aim=place(head,vec(0.0,-0.035,1.684)); span=0.38 }
+    else if lens=="compare" { aim=vec(-0.043,-0.01,0.906); span=2.052 }
+    else if lens=="compareHead" { aim=vec(0.0,-0.043,1.645); span=0.416 }
+    else if lens=="grip" { aim=place(bone_at(pose,HAND_R),vec(-0.357,-0.031,0.842)); span=0.271 }
+    else if lens=="case" { aim=place(bone_at(pose,CASE),vec(-0.36,-0.046,0.647)); span=0.836 }
+    else { fail std.Malformed {at:4} }
+    let a=rad(yaw)
+    let b=rad(lens_tilt(lens))
+    let eye=vec(a.sin()*b.cos(),-a.cos()*b.cos(),b.sin())
+    let right=unit(cross(V {z:1.0},eye))
+    let up=cross(eye,right)
+    let camera=Camera { aim,span,eye,right,up,patches:[] }
+    if span>=1.0 {
+        contact_shadow(mut camera,vec(0.07,0.08,0.0),0.528,0.058,0.28)
+        contact_shadow(mut camera,bone_at(pose,CASE).pos,0.34,0.039,0.138)
+        for side in 0u32..2u32 {
+            let s=side.to_f32()*2.0-1.0
+            for j in 0u32..7u32 {
+                let q=0.047*j.to_f32()-0.0705
+                let id=if j>=5 {TOE_R} else {FOOT_R}
+                let foot=place(bone_at(pose,id+8*side),vec(s*(0.157+0.21*q),-q,0.0))
+                let h=hi(0.0,foot.z)
+                contact_shadow(mut camera,foot,0.097+h,0.016+0.34*h,0.31*(-h*18.0).exp())
+                contact_shadow(mut camera,foot,0.055,0.0062+0.13*h,0.74*(-h*54.0).exp())
+            }
+        }
+    }
+    camera
+}
+fn put_vector(mut out:std.bytes.Bytes,v:V) {
+    out.push_u32_le(v.x.to_bits())
+    out.push_u32_le(v.y.to_bits())
+    out.push_u32_le(v.z.to_bits())
+}
+fn freeze_shot(shot:Shot,lens:str) -> std.bytes.Bytes {
+    let nv=shot.mesh.points.len()
+    let nf=shot.mesh.faces.len()
+    let np=shot.camera.patches.len()
+    let out=std.bytes.Bytes.with_capacity(72+48*nv+16*nf+24*np)
+    out.push_str("PBP1")
+    out.push_u32_le(nv.to_u32())
+    out.push_u32_le(nf.to_u32())
+    out.push_u32_le(np.to_u32())
+    out.push_u32_le(shot.camera.span.to_bits())
+    out.push_u32_le(lens_tilt(lens).to_bits())
+    put_vector(mut out,shot.camera.aim)
+    put_vector(mut out,shot.camera.eye)
+    put_vector(mut out,shot.camera.right)
+    put_vector(mut out,shot.camera.up)
+    for patch in shot.camera.patches {
+        put_vector(mut out,patch.center)
+        out.push_u32_le(patch.sx.to_bits())
+        out.push_u32_le(patch.sy.to_bits())
+        out.push_u32_le(patch.weight.to_bits())
+    }
+    for v in shot.mesh.points {
+        put_vector(mut out,v.p)
+        put_vector(mut out,v.n)
+        put_vector(mut out,v.local)
+        put_vector(mut out,v.attr)
+    }
+    for f in shot.mesh.faces {
+        out.push_u32_le(f.a)
+        out.push_u32_le(f.b)
+        out.push_u32_le(f.c)
+        out.push_u32_le(f.kind)
+    }
+    out
+}

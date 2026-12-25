@@ -1,0 +1,232 @@
+namespace plasma
+
+// Prisma benchmarks/atelier/studio.hpp. Evaluate the label directly on
+// the front plane in bottle coordinates so reflections see it, too.
+fn at_bar(d: f32) -> bool { absf(d) < 0.039 }
+
+fn at_word(px: f32, py: f32) -> bool {
+    if absf(px) > 2.36 || absf(py) > 0.54 { return false }
+    let i = ((px+2.4)/1.2).floor()
+    let x = px-(i-1.5)*1.2
+    if i == 0.0 { return at_bar((sq(x)+sq(0.94*py)).sqrt()-0.46) }
+    if at_bar(x+0.33) && absf(py) < 0.5 { return true }
+    if i == 3.0 {
+        return x > -0.34 && x < 0.345 && (at_bar(absf(py)-0.46) || (at_bar(py) && x < 0.23))
+    }
+    if i == 1.0 && py < 0.01 && py > -0.5 && at_bar(x+0.70*py) { return true }
+    let y = if i == 2.0 { absf(py) } else { py }
+    if x < 0.04 { return x > -0.33 && (at_bar(y) || at_bar(y-0.46)) }
+    at_bar((sq(x-0.04)+sq(y-0.23)).sqrt()-0.23)
+}
+
+fn at_label(p: V,mark:Stamp) -> Surface {
+    let x = p.x
+    let y = p.y-1.09
+    if stamp_ink(mark,x,y-0.012) {
+        return Surface { albedo:vec(0.021,0.009,0.004), f0:splat(0.009), roughness:0.52 }
+    }
+    let outline = absf(hi(absf(x)-0.601,absf(y)-0.421)) < 0.004
+    let ring = (sq(x)+sq(y-0.274)).sqrt()
+    let monogram = absf(ring-0.058) < 0.005 || (ring < 0.06 && absf(y-0.274-0.5*x) < 0.005)
+    let rule = absf(y+0.24) < 0.0045 && absf(x) < 0.19
+    if outline || monogram || rule {
+        return Surface { albedo:vec(0.15,0.061,0.014), f0:vec(0.65,0.36,0.12), roughness:0.24 }
+    }
+    let paper = scale(vec(0.91,0.813,0.655),1.0+0.056*noise(scale(p,285.0)))
+    Surface { albedo:paper, f0:splat(0.013), roughness:0.62 }
+}
+
+struct AtShot {
+    mesh: Mesh, camera: Lens, panels: Vec<Softbox>,
+    angle: f32, rough: f32, elixir: Medium,
+    alloy: bool, grid: bool, marine: bool, mark:Stamp=Stamp {}
+}
+
+fn at_material(scene: AtShot, v: Vertex, front: bool) -> Surface {
+    let id = (v.attr.x+0.5).to_u32()
+    let p = v.local
+    let glass = Medium { ior:1.518, absorption:vec(0.014,0.021,0.026) }
+    if id == AT_BOTTLE || id == AT_LENS {
+        if id == AT_BOTTLE && p.z > 0.5599 && absf(p.x) < 0.64 && absf(p.y-1.09) < 0.46 {
+            if front { return at_label(p,scene.mark) }
+            return Surface { albedo:vec(0.72,0.614,0.43), f0:splat(0.01), roughness:0.62 }
+        }
+        return boundary(glass,Medium {})
+    }
+    if id == AT_CAVITY {
+        let fill = if p.y < 1.835 { scene.elixir } else { Medium {} }
+        return boundary(fill,glass)
+    }
+    if id == AT_TOP { return boundary(scene.elixir,Medium {}) }
+    if id == AT_DARK {
+        return Surface { albedo:vec(0.012,0.014,0.021), f0:vec(0.12,0.13,0.16), roughness:scene.rough*0.65 }
+    }
+    if id == AT_ROSE { return Surface { f0:vec(0.93,0.46,0.28), roughness:scene.rough } }
+    if id == AT_LIGHT { return Surface { f0:vec(0.78,0.80,0.84), roughness:scene.rough*1.6 } }
+    if id == AT_CAP {
+        let metal = if scene.marine { vec(0.34,0.42,0.49) } else { vec(0.80,0.50,0.194) }
+        let f0 = scale(metal,0.96+0.04*noise(scale(p,295.0)))
+        return Surface { f0, roughness:scene.rough+0.115 }
+    }
+    let band = if scene.marine { vec(0.74,0.84,0.93) } else { vec(0.92,0.61,0.24) }
+    Surface { f0:band, roughness:0.085 }
+}
+
+fn at_direct(scene: AtShot, v: Vertex, normal_dir: V) -> V {
+    let irradiance = splat(0.18)
+    let p = turn(v.p,-scene.angle)
+    let n = turn(normal_dir,-scene.angle)
+    for box in scene.panels {
+        let delta = sub(box.p,p)
+        let intensity = box.power*sat(dot(n,unit(delta)))/dot(delta,delta)
+        irradiance = add(irradiance,scale(box.rgb,intensity))
+    }
+    irradiance
+}
+
+fn at_floor(scene: AtShot, p: V, r2: f32) -> V {
+    let floor = if scene.alloy { vec(0.029,0.048,0.067) } else { vec(0.49,0.261,0.142) }
+    if scene.marine { floor = vec(0.072,0.162,0.225) }
+    let shadow = bell(p.x/1.48)*bell(p.z/0.96)
+    let local = turn(p,scene.angle)
+    let edge = hi(absf(local.x)-0.89,absf(local.z)-0.39)
+    let strength: f32 = if scene.alloy { 0.1 } else { 0.84 }
+    let contact = (1.0-ease(-0.1,0.3,edge))*strength
+    if !scene.alloy {
+        let pool = bell((p.x-0.13)/1.1)*bell((p.z-0.64)/0.39)
+        let color = if scene.marine { vec(0.02,0.39,0.71) } else { vec(1.0,0.32,0.015) }
+        floor = add(floor,scale(color,pool))
+    }
+    floor = scale(floor,(1.0-0.63*shadow)*(1.0-contact))
+    floor = scale(floor,1.0-0.49*ease(-0.5,1.25,p.x+0.54*p.z))
+    if !scene.alloy && r2 < 60.0 {
+        floor = scale(floor,1.0+0.018*noise(scale(p,98.0))+0.012*noise(scale(p,31.0)))
+    }
+    floor
+}
+
+fn at_room(scene: AtShot, ray: Ray, blur: f32) -> V {
+    let d = turn(ray.d,-scene.angle)
+    let o = turn(ray.o,-scene.angle)
+    if scene.grid && d.z < -0.1 {
+        let p = add(o,scale(d,(-3.5-o.z)/d.z))
+        if lo(fract(p.x*2.0),fract(p.y*2.0)) < 0.082 { return splat(0.008) }
+        return mix(vec(0.057,0.30,0.43),vec(1.0,0.56,0.15),ease(-0.08,0.08,p.x))
+    }
+    let rear = ease(0.45-blur,0.69+blur,-d.z)
+    let q = add(o,scale(d,(-4.0-o.z)/lo(-0.12,d.z)))
+    let glow = bell((q.x+1.4)/3.25)*bell((q.y-1.15)/3.7)
+    let flag = ease(-0.55,1.25,q.x-0.61*q.y)
+    glow *= 1.0-0.62*flag
+    let wall = if scene.alloy { add(vec(0.008,0.015,0.034),scale(vec(0.077,0.166,0.225),glow)) }
+               else { add(vec(0.047,0.014,0.009),scale(vec(1.48,0.91,0.44),glow)) }
+    if scene.marine { wall = add(vec(0.006,0.018,0.039),scale(vec(0.47,0.88,1.15),glow)) }
+    let flags = add(vec(0.015,0.014,0.016),scale(vec(0.38,0.32,0.25),ease(0.25,1.0,d.y)))
+    let light = mix(flags,wall,rear)
+    if d.y < -0.0001 && o.y >= 0.0 {
+        let p = sub(o,scale(d,o.y/d.y))
+        let r2 = sq(p.x)+sq(p.z)
+        light = mix(light,at_floor(scene,p,r2),ease(60.0,5.0,r2))
+    }
+    if dot(o,o) < 40.0 {
+        for box in scene.panels {
+            light = add(light,scale(box.rgb,silk(box,o,d,blur)))
+        }
+        if !scene.alloy && !scene.grid {
+            let c = if scene.marine { vec(0.23,0.59,1.05) } else { vec(0.87,0.46,0.195) }
+            let glow_x = scale(scale(c,rear),bell((q.x+0.45)/1.4))
+            light = add(light,scale(glow_x,bell((q.y-0.15)/0.84)))
+        }
+    }
+    light
+}
+
+// Only a camera ray that missed the model gets a floor reflection.
+// Secondary bounces use at_room directly so the mirror path terminates.
+fn at_background(scene: AtShot, eye: V, ray: Ray, blur: f32) -> V {
+    let color = at_room(scene,ray,blur)
+    if scene.grid || ray.d.y >= -0.001 || ray.o.x != eye.x || ray.o.y != eye.y || ray.o.z != eye.z {
+        return color
+    }
+    let p = ray_at(ray,-ray.o.y/ray.d.y)
+    let r2 = dot(p,p)
+    if r2 >= 12.0 { return color }
+    let up = Ray { o:p, d:vec(ray.d.x,-ray.d.y,ray.d.z) }
+    if trace(scene.mesh,up,VISIBLE,1.0e15,true).id < 0 { return color }
+    let reflection = transport(scene.mesh,up,{ v,_k,front => at_material(scene,v,front) },
+                               { r,b => at_room(scene,r,b) },{ v,n => at_direct(scene,v,n) },10,0)
+    mix(color,reflection,0.22*ease(11.0,0.8,r2))
+}
+
+impl Shader for AtShot {
+    fn shade(scene: AtShot, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let u = (i.to_f32()+at(s,0))/size.to_f32()
+        let v = (j.to_f32()+at(s,1))/size.to_f32()
+        let ray = lens_ray(scene.camera,u,v,s)
+        transport(scene.mesh,ray,{ point,_k,front => at_material(scene,point,front) },
+                  { r,b => at_background(scene,ray.o,r,b) },{ point,n => at_direct(scene,point,n) },12,1)
+    }
+}
+
+fn at_panel(mut panels: Vec<Softbox>, light: f32, p: V, w: f32, h: f32, energy: f32,
+            color: V, tilt: f32) fails { std.Malformed } {
+    let target = V { y:1.5 }
+    let center = add(turn(sub(p,target),light),target)
+    let .Some(box) = softbox(center,target,color,w,h,energy,1.0,tilt)
+        else { fail std.Malformed { at:2 } }
+    panels.push(move box)
+}
+
+struct AtSetup { angle:f32, camera:Lens, panels:Vec<Softbox> }
+
+fn at_setup(ctl: Controls) -> AtSetup fails { std.Malformed } {
+    if !(ctl.aperture >= 0.0 && ctl.aperture <= 0.5 && ctl.yaw.is_finite() && ctl.light.is_finite()) {
+        fail std.Malformed { at:1 }
+    }
+    // std::remainder uses the nearest even multiple at a half-turn tie.
+    let yaw = ctl.yaw%720.0
+    if yaw >= 540.0 { yaw -= 720.0 } else if yaw > 180.0 { yaw -= 360.0 }
+    if yaw <= -540.0 { yaw += 720.0 } else if yaw < -180.0 { yaw += 360.0 }
+    let angle = rad(yaw)
+    let light = rad(ctl.light)
+    let panels: Vec<Softbox> = []
+    at_panel(mut panels,light,vec(-3.5,3.6,2.8),1.28,5.2,19.0,vec(1.0,0.94,0.87),-0.07)?
+    at_panel(mut panels,light,vec(3.8,2.4,1.1),0.48,5.2,7.0,vec(0.88,0.93,1.0),0.04)?
+    at_panel(mut panels,light,vec(-2.3,3.0,-2.7),1.25,4.7,15.0,vec(1.0,0.75,0.48),-0.15)?
+    at_panel(mut panels,light,vec(0.0,5.8,0.0),4.0,2.0,18.0,vec(1.0,0.91,0.80),0.32)?
+    let origin = turn(vec(0.0,3.04,10.0),angle)
+    let .Some(camera) = lens(origin,V { y:1.45 },21.6,ctl.aperture,V { y:1.0 })
+        else { fail std.Malformed { at:3 } }
+    AtSetup { camera, panels:move panels, angle }
+}
+
+// A turntable only moves the camera and panels. The model and the
+// acceleration structure stay in object space for the entire sequence.
+fn at_reframe(mut scene: AtShot, ctl: Controls) fails { std.Malformed } {
+    let setup = at_setup(ctl)?
+    scene.angle = setup.angle
+    scene.camera = setup.camera
+    std.mem.swap(mut scene.panels,mut setup.panels)
+}
+
+fn at_scene(name: str, ctl: Controls) -> AtShot fails { std.Malformed } {
+    if (ctl.marine && name != "perfume" && name != "marine") ||
+       !(ctl.rough >= 0.01 && ctl.rough <= 0.6 && ctl.density >= 0.0 && ctl.density <= 4.0) {
+        fail std.Malformed { at:1 }
+    }
+    let setup = at_setup(ctl)?
+    let marine = name == "marine" || ctl.marine
+    let color = if marine { vec(3.7,0.76,0.39) } else { vec(0.38,1.64,3.88) }
+    let elixir = Medium { ior:1.36, absorption:scale(color,ctl.density) }
+    let mesh = atelier_mesh(name)?
+    if !build(mut mesh) { fail std.Malformed { at:4 } }
+    let panels = std.mem.replace(mut setup.panels,[])
+    AtShot { mesh:move mesh, camera:setup.camera, panels:move panels, angle:setup.angle,
+             rough:ctl.rough, elixir, alloy:name == "alloy", grid:name == "lens", marine }
+}
+
+fn atelier_frame(name: str, opt: RenderOptions, ctl: Controls) -> Encoded
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let scene = at_scene(name,ctl)?
+    integrate_ppm(scene,opt)?
+}

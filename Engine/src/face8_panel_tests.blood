@@ -1,0 +1,74 @@
+namespace plasma
+
+test "face8 controls hit in compact view and affect only the selected actor" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=editor4(first_scene4(crowd_pin7())?,"/face.p4")?
+        world_add4(mut app.world,crowd_pin7())?
+        choose_actor4(mut app,1)
+        app.width=800
+        app.height=600
+        handle4(mut app,edit_key4(99,0))?
+        edit_redraw4(mut app)
+        edit_click4(mut app,1200)?
+        assert app.ui.mode==3 && app.ui.facePanel
+        edit_redraw4(mut app)
+        edit_click4(mut app,1206)?
+        edit_click4(mut app,1207)?
+        for i in 0u32..4u32 {
+            edit_click4(mut app,1202+i)?
+            let f=app.world.objects[1].face
+            let preset=face_preset8(i)
+            assert f.smile==preset.smile && f.brow==preset.brow && f.gaze==preset.gaze
+            assert f.blink && f.alive
+        }
+        for id in [1150u32,1151u32,1152u32] {
+            let state=app.prev.len()
+            let down=edit_control4(app,id)?
+            handle4(mut app,down)?
+            let x=down.x+if id==1151 {-120i32} else {120i32}
+            handle4(mut app,Input {kind:1,x,y:down.y})?
+            handle4(mut app,Input {kind:3,button:1,x,y:down.y})?
+            assert app.prev.len()==state+1
+        }
+        let f=app.world.objects[1].face
+        assert f.smile==1.0 && f.brow== -1.0 && f.gaze==1.0
+        assert !expressive8(app.world.objects[0].face)
+        edit_redraw4(mut app)
+        assert app.world.objects[1].facial.count>0 && app.world.objects[0].facial.count==0
+        edit_click4(mut app,113)?
+        assert app.world.zoom>3.0
+        let saved=document4(app.world)
+        edit_click4(mut app,1201)?
+        assert !expressive8(app.world.objects[1].face)
+        handle4(mut app,edit_key4(122,4))?
+        assert document4(app.world)==saved && app.ui.facePanel
+        handle4(mut app,edit_key4(121,4))?
+        assert !expressive8(app.world.objects[1].face)
+        edit_click4(mut app,1200)?
+        assert app.ui.mode==3 && !app.ui.facePanel
+        edit_redraw4(mut app)
+        let _=edit_control4(app,1047)?
+    }
+}
+
+test "face8 shortcut toggles the workspace without consuming export or editing other rigs" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let app=editor4(first_scene4(stage_pin6())?,"/face.p4")?
+        app.ui.fullscreen=true
+        handle4(mut app,edit_key4(101,0))?
+        assert !app.ui.fullscreen && app.ui.mode==3 && app.ui.facePanel
+        handle4(mut app,edit_key4(101,0))?
+        assert app.ui.mode==3 && !app.ui.facePanel
+        handle4(mut app,edit_key4(101,0))?
+        handle4(mut app,edit_key4(99,0))?
+        assert app.ui.mode==3 && !app.ui.facePanel
+        handle4(mut app,edit_key4(101,4))?
+        assert app.ui.menu==2 && !app.ui.facePanel
+        let other=edit_fixture4()?
+        handle4(mut other,edit_key4(101,0))?
+        assert other.ui.mode==3 && !other.ui.facePanel
+        edit_redraw4(mut other)
+        let _=edit_control4(other,60)?
+        assert !expressive8(other.world.objects[0].face)
+    }
+}

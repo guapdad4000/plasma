@@ -1,0 +1,1812 @@
+namespace plasma
+
+// The Field Desk & Gang — Premium HD 3D Animated Scene in 100% Pure Blood for Plasma 1.0.
+// Features Plasma's real 3D rigged characters & chrome briefcase (Anime Guap foreground,
+// Small Flying Guap soaring across storm clouds, Giant Guap towering in a loose oversized
+// boxy pinstripe suit with proportional head shrouded in shadow, real 3D Guapagatchi on the desk),
+// a couture sculpted draped Black Blazer hanging on the beige 4-drawer filing cabinet,
+// full vintage Field Desk ensemble, 56,000 wind-rippled golden California grass blades,
+// lush silvery sagebrush, 1-bounce global illumination, real raytraced reflections,
+// and native streaming `plasma fielddesk movie` animation output!
+
+const FD_TERRAIN: u32 = 0
+const FD_GRASS: u32 = 1
+const FD_SAGE: u32 = 2
+const FD_DESK_TOP: u32 = 3
+const FD_WALNUT: u32 = 4
+const FD_MUSTARD: u32 = 5
+const FD_CHROME: u32 = 6
+const FD_RUBBER: u32 = 7
+const FD_CRT_BEIGE: u32 = 8
+const FD_CRT_SCREEN: u32 = 9
+const FD_KEYCAP: u32 = 10
+const FD_RADIO_GRILLE: u32 = 11
+const FD_RADIO_DIAL: u32 = 12
+const FD_GLOBE_MAP: u32 = 13
+const FD_BRASS: u32 = 14
+const FD_TOOLBOX_RED: u32 = 15
+const FD_CABINET_BEIGE: u32 = 16
+const FD_JACKET_HANG: u32 = 17
+const FD_OAK_TREE: u32 = 18
+const FD_PHONE_BLK: u32 = 19
+const FD_LED_GRN: u32 = 20
+const FD_BLAZER_SATIN: u32 = 21
+const FD_BLAZER_BTN: u32 = 22
+const FD_RADIO_NEEDLE: u32 = 23
+
+const FD_KIND_WORLD: u32 = 3
+const FD_KIND_CHAR: u32 = 4
+const FD_KIND_GIANT: u32 = 5
+
+// -----------------------------------------------------------------------------
+// Sweeping California Golden-Grass Hillside Heightfield
+// -----------------------------------------------------------------------------
+
+priv fn fd_hill_y(x: f32, z: f32) -> f32 {
+    let near_slope = -0.048 * x + 0.012 * z
+    let near_u = 0.025 * (x * 0.55 + z * 0.35).sin() + 0.014 * (x * 1.15 - z * 0.75).cos()
+    let back = hi(0.0, -z - 2.5)
+    let drop = -2.8 * smooth(0.0, 26.0, back)
+    let roll1 = 1.65 * smooth(4.0, 28.0, back) * (0.5 + 0.5 * (x * 0.095 + z * 0.075 + 0.4).sin())
+    let roll2 = 2.65 * smooth(22.0, 68.0, back) * (0.5 + 0.5 * (x * 0.048 - z * 0.042 + 1.2).cos())
+    let roll3 = 3.20 * smooth(55.0, 115.0, back) * (0.5 + 0.5 * (x * 0.026 + 0.7).sin())
+    let left_hill = 0.145 * hi(0.0, -x - 2.0) * smooth(0.0, 24.0, back + 5.0)
+    let giant_valley = -2.2 * bell((x - 16.0) / 20.0) * bell((z + 36.0) / 18.0)
+    near_slope * (1.0 - 0.65 * smooth(0.0, 18.0, back)) + near_u * (1.0 - 0.7 * smooth(0.0, 14.0, back)) +
+        drop + roll1 + roll2 + roll3 + left_hill + giant_valley
+}
+
+priv fn fd_hill_normal(x: f32, z: f32) -> V {
+    let e = 0.08f32
+    let hx = fd_hill_y(x + e, z) - fd_hill_y(x - e, z)
+    let hz = fd_hill_y(x, z + e) - fd_hill_y(x, z - e)
+    unit(vec(-hx, 2.0 * e, -hz))
+}
+
+// -----------------------------------------------------------------------------
+// Watertight Micro-Beveled Procedural Primitives (100% Pure Blood)
+// -----------------------------------------------------------------------------
+
+priv fn fd_vtx(mut m: Mesh, p: V, n: V, local: V, mat_id: u32, ay: f32, az: f32) -> u32 {
+    put(mut m, Vertex { p, n, local, attr: vec(mat_id.to_f32(), ay, az) })
+}
+
+priv fn fd_quad_flat(mut m: Mesh, p0: V, p1: V, p2: V, p3: V,
+                     l0: V, l1: V, l2: V, l3: V, mat_id: u32, ay: f32, az: f32, kind: u32) {
+    let n = unit(cross(sub(p1, p0), sub(p2, p0)))
+    let a = fd_vtx(mut m, p0, n, l0, mat_id, ay, az)
+    let b = fd_vtx(mut m, p1, n, l1, mat_id, ay, az)
+    let c = fd_vtx(mut m, p2, n, l2, mat_id, ay, az)
+    let d = fd_vtx(mut m, p3, n, l3, mat_id, ay, az)
+    quad(mut m, a, b, c, d, kind)
+}
+
+priv fn fd_box(mut m: Mesh, center: V, half: V, rot: Basis,
+               mat_id: u32, ay: f32, az: f32, bev_in: f32) {
+    let b = lo(bev_in, lo(half.x, lo(half.y, half.z)) * 0.44)
+    let hx = half.x; let hy = half.y; let hz = half.z
+    let ix = hx - b; let iy = hy - b; let iz = hz - b
+    let t0 = vec(-ix, hy,  iz); let t1 = vec( ix, hy,  iz)
+    let t2 = vec( ix, hy, -iz); let t3 = vec(-ix, hy, -iz)
+    fd_quad_flat(mut m, add(center, basis_mul(rot, t0)), add(center, basis_mul(rot, t1)),
+                 add(center, basis_mul(rot, t2)), add(center, basis_mul(rot, t3)),
+                 t0, t1, t2, t3, mat_id, ay, az, FD_KIND_WORLD)
+    let b0 = vec(-ix, -hy, -iz); let b1 = vec( ix, -hy, -iz)
+    let b2 = vec( ix, -hy,  iz); let b3 = vec(-ix, -hy,  iz)
+    fd_quad_flat(mut m, add(center, basis_mul(rot, b0)), add(center, basis_mul(rot, b1)),
+                 add(center, basis_mul(rot, b2)), add(center, basis_mul(rot, b3)),
+                 b0, b1, b2, b3, mat_id, ay, az, FD_KIND_WORLD)
+    let f0 = vec(-ix, -iy, hz); let f1 = vec( ix, -iy, hz)
+    let f2 = vec( ix,  iy, hz); let f3 = vec(-ix,  iy, hz)
+    fd_quad_flat(mut m, add(center, basis_mul(rot, f0)), add(center, basis_mul(rot, f1)),
+                 add(center, basis_mul(rot, f2)), add(center, basis_mul(rot, f3)),
+                 f0, f1, f2, f3, mat_id, ay, az, FD_KIND_WORLD)
+    let k0 = vec( ix, -iy, -hz); let k1 = vec(-ix, -iy, -hz)
+    let k2 = vec(-ix,  iy, -hz); let k3 = vec( ix,  iy, -hz)
+    fd_quad_flat(mut m, add(center, basis_mul(rot, k0)), add(center, basis_mul(rot, k1)),
+                 add(center, basis_mul(rot, k2)), add(center, basis_mul(rot, k3)),
+                 k0, k1, k2, k3, mat_id, ay, az, FD_KIND_WORLD)
+    let r0 = vec(hx, -iy,  iz); let r1 = vec(hx, -iy, -iz)
+    let r2 = vec(hx,  iy, -iz); let r3 = vec(hx,  iy,  iz)
+    fd_quad_flat(mut m, add(center, basis_mul(rot, r0)), add(center, basis_mul(rot, r1)),
+                 add(center, basis_mul(rot, r2)), add(center, basis_mul(rot, r3)),
+                 r0, r1, r2, r3, mat_id, ay, az, FD_KIND_WORLD)
+    let l0 = vec(-hx, -iy, -iz); let l1 = vec(-hx, -iy,  iz)
+    let l2 = vec(-hx,  iy,  iz); let l3 = vec(-hx,  iy, -iz)
+    fd_quad_flat(mut m, add(center, basis_mul(rot, l0)), add(center, basis_mul(rot, l1)),
+                 add(center, basis_mul(rot, l2)), add(center, basis_mul(rot, l3)),
+                 l0, l1, l2, l3, mat_id, ay, az, FD_KIND_WORLD)
+    if b <= 1.0e-5 { return }
+    let edges: [[V; 4]; 12] = [
+        [f3, f2, t1, t0], [r3, r2, t2, t1], [k3, k2, t3, t2], [l3, l2, t0, t3],
+        [b3, b2, f1, f0], [b2, b1, r1, r0], [b1, b0, k1, k0], [b0, b3, l1, l0],
+        [f1, r0, r3, f2], [r1, k0, k3, r2], [k1, l0, l3, k2], [l1, f0, f3, l2]
+    ]
+    for e in edges {
+        fd_quad_flat(mut m, add(center, basis_mul(rot, e[0])), add(center, basis_mul(rot, e[1])),
+                     add(center, basis_mul(rot, e[2])), add(center, basis_mul(rot, e[3])),
+                     e[0], e[1], e[2], e[3], mat_id, ay, az, FD_KIND_WORLD)
+    }
+    let corners: [[V; 3]; 8] = [
+        [t1, f2, r3], [t2, r2, k3], [t3, k2, l3], [t0, l2, f3],
+        [b2, r0, f1], [b1, k0, r1], [b0, l0, k1], [b3, f0, l1]
+    ]
+    for c in corners {
+        let p0 = add(center, basis_mul(rot, c[0]))
+        let p1 = add(center, basis_mul(rot, c[1]))
+        let p2 = add(center, basis_mul(rot, c[2]))
+        let n = unit(cross(sub(p1, p0), sub(p2, p0)))
+        let ia = fd_vtx(mut m, p0, n, c[0], mat_id, ay, az)
+        let ib = fd_vtx(mut m, p1, n, c[1], mat_id, ay, az)
+        let ic = fd_vtx(mut m, p2, n, c[2], mat_id, ay, az)
+        mesh_face(mut m, ia, ib, ic, FD_KIND_WORLD)
+    }
+}
+
+priv fn fd_pillow(mut m: Mesh, center: V, half: V, rot: Basis, mat_id: u32, ay: f32, tuft_back: bool) {
+    let slices = 32u32
+    let stacks = 20u32
+    let start = m.points.len().to_u32()
+    let cols = slices + 1
+    for j in 0u32..(stacks + 1) {
+        let v = j.to_f32() / stacks.to_f32()
+        let phi = (v - 0.5) * PI
+        let cp = phi.cos(); let sp = phi.sin()
+        for i in 0u32..cols {
+            let u = i.to_f32() / slices.to_f32()
+            let th = u * TAU
+            let dx = cp * th.cos(); let dy = sp; let dz = cp * th.sin()
+            let sx = absf(dx).pow(0.32).copysign(dx)
+            let sy = absf(dy).pow(0.32).copysign(dy)
+            let sz = absf(dz).pow(0.38).copysign(dz)
+            let lx = sx * half.x; let ly = sy * half.y; let lz = sz * half.z
+            if tuft_back && lz > 0.0 {
+                let bx = lo(absf(lx - 0.115), lo(absf(lx), absf(lx + 0.115)))
+                let by = lo(absf(ly - 0.082), absf(ly + 0.082))
+                let d = (bx * bx + by * by).sqrt()
+                let pull = 0.020 * (-sq(d / 0.036)).exp()
+                let crease_v = 0.0055 * (-sq(bx / 0.015)).exp()
+                let crease_h = 0.0055 * (-sq(by / 0.015)).exp()
+                lz -= (pull + crease_v + crease_h) * sat(lz / half.z)
+            }
+            let loc = vec(lx, ly, lz)
+            let wp = add(center, basis_mul(rot, loc))
+            let wn = unit(basis_mul(rot, vec(dx / hi(0.01, half.x), dy / hi(0.01, half.y), dz / hi(0.01, half.z))))
+            let _ = fd_vtx(mut m, wp, wn, loc, mat_id, ay, 0.0)
+        }
+    }
+    for j in 0u32..(stacks + 1) {
+        for i in 0u32..cols {
+            let k = (start + j * cols + i).to_u64()
+            let il = if i > 0 { k - 1 } else { k + slices.to_u64() - 1 }
+            let ir = if i < slices { k + 1 } else { k + 1 - slices.to_u64() }
+            let jd = if j > 0 { k - cols.to_u64() } else { k }
+            let ju = if j < stacks { k + cols.to_u64() } else { k }
+            let du = sub(m.points[ir].p, m.points[il].p)
+            let dv = sub(m.points[ju].p, m.points[jd].p)
+            let nn = cross(dv, du)
+            if dot(nn, nn) > 1.0e-12 {
+                let vv = m.points[k]
+                vv.n = unit(nn)
+                m.points.items.set(k, vv)
+            }
+        }
+    }
+    for j in 0u32..stacks {
+        for i in 0u32..slices {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, FD_KIND_WORLD)
+        }
+    }
+}
+
+priv fn fd_cyl(mut m: Mesh, a: V, b: V, r_a: f32, r_b: f32, segs: u32, mat_id: u32, ay: f32) {
+    let axis_v = sub(b, a)
+    let len = length(axis_v)
+    if len < 1.0e-6 { return }
+    let up = over(axis_v, len)
+    let rx = perp(up)
+    let rz = unit(cross(up, rx))
+    let bev = lo(lo(r_a, r_b) * 0.14, len * 0.12)
+    let r_vals: [f32; 4] = [hi(0.0001, r_a - bev), r_a, r_b, hi(0.0001, r_b - bev)]
+    let y_vals: [f32; 4] = [0.0, bev, len - bev, len]
+    let n_up: [f32; 4] = [-0.707, 0.0, 0.0, 0.707]
+    let n_rad: [f32; 4] = [0.707, 1.0, 1.0, 0.707]
+    let start = m.points.len().to_u32()
+    for ring in 0u64..4 {
+        let rr = r_vals[ring]; let yy = y_vals[ring]
+        let c_pt = add(a, scale(up, yy))
+        for i in 0u32..segs {
+            let ang = TAU * i.to_f32() / segs.to_f32()
+            let cs = ang.cos(); let sn = ang.sin()
+            let rd = add(scale(rx, cs), scale(rz, sn))
+            let pt = add(c_pt, scale(rd, rr))
+            let n = unit(add(scale(rd, n_rad[ring]), scale(up, n_up[ring])))
+            let _ = fd_vtx(mut m, pt, n, vec(rr * cs, yy, rr * sn), mat_id, ay, 0.0)
+        }
+    }
+    for ring in 0u32..3 {
+        let r0 = start + ring * segs; let r1 = start + (ring + 1) * segs
+        for i in 0u32..segs {
+            let j = (i + 1) % segs
+            quad(mut m, r0 + i, r0 + j, r1 + j, r1 + i, FD_KIND_WORLD)
+        }
+    }
+    let bot_c = fd_vtx(mut m, a, neg(up), vec(0.0, 0.0, 0.0), mat_id, ay, 0.0)
+    let br = m.points.len().to_u32()
+    for i in 0u32..segs {
+        let ang = TAU * i.to_f32() / segs.to_f32()
+        let pt = add(a, scale(add(scale(rx, ang.cos()), scale(rz, ang.sin())), r_vals[0]))
+        let _ = fd_vtx(mut m, pt, neg(up), vec(r_vals[0] * ang.cos(), 0.0, r_vals[0] * ang.sin()), mat_id, ay, 0.0)
+    }
+    let top_c = fd_vtx(mut m, b, up, vec(0.0, len, 0.0), mat_id, ay, 0.0)
+    let tr = m.points.len().to_u32()
+    for i in 0u32..segs {
+        let ang = TAU * i.to_f32() / segs.to_f32()
+        let pt = add(b, scale(add(scale(rx, ang.cos()), scale(rz, ang.sin())), r_vals[3]))
+        let _ = fd_vtx(mut m, pt, up, vec(r_vals[3] * ang.cos(), len, r_vals[3] * ang.sin()), mat_id, ay, 0.0)
+    }
+    for i in 0u32..segs {
+        let j = (i + 1) % segs
+        mesh_face(mut m, bot_c, br + j, br + i, FD_KIND_WORLD)
+        mesh_face(mut m, top_c, tr + i, tr + j, FD_KIND_WORLD)
+    }
+}
+
+priv fn fd_sphere(mut m: Mesh, center: V, rad: f32, rot: Basis, slices: u32, stacks: u32, mat_id: u32, ay: f32) {
+    let start = m.points.len().to_u32()
+    let cols = slices + 1
+    for j in 0u32..(stacks + 1) {
+        let v = j.to_f32() / stacks.to_f32()
+        let phi = (v - 0.5) * PI
+        let cp = phi.cos(); let sp = phi.sin()
+        for i in 0u32..cols {
+            let u = i.to_f32() / slices.to_f32()
+            let th = u * TAU
+            let loc = vec(cp * th.cos(), sp, cp * th.sin())
+            let wn = basis_mul(rot, loc)
+            let wp = add(center, scale(wn, rad))
+            let _ = fd_vtx(mut m, wp, wn, loc, mat_id, ay, 0.0)
+        }
+    }
+    for j in 0u32..stacks {
+        for i in 0u32..slices {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, FD_KIND_WORLD)
+        }
+    }
+}
+
+priv fn fd_tube(mut m: Mesh, p0: V, p1: V, p2: V, p3: V, rad: f32, steps: u32, segs: u32, mat_id: u32) {
+    let start = m.points.len().to_u32()
+    let prev_n = vec(0.0, 1.0, 0.0)
+    for k in 0u32..(steps + 1) {
+        let t = k.to_f32() / steps.to_f32()
+        let s = 1.0 - t; let s2 = s * s; let t2 = t * t
+        let pt = add(add(scale(p0, s2 * s), scale(p1, 3.0 * t * s2)),
+                     add(scale(p2, 3.0 * s * t2), scale(p3, t2 * t)))
+        let tang = unit(add(add(scale(sub(p1, p0), 3.0 * s2), scale(sub(p2, p1), 6.0 * s * t)),
+                            scale(sub(p3, p2), 3.0 * t2)))
+        let side = cross(tang, prev_n)
+        if dot(side, side) < 1.0e-5 { side = perp(tang) }
+        side = unit(side)
+        let up = unit(cross(side, tang))
+        prev_n = up
+        for i in 0u32..segs {
+            let ang = TAU * i.to_f32() / segs.to_f32()
+            let n = add(scale(side, ang.cos()), scale(up, ang.sin()))
+            let _ = fd_vtx(mut m, add(pt, scale(n, rad)), n, vec(t, ang, rad), mat_id, 0.0, 0.0)
+        }
+    }
+    for k in 0u32..steps {
+        let r0 = start + k * segs; let r1 = start + (k + 1) * segs
+        for i in 0u32..segs {
+            let j = (i + 1) % segs
+            quad(mut m, r0 + i, r0 + j, r1 + j, r1 + i, FD_KIND_WORLD)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Couture Sculpted Tailored Black Blazer Hanging on Filing Cabinet (Animated!)
+// -----------------------------------------------------------------------------
+
+priv fn fd_recompute_grid_normals(mut m: Mesh, start: u32, cols: u32, rows: u32, wrap_u: bool, flip: bool) {
+    let c64 = cols.to_u64()
+    for j in 0u32..rows {
+        for i in 0u32..cols {
+            let k = (start + j * cols + i).to_u64()
+            let il = if i > 0 { k - 1 } else if wrap_u { k + c64 - 2 } else { k }
+            let ir = if i + 1 < cols { k + 1 } else if wrap_u { k + 2 - c64 } else { k }
+            let jd = if j > 0 { k - c64 } else { k }
+            let ju = if j + 1 < rows { k + c64 } else { k }
+            let du = sub(m.points[ir].p, m.points[il].p)
+            let dv = sub(m.points[ju].p, m.points[jd].p)
+            let nn = cross(du, dv)
+            if flip { nn = neg(nn) }
+            if dot(nn, nn) > 1.0e-12 {
+                let vv = m.points[k]
+                vv.n = unit(nn)
+                m.points.items.set(k, vv)
+            }
+        }
+    }
+}
+
+priv fn fd_blazer_xform(pivot: V, b_rot: Basis, p: V, time: f32) -> V {
+    // Organic wind sway & fabric flutter increasing smoothly from shoulders down to the coat hem!
+    let drop = hi(0.0, -p.y)
+    let wave = drop * drop * (0.042 * (time * 2.4 - drop * 3.8 + p.z * 4.5).sin() +
+                              0.018 * (time * 4.1 - drop * 5.2).cos())
+    let flutter = vec(wave * 0.65, 0.0, wave * 1.15)
+    add(pivot, basis_mul(b_rot, add(p, flutter)))
+}
+
+priv fn fd_blazer_panel(mut m: Mesh, pivot: V, b_rot: Basis, side: f32, time: f32) {
+    // Sculpted single-breasted tailored front quarter (side = -1 right / +1 left of blazer)!
+    // Wraps seamlessly over padded shoulder down past waist button stance to rounded cutaway hem!
+    let nu = 18u32
+    let nv = 28u32
+    let cols = nu + 1
+    let rows = nv + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..rows {
+        let v = j.to_f32() / nv.to_f32() // 0 = shoulder/collar top, 1 = curved bottom hem
+        for i in 0u32..cols {
+            let u = i.to_f32() / nu.to_f32() // 0 = inner front edge / V-neck, 1 = outer side seam
+            let v_open = 0.068 * (1.0 - smooth(0.0, 0.48, v)).pow(1.45) +
+                         0.011 +
+                         0.038 * smooth(0.76, 1.0, v).pow(1.8)
+            let outer_z = 0.186 - 0.014 * bell((v - 0.56) / 0.26) + 0.008 * smooth(0.70, 1.0, v)
+            let z = side * mixf(v_open, outer_z, u)
+            // Smooth tailored shoulder slope matching the walnut wishbone hanger curve!
+            let y0 = mixf(-0.044, -0.104, u * u * 0.68 + u * 0.32)
+            let hem_cut = 0.036 * (1.0 - smooth(0.0, 0.44, u)) * smooth(0.84, 1.0, v)
+            let y = mixf(y0, -0.665 + hem_cut, v)
+            // Natural tailored chest fullness + vertical gravity drape pleats + smooth back wrap at top!
+            let chest = 0.040 * bell((v - 0.28) / 0.28) * (0.45 + 0.55 * (1.0 - u))
+            let sh_arch = 1.0 - 0.55 * (1.0 - smooth(0.0, 0.10, v))
+            let drape_x = 0.042 + (0.028 + chest) * sh_arch + 0.010 * (1.0 - u) * (1.0 - v * 0.4) - 0.028 * u * u
+            let pleats = 0.006 * (u * 9.5 + v * 2.2 + side * 0.7).sin() * smooth(0.14, 0.78, v)
+            let dart = -0.0035 * bell((u - 0.46) / 0.07) * bell((v - 0.52) / 0.24)
+            let x = drape_x + pleats + dart
+            let wp = fd_blazer_xform(pivot, b_rot, vec(x, y, z), time)
+            let _ = fd_vtx(mut m, wp, vec(1.0, 0.0, 0.0), vec(x, y, z), FD_JACKET_HANG, 0.0, 0.0)
+        }
+    }
+    fd_recompute_grid_normals(mut m, start, cols, rows, false, side > 0.0)
+    for j in 0u32..nv {
+        for i in 0u32..nu {
+            let a = start + j * cols + i
+            if side > 0.0 { quad(mut m, a, a + cols, a + cols + 1, a + 1, FD_KIND_WORLD) }
+            else { quad(mut m, a, a + 1, a + cols + 1, a + cols, FD_KIND_WORLD) }
+        }
+    }
+}
+
+priv fn fd_blazer_collar(mut m: Mesh, pivot: V, b_rot: Basis, time: f32) {
+    // Continuous sculpted Savile Row stand-up & turned-down blazer collar wrapping smoothly
+    // from left lapel gorge around the back of the walnut hanger to right lapel gorge (zero gaps)!
+    let nu = 32u32
+    let nv = 12u32
+    let cols = nu + 1
+    let rows = nv + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..rows {
+        let v = j.to_f32() / nv.to_f32() // 0 = inner neck seam, 0.45 = top collar fold crest, 1 = outer turned-down edge
+        for i in 0u32..cols {
+            let u = i.to_f32() / nu.to_f32() // 0..1 from right front gorge -> back neck -> left front gorge
+            let th = mixf(-2.22, 2.22, u) // angle around neck (0 = back of neck facing cabinet)
+            let neck_rx = 0.044f32
+            let neck_rz = 0.082f32
+            let fold_h = 0.036 * (0.65 + 0.35 * (th * 0.5).cos())
+            let turn_out = 0.024 * smooth(0.35, 1.0, v)
+            let rise = fold_h * (v * PI * 0.92).sin() - 0.022 * smooth(0.55, 1.0, v)
+            let front_drop = -0.068 * smooth(0.35, 1.0, absf(th) / 2.22).pow(1.6)
+            let bx = 0.048 - th.cos() * (neck_rx + turn_out)
+            let bz = th.sin() * (neck_rz + turn_out)
+            let by = -0.056 + front_drop + rise
+            let wp = fd_blazer_xform(pivot, b_rot, vec(bx, by, bz), time)
+            let _ = fd_vtx(mut m, wp, vec(0.0, 1.0, 0.0), vec(bx, by, bz), FD_JACKET_HANG, 1.0, 0.0)
+        }
+    }
+    fd_recompute_grid_normals(mut m, start, cols, rows, false, false)
+    for j in 0u32..nv {
+        for i in 0u32..nu {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, FD_KIND_WORLD)
+        }
+    }
+}
+
+priv fn fd_blazer_lapel(mut m: Mesh, pivot: V, b_rot: Basis, side: f32, time: f32) {
+    // Crisp 3D folded notched blazer lapel rolling cleanly from collar gorge down to waist button!
+    let nu = 10u32
+    let nv = 22u32
+    let cols = nu + 1
+    let rows = nv + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..rows {
+        let v = j.to_f32() / nv.to_f32()
+        let y = mixf(-0.068, -0.388, v)
+        let inner_z = 0.068 * (1.0 - smooth(0.0, 0.96, v)).pow(1.4) + 0.011
+        // Sharp bespoke notched lapel profile with crisp V-notch gorge at v ≈ 0.22!
+        let notch = 1.0 - 0.56 * bell((v - 0.21) / 0.045)
+        let width = (0.014 + 0.054 * bell((v - 0.35) / 0.42)) * notch * (1.0 - 0.82 * smooth(0.82, 1.0, v))
+        for i in 0u32..cols {
+            let u = i.to_f32() / nu.to_f32()
+            let z = side * (inner_z + u * width)
+            let chest = 0.040 * bell((v * 0.58 - 0.22) / 0.28)
+            let roll_lift = 0.013 * (u * PI * 0.88).sin() + 0.004 * u
+            let x = 0.072 + chest + roll_lift - 0.010 * u * u
+            let wp = fd_blazer_xform(pivot, b_rot, vec(x, y, z), time)
+            let _ = fd_vtx(mut m, wp, vec(1.0, 0.0, 0.0), vec(x, y, z), FD_JACKET_HANG, 1.0, 0.0)
+        }
+    }
+    fd_recompute_grid_normals(mut m, start, cols, rows, false, side > 0.0)
+    for j in 0u32..nv {
+        for i in 0u32..nu {
+            let a = start + j * cols + i
+            if side > 0.0 { quad(mut m, a, a + cols, a + cols + 1, a + 1, FD_KIND_WORLD) }
+            else { quad(mut m, a, a + 1, a + cols + 1, a + cols, FD_KIND_WORLD) }
+        }
+    }
+}
+
+priv fn fd_blazer_sleeve(mut m: Mesh, pivot: V, b_rot: Basis, side: f32, time: f32) {
+    // Seamless Savile Row tailored sleeve with CLOSED rounded dome sleevehead crown (zero open top holes!),
+    // smooth padded shoulder roll, organic elbow drape creases, dark satin cuff opening, and 3 kissing horn cuff buttons!
+    let rings = 30u32
+    let segs = 20u32
+    let cols = segs + 1
+    let rows = rings + 1
+    let start = m.points.len().to_u32()
+    for j in 0u32..rows {
+        let v = j.to_f32() / rings.to_f32() // 0 = closed apex of shoulder sleevehead, 0.14 = deltoid cap, 1 = cuff
+        // Smooth hemisphere dome closure over the top shoulder sleevehead (v = 0..0.15)!
+        let cap_u = sat(v / 0.15)
+        let cap_rad = (cap_u * PI * 0.5).sin()
+        let cap_drop = 0.044 * (1.0 - (cap_u * PI * 0.5).cos())
+        let arm_v = hi(0.0, (v - 0.15) / 0.85)
+        // Axis sweeps naturally from shoulder seam over rounded cap down to hanging wrist cuff!
+        let cy = -0.072 - cap_drop - arm_v * 0.512
+        let cz = side * (0.168 + 0.036 * cap_rad + 0.022 * (arm_v * PI).sin() - 0.012 * arm_v)
+        let cx = 0.042 + 0.012 * (arm_v * PI).sin() + 0.008 * arm_v
+        let base_rx = mixf(0.052, 0.034, arm_v)
+        let base_rz = mixf(0.058, 0.040, arm_v)
+        let rx = hi(0.001, base_rx * cap_rad)
+        let rz = hi(0.001, base_rz * cap_rad)
+        // Authentic soft woven-wool elbow drape creases around mid-sleeve!
+        let elbow_fold = 0.0052 * ((arm_v - 0.48) * 34.0).sin() * bell((arm_v - 0.50) / 0.14) * smooth(0.15, 0.25, v)
+        for i in 0u32..cols {
+            let ang = TAU * i.to_f32() / segs.to_f32()
+            let ca = ang.cos(); let sa = ang.sin()
+            let fold = elbow_fold * (0.4 + 0.6 * hi(0.0, ca))
+            let px = cx + ca * (rx + fold)
+            let pz = cz + sa * (rz + fold * 0.7)
+            let py = cy
+            let wp = fd_blazer_xform(pivot, b_rot, vec(px, py, pz), time)
+            let _ = fd_vtx(mut m, wp, vec(ca, 0.0, sa), vec(px, py, pz), FD_JACKET_HANG, 0.0, 0.0)
+        }
+    }
+    fd_recompute_grid_normals(mut m, start, cols, rows, true, true)
+    for j in 0u32..rings {
+        for i in 0u32..segs {
+            let a = start + j * cols + i
+            quad(mut m, a, a + cols, a + cols + 1, a + 1, FD_KIND_WORLD)
+        }
+    }
+    // Recessed dark obsidian-silk lining cap inside sleeve cuff!
+    let c_center = fd_blazer_xform(pivot, b_rot, vec(0.050, -0.618, side * 0.192), time)
+    let c_top = fd_blazer_xform(pivot, b_rot, vec(0.050, -0.628, side * 0.192), time)
+    fd_cyl(mut m, c_top, c_center, 0.031, 0.031, 16, FD_BLAZER_SATIN, 0.0)
+    // 3 stacked kissing matte-black horn surgeon cuff buttons on outer wrist vent!
+    for b_idx in 0i32..3 {
+        let by = -0.594 + b_idx.to_f32() * 0.017
+        let b_pos = fd_blazer_xform(pivot, b_rot, vec(0.068, by, side * 0.220), time)
+        let b_dir = basis_mul(b_rot, unit(vec(0.65, 0.0, side * 0.76)))
+        fd_cyl(mut m, b_pos, add(b_pos, scale(b_dir, 0.0055)), 0.0068, 0.0062, 14, FD_BLAZER_BTN, 0.0)
+    }
+}
+
+priv fn fd_build_black_blazer(mut m: Mesh, cab_o: V, cab_r: Basis, time: f32) {
+    // Brushed brass wall bracket & mounting peg on the top right steel panel of the filing cabinet!
+    let bracket = fd_xform(cab_o, cab_r, vec(0.227, 1.258, 0.010))
+    fd_box(mut m, bracket, vec(0.005, 0.022, 0.014), cab_r, FD_BRASS, 0.0, 0.0, 0.002)
+    fd_cyl(mut m, fd_xform(cab_o, cab_r, vec(0.228, 1.258, 0.010)),
+           fd_xform(cab_o, cab_r, vec(0.278, 1.258, 0.010)), 0.0055, 0.0055, 12, FD_BRASS, 0.0)
+    fd_sphere(mut m, fd_xform(cab_o, cab_r, vec(0.281, 1.258, 0.010)), 0.008, cab_r, 10, 8, FD_BRASS, 0.0)
+
+    let pivot = fd_xform(cab_o, cab_r, vec(0.264, 1.256, 0.010))
+    let sway_rad = rad(2.3 * (time * 1.85 + 0.4).sin() + 0.95 * (time * 3.2).cos())
+    let sway_rot = euler(sway_rad * 0.65, 0.0, sway_rad * 0.35)
+    let b_rot = compose(cab_r, sway_rot)
+
+    // Turned brass suit hanger hook + ergonomic curved walnut wishbone hanger!
+    fd_tube(mut m, fd_blazer_xform(pivot, b_rot, vec(0.0, 0.010, 0.0), time),
+            fd_blazer_xform(pivot, b_rot, vec(0.016, 0.004, 0.0), time),
+            fd_blazer_xform(pivot, b_rot, vec(0.016, -0.028, 0.0), time),
+            fd_blazer_xform(pivot, b_rot, vec(0.028, -0.070, 0.0), time), 0.0038, 12, 10, FD_BRASS)
+    fd_tube(mut m, fd_blazer_xform(pivot, b_rot, vec(0.036, -0.104, -0.188), time),
+            fd_blazer_xform(pivot, b_rot, vec(0.032, -0.052, -0.072), time),
+            fd_blazer_xform(pivot, b_rot, vec(0.032, -0.052,  0.072), time),
+            fd_blazer_xform(pivot, b_rot, vec(0.036, -0.104,  0.188), time), 0.012, 20, 12, FD_WALNUT)
+    fd_box(mut m, fd_blazer_xform(pivot, b_rot, vec(0.030, -0.068, 0.0), time),
+           vec(0.011, 0.013, 0.034), b_rot, FD_WALNUT, 0.0, 0.0, 0.004)
+    fd_cyl(mut m, fd_blazer_xform(pivot, b_rot, vec(0.034, -0.120, -0.148), time),
+           fd_blazer_xform(pivot, b_rot, vec(0.034, -0.120,  0.148), time), 0.0036, 0.0036, 8, FD_CHROME, 0.0)
+
+    // Back shell & lush dark obsidian-silk interior lining cavity!
+    let nu = 22u32; let nv = 24u32
+    let cols = nu + 1; let rows = nv + 1
+    let start_b = m.points.len().to_u32()
+    for j in 0u32..rows {
+        let v = j.to_f32() / nv.to_f32()
+        for i in 0u32..cols {
+            let u = i.to_f32() / nu.to_f32() * 2.0 - 1.0
+            let z = u * (0.188 - 0.012 * bell((v - 0.56) / 0.24) + 0.006 * smooth(0.70, 1.0, v))
+            let y0 = -0.040 - 0.064 * u * u
+            let y = mixf(y0, -0.665, v)
+            let arch = 0.018 * (1.0 - u * u)
+            let pleat = 0.005 * (u * 8.0 + v * 1.5).sin() * smooth(0.15, 0.80, v)
+            let x = 0.010 + arch + pleat
+            let wp = fd_blazer_xform(pivot, b_rot, vec(x, y, z), time)
+            let _ = fd_vtx(mut m, wp, vec(1.0, 0.0, 0.0), vec(x, y, z), FD_BLAZER_SATIN, 0.0, 0.0)
+        }
+    }
+    fd_recompute_grid_normals(mut m, start_b, cols, rows, false, false)
+    for j in 0u32..nv {
+        for i in 0u32..nu {
+            let a = start_b + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, FD_KIND_WORLD)
+        }
+    }
+    // Tiny woven gold-on-black couture designer neck label stitched inside the obsidian-silk collar!
+    fd_box(mut m, fd_blazer_xform(pivot, b_rot, vec(0.030, -0.094, 0.0), time),
+           vec(0.002, 0.010, 0.022), b_rot, FD_BRASS, 0.0, 0.0, 0.001)
+
+    // Seamless sculpted stand-up & turned-down wool collar wrapping smoothly around the neck!
+    fd_blazer_collar(mut m, pivot, b_rot, time)
+
+    // Sculpted tailored left & right open front quarters + 3D folded notched lapels + seamless dome-cap sleeves!
+    for side in [-1.0f32, 1.0f32] {
+        fd_blazer_panel(mut m, pivot, b_rot, side, time)
+        fd_blazer_lapel(mut m, pivot, b_rot, side, time)
+        fd_blazer_sleeve(mut m, pivot, b_rot, side, time)
+        // Smooth structured padded shoulder bridge blending collar seamlessly into rounded sleevehead dome!
+        fd_tube(mut m, fd_blazer_xform(pivot, b_rot, vec(0.044, -0.068, side * 0.068), time),
+                fd_blazer_xform(pivot, b_rot, vec(0.044, -0.078, side * 0.118), time),
+                fd_blazer_xform(pivot, b_rot, vec(0.044, -0.090, side * 0.158), time),
+                fd_blazer_xform(pivot, b_rot, vec(0.044, -0.110, side * 0.184), time), 0.025, 12, 14, FD_JACKET_HANG)
+        // Sleek sculpted lower jetted pocket flap with crisp beveled edge & recessed pocket welt!
+        let fp = fd_blazer_xform(pivot, b_rot, vec(0.080, -0.495, side * 0.098), time)
+        let f_rot = compose(b_rot, euler(0.0, 0.0, rad(-4.0)))
+        fd_box(mut m, fp, vec(0.0055, 0.019, 0.054), f_rot, FD_JACKET_HANG, 1.0, 0.0, 0.0025)
+        fd_box(mut m, fd_blazer_xform(pivot, b_rot, vec(0.077, -0.476, side * 0.098), time),
+               vec(0.0045, 0.003, 0.054), f_rot, FD_BLAZER_SATIN, 0.0, 0.0, 0.001)
+    }
+    // Sleek angled left breast welt pocket + subtle crisp folded ivory silk pocket square peek!
+    let wp_rot = compose(b_rot, euler(rad(-8.0), 0.0, 0.0))
+    fd_box(mut m, fd_blazer_xform(pivot, b_rot, vec(0.092, -0.246, 0.106), time),
+           vec(0.0048, 0.006, 0.038), wp_rot, FD_JACKET_HANG, 1.0, 0.0, 0.0018)
+    fd_box(mut m, fd_blazer_xform(pivot, b_rot, vec(0.090, -0.237, 0.106), time),
+           vec(0.003, 0.005, 0.030), wp_rot, FD_KEYCAP, 0.0, 0.0, 0.001)
+
+    // 2 Front sculpted matte-black horn buttons cleanly exposed along the right placket!
+    let btn_n = basis_mul(b_rot, vec(1.0, 0.0, 0.0))
+    for by in [-0.392f32, -0.486f32] {
+        let bp = fd_blazer_xform(pivot, b_rot, vec(0.089, by, -0.034), time)
+        fd_cyl(mut m, bp, add(bp, scale(btn_n, 0.007)), 0.0115, 0.0105, 16, FD_BLAZER_BTN, 0.0)
+        fd_cyl(mut m, add(bp, scale(btn_n, 0.0048)), add(bp, scale(btn_n, 0.0082)), 0.0074, 0.0074, 12, FD_BLAZER_SATIN, 0.0)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Real 3D Plasma Characters (Anime Guap, Small Flying Guap, Loose Oversized
+// Giant Guap with Proportional Shadowed Head, Guapagatchi from scene/stage.p9!)
+// -----------------------------------------------------------------------------
+
+priv fn fd_append_zup_mesh(mut dst: Mesh, src: Mesh, pos: V, yaw_deg: f32, pitch_deg: f32, roll_deg: f32,
+                           sc: f32, pivot_zup: V, kind: u32) {
+    let base = dst.points.len().to_u32()
+    let rot = euler(rad(pitch_deg), rad(yaw_deg), rad(roll_deg))
+    let is_giant = kind == FD_KIND_GIANT
+    for v in src.points {
+        let q = sub(v.p, pivot_zup)
+        let yup = vec(q.x, q.z, -q.y)
+        let nup = vec(v.n.x, v.n.z, -v.n.y)
+        if is_giant {
+            // Canonical Giant Guap (Image 2 & 3):
+            // 1. Proportional strong head (NEVER tiny!) completely shrouded in shadow.
+            // 2. VERY LOOSE, OVERSIZED, BOXY 90s tailored pinstripe suit — straight wide coat hang
+            //    with ZERO pinched waist, heavy baggy sleeves & wide puddle-draped trousers!
+            let head_mask = smooth(1.48, 1.60, yup.y)
+            let waist_loosen = 1.0 + 0.28 * bell((yup.y - 1.02) / 0.30)
+            let baggy_legs = 1.0 + 0.16 * (1.0 - smooth(0.45, 1.08, yup.y))
+            let sx = mixf(1.22 * waist_loosen * baggy_legs, 1.15, head_mask)
+            let sz = mixf(1.20 * waist_loosen * baggy_legs, 1.15, head_mask)
+            let sy = mixf(1.00, 1.04, head_mask)
+            let ang = yup.z.atan2(yup.x)
+            let cloth_zone = (1.0 - head_mask) * smooth(0.15, 0.35, yup.y)
+            let drape_ripple = 0.016 * (ang * 6.0 + yup.y * 3.6).sin() * cloth_zone
+            // Extra heavy sleeve drape hang along outer arms so sleeves read baggy & effortless!
+            let arm_drape = -0.026 * smooth(0.22, 0.38, absf(yup.x)) * bell((yup.y - 1.16) / 0.22) * (1.0 - head_mask)
+            yup = vec(yup.x * sx + drape_ripple * yup.x.signum(), yup.y * sy + arm_drape, yup.z * sz + drape_ripple * 0.6)
+            nup = unit(vec(nup.x / sx, nup.y / sy, nup.z / sz))
+        }
+        let wp = add(pos, scale(basis_mul(rot, yup), sc))
+        let wn = unit(basis_mul(rot, nup))
+        dst.points.push(Vertex { p: wp, n: wn, local: v.local, attr: v.attr })
+    }
+    for f in src.faces {
+        dst.faces.push(Face { a: base + f.a, b: base + f.b, c: base + f.c, kind })
+    }
+}
+
+// Cool standing hands-in-pockets pose for Hero Anime Guap & Loose-Suited Giant Guap (with living animation!)
+priv fn fd_cool_guap_pose(anchors: [V], giant: bool, time: f32) -> Pose {
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let breath = (time * (if giant { 0.85 } else { 1.45 })).sin()
+    let glance = if giant { 2.5 * (time * 0.45).sin() } else { 4.2 * (time * 0.72 - 0.5).sin() }
+    let sway = if giant { 0.0 } else { 0.9 * (time * 0.95).sin() }
+
+    let pelvis = rot(1.5 + 0.4 * breath, (if giant { 1.5 } else { -2.5 }) + sway, if giant { 5.0 } else { -8.0 })
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, pelvis)
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(2.0 + 0.6 * breath, -1.0, 4.0))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, rot(3.0 + 1.1 * breath, 0.5, 6.0))
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(2.0 - 0.5 * breath, 0.0, -4.0 + glance * 0.35))
+    let head_rot = if giant { rot(11.0 + 0.8 * breath, 3.0, -8.0 + glance) }
+                   else { rot(2.0 + 0.8 * (time * 1.1).cos(), -2.0, -19.0 + glance) }
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        let leg_splay = if giant { -s * 8.5 } else { -s * 5.2 }
+        let thigh_r = rot(if side == 0 { -2.5 } else { 3.0 }, leg_splay, s * 6.5)
+        let shin_r = rot(if side == 0 { 2.5 } else { -2.0 }, leg_splay * 0.4, s * 5.0)
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, thigh_r)
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, shin_r)
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(0.0, 0.0, s * 7.5))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(0.0, 0.0, s * 7.5))
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, rot(2.0 + 0.8 * breath, s * 1.0, 4.0))
+        let rest_u = vec(s * 0.079, 0.023, -0.281)
+        let rest_f = vec(s * 0.081, -0.053, -0.259)
+        // Giant Guap wears his loose oversized suit relaxed & heavy (natural straight hang, zero bowed elbows!)
+        let targ_u = if giant { vec(s * 0.068, 0.018, -0.288) } else { vec(s * 0.096, 0.030, -0.276) }
+        let targ_f = if giant { vec(-s * 0.066, -0.048, -0.272) } else { vec(-s * 0.116, -0.046, -0.256) }
+        let upper_r = swing(rest_u, targ_u)
+        let fore_r = swing(rest_f, targ_f)
+        let hand_r = compose(fore_r, rot(-6.0, s * 6.0, 0.0))
+        connect(mut pose, UPPER_R + e, vec(s * 0.193, 0.0, 1.465), CLAVICLE_R + e, upper_r)
+        connect(mut pose, FORE_R + e, vec(s * 0.272, 0.023, 1.184), UPPER_R + e, fore_r)
+        connect(mut pose, HAND_R + e, vec(s * 0.353, -0.03, 0.925), FORE_R + e, hand_r)
+        let hj = pose.joints[(HAND_R + e).to_u64()]
+        hj.pos = add(hj.pos, vec(-s * 0.032, 0.028, 0.022))
+        pose.joints[(HAND_R + e).to_u64()] = hj
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        let phase = k.to_f32() * 0.55
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            let fj = (j + 1).to_f32()
+            let wind_side = (2.8 + 2.2 * fj) * (time * 2.6 + phase - fj * 0.5).sin()
+            let wind_back = 1.5 + 1.6 * fj * (time * 1.9 + phase).cos()
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent,
+                    compose(head_rot, rot(wind_back, wind_side, 0.0)))
+        }
+    }
+    pose
+}
+
+priv fn fd_fly_guap_pose(anchors: [V], time: f32) -> Pose {
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let bob = (time * 3.2).sin()
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(-6.0 + 2.0 * bob, 0.0, 0.0))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(-10.0, 0.0, 0.0))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, rot(-14.0, 0.0, 0.0))
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(-24.0, 0.0, 0.0))
+    let head_rot = rot(-36.0 + 3.0 * bob, 0.0, 0.0)
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, rot(if side == 0 { 10.0 + 3.0 * bob } else { -12.0 - 2.0 * bob }, s * 2.0, 0.0))
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, rot(if side == 0 { 16.0 } else { 30.0 }, 0.0, 0.0))
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(34.0, 0.0, 0.0))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(34.0, 0.0, 0.0))
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, rot(-12.0, 0.0, 0.0))
+        let ur = if side == 1 { rot(50.0, 10.0, 0.0) } else { rot(-28.0, -10.0, 0.0) }
+        connect(mut pose, UPPER_R + e, vec(s * 0.193, 0.0, 1.465), CLAVICLE_R + e, ur)
+        connect(mut pose, FORE_R + e, vec(s * 0.272, 0.023, 1.184), UPPER_R + e, ur)
+        connect(mut pose, HAND_R + e, vec(s * 0.353, -0.03, 0.925), FORE_R + e, ur)
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    for k in 0u64..12u64 {
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            let flutter = 8.0 * (time * 8.5 + k.to_f32() * 0.7 - j.to_f32()).sin()
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_rot, rot(18.0 + flutter, 0.0, 0.0)))
+        }
+    }
+    pose
+}
+
+priv fn fd_build_guap_model(stage_lod: bool, crowd_lod: bool) -> Model {
+    let m = model_new()
+    m.stage = stage_lod
+    m.crowd = crowd_lod
+    face(mut m)
+    tailor(mut m)
+    carry_hand(mut m, -1.0)
+    carry_hand(mut m, 1.0)
+    hair(mut m)
+    m
+}
+
+priv fn fd_build_briefcase_mesh() -> Mesh {
+    let m = model_new()
+    carry_luggage(mut m)
+    let pose = Pose { joints: [Joint {}; 59], active: false }
+    pose_mesh(move m, pose)
+}
+
+struct GuapagatchiCache {
+    mesh: Mesh,
+    pivot: V,
+    height: f32
+}
+
+priv fn fd_load_guapagatchi(flight_path: str) -> GuapagatchiCache
+    needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let s = open_flight9(flight_path)?
+    let frame = 695u64
+    let min_p = splat(1.0e9); let max_p = splat(-1.0e9)
+    let g_mesh = mesh_new()
+    for p in s.patches {
+        if p.group != 3 { continue }
+        let start = g_mesh.points.len().to_u32()
+        let buf = Vec.filled(p.count, Vertex {})
+        expand9(s, frame, p, p.base, mut buf.items.slice_mut(0, p.count))
+        let cols = p.cols
+        let rows = p.count / cols
+        let wrap = (p.flags & 1) != 0
+        for r in 0u64..rows {
+            for c in 0u64..cols {
+                let k = r * cols + c
+                let pt = buf[k].p
+                min_p = vmin(min_p, pt)
+                max_p = vmax(max_p, pt)
+                let kl = if c > 0 { k - 1 } else if wrap { k + cols - 2 } else { k }
+                let kr = if c + 1 < cols { k + 1 } else if wrap { k + 2 - cols } else { k }
+                let kd = if r > 0 { k - cols } else { k }
+                let ku = if r + 1 < rows { k + cols } else { k }
+                let n = unit(cross(sub(buf[kr].p, buf[kl].p), sub(buf[ku].p, buf[kd].p)))
+                if (p.flags & 2) != 0 { n = neg(n) }
+                let v = buf[k]
+                v.n = n
+                g_mesh.points.push(v)
+            }
+        }
+        let w32 = cols.to_u32()
+        for r in 0u64..(rows - 1) {
+            for c in 0u64..(cols - 1) {
+                let a = start + (r * cols + c).to_u32()
+                let b = if (p.flags & 2) == 0 { a + 1 } else { a + w32 }
+                let c2 = a + w32 + 1
+                let d = if (p.flags & 2) == 0 { a + w32 } else { a + 1 }
+                mesh_face(mut g_mesh, a, b, c2, FD_KIND_CHAR)
+                mesh_face(mut g_mesh, c2, d, a, FD_KIND_CHAR)
+            }
+        }
+    }
+    let h_raw = hi(0.05, max_p.z - min_p.z)
+    let pivot = vec((min_p.x + max_p.x) * 0.5, (min_p.y + max_p.y) * 0.5, min_p.z)
+    GuapagatchiCache { mesh: move g_mesh, pivot, height: h_raw }
+}
+
+priv fn fd_place_guapagatchi(mut dst: Mesh, cache: GuapagatchiCache, pos: V, yaw_deg: f32, target_height: f32, time: f32) {
+    let sc = target_height / cache.height
+    let bob_yaw = yaw_deg + 7.5 * (time * 1.45 - 0.3).sin()
+    let bob_roll = 2.8 * (time * 2.15).sin()
+    let bob_pitch = 2.2 * (time * 2.9).cos()
+    fd_append_zup_mesh(mut dst, cache.mesh, pos, bob_yaw, bob_pitch, bob_roll, sc, cache.pivot, FD_KIND_CHAR)
+}
+
+// -----------------------------------------------------------------------------
+// The Vintage Field Desk Ensemble (Hero Cinema Detail!)
+// -----------------------------------------------------------------------------
+
+priv fn fd_xform(origin: V, rot: Basis, p: V) -> V { add(origin, basis_mul(rot, p)) }
+
+priv fn fd_build_field_desk_props(mut m: Mesh, desk_pos: V, desk_yaw: f32, add_phone: bool, time: f32) {
+    let drot = euler(0.0, rad(desk_yaw), rad(-2.0))
+
+    // 1. GIANT CHROME-CORNERED BLACK BRIEFCASE standing upright right behind the desk!
+    {
+        let bc = fd_build_briefcase_mesh()
+        let bc_pos = fd_xform(desk_pos, drot, vec(-0.44, -0.02, -0.58))
+        let bc_y = fd_hill_y(bc_pos.x, bc_pos.z) - 0.03
+        fd_append_zup_mesh(mut m, bc, vec(bc_pos.x, bc_y, bc_pos.z),
+                           desk_yaw + 92.0, 0.0, -2.0, 2.34, vec(-0.365, -0.046, 0.4785 - 0.279), FD_KIND_CHAR)
+    }
+
+    // 2. MID-CENTURY VINTAGE OFFICE DESK (Cream Formica top + sculpted walnut arched frame)
+    let top_h = 0.76f32
+    fd_box(mut m, fd_xform(desk_pos, drot, vec(0.0, top_h - 0.019, 0.0)), vec(0.73, 0.019, 0.34), drot, FD_DESK_TOP, 0.0, 0.0, 0.004)
+    fd_box(mut m, fd_xform(desk_pos, drot, vec(0.0, top_h - 0.064, 0.0)), vec(0.695, 0.028, 0.305), drot, FD_WALNUT, 0.0, 0.0, 0.006)
+    for sx in [-1.0f32, 1.0f32] {
+        for sz in [-1.0f32, 1.0f32] {
+            let lx = sx * 0.675; let lz = sz * 0.285
+            fd_box(mut m, fd_xform(desk_pos, drot, vec(lx, (top_h - 0.06) * 0.5 - 0.03, lz)),
+                   vec(0.028, (top_h - 0.06) * 0.5 + 0.03, 0.028), drot, FD_WALNUT, 0.0, 0.0, 0.008)
+        }
+        let ax = sx * 0.635
+        fd_box(mut m, fd_xform(desk_pos, drot, vec(ax, top_h - 0.098, 0.285)), vec(0.040, 0.026, 0.026), drot, FD_WALNUT, 0.0, 0.0, 0.011)
+        fd_box(mut m, fd_xform(desk_pos, drot, vec(ax, top_h - 0.098, -0.285)), vec(0.040, 0.026, 0.026), drot, FD_WALNUT, 0.0, 0.0, 0.011)
+        fd_box(mut m, fd_xform(desk_pos, drot, vec(sx * 0.675, top_h - 0.066, 0.0)), vec(0.026, 0.028, 0.29), drot, FD_WALNUT, 0.0, 0.0, 0.006)
+    }
+
+    // 3. PLUSH COGNAC-MUSTARD 6-BUTTON TUFTED LEATHER SWIVEL CHAIR
+    let ch_pos = fd_xform(desk_pos, drot, vec(-0.54, 0.0, 0.59))
+    let ch_ground = fd_hill_y(ch_pos.x, ch_pos.z) - 0.012
+    let ch_o = vec(ch_pos.x, ch_ground, ch_pos.z)
+    let ch_yaw = desk_yaw + 28.0
+    let ch_rot = euler(0.0, rad(ch_yaw), 0.0)
+    fd_cyl(mut m, add(ch_o, vec(0.0, 0.075, 0.0)), add(ch_o, vec(0.0, 0.435, 0.0)), 0.022, 0.020, 20, FD_CHROME, 0.0)
+    fd_cyl(mut m, add(ch_o, vec(0.0, 0.070, 0.0)), add(ch_o, vec(0.0, 0.115, 0.0)), 0.034, 0.028, 20, FD_CHROME, 0.0)
+    for k in 0u64..5 {
+        let a = rad(ch_yaw) + k.to_f32() * TAU / 5.0 + 0.35
+        let leg_a = add(ch_o, vec(a.cos() * 0.026, 0.095, a.sin() * 0.026))
+        let leg_b = add(ch_o, vec(a.cos() * 0.275, 0.056, a.sin() * 0.275))
+        fd_cyl(mut m, leg_a, leg_b, 0.015, 0.011, 12, FD_CHROME, 0.0)
+        let wh_c = add(ch_o, vec(a.cos() * 0.275, 0.028, a.sin() * 0.275))
+        fd_cyl(mut m, wh_c, leg_b, 0.008, 0.008, 10, FD_CHROME, 0.0)
+        let w_dir = vec(-a.sin(), 0.0, a.cos())
+        fd_cyl(mut m, sub(wh_c, scale(w_dir, 0.018)), add(wh_c, scale(w_dir, 0.018)), 0.026, 0.026, 16, FD_RUBBER, 0.0)
+    }
+    fd_box(mut m, fd_xform(ch_o, ch_rot, vec(0.0, 0.432, 0.0)), vec(0.11, 0.026, 0.11), ch_rot, FD_RUBBER, 0.0, 0.0, 0.005)
+    fd_pillow(mut m, fd_xform(ch_o, ch_rot, vec(0.0, 0.485, 0.02)), vec(0.245, 0.050, 0.235), ch_rot, FD_MUSTARD, 1.0, false)
+    let back_rot = euler(rad(-9.0), rad(ch_yaw), 0.0)
+    let back_c = fd_xform(ch_o, ch_rot, vec(0.0, 0.775, -0.205))
+    fd_pillow(mut m, back_c, vec(0.242, 0.248, 0.052), back_rot, FD_MUSTARD, 2.0, true)
+    let btn_n = basis_mul(back_rot, vec(0.0, 0.0, 1.0))
+    for bx in [-0.115f32, 0.0f32, 0.115f32] {
+        for by in [-0.082f32, 0.082f32] {
+            let bp = add(back_c, basis_mul(back_rot, vec(bx, by, 0.029)))
+            fd_cyl(mut m, bp, add(bp, scale(btn_n, 0.012)), 0.0135, 0.010, 14, FD_WALNUT, 0.0)
+        }
+    }
+    fd_box(mut m, fd_xform(ch_o, ch_rot, vec(0.0, 0.56, -0.238)), vec(0.032, 0.15, 0.010), back_rot, FD_CHROME, 0.0, 0.0, 0.003)
+    for sx in [-1.0f32, 1.0f32] {
+        let a0 = fd_xform(ch_o, ch_rot, vec(sx * 0.232, 0.66, -0.18))
+        let a1 = fd_xform(ch_o, ch_rot, vec(sx * 0.270, 0.66, -0.02))
+        let a2 = fd_xform(ch_o, ch_rot, vec(sx * 0.270, 0.66,  0.19))
+        let a3 = fd_xform(ch_o, ch_rot, vec(sx * 0.242, 0.46,  0.15))
+        fd_tube(mut m, a0, a1, a2, a3, 0.0095, 16, 12, FD_CHROME)
+        fd_box(mut m, fd_xform(ch_o, ch_rot, vec(sx * 0.264, 0.672, 0.01)), vec(0.019, 0.010, 0.125), ch_rot, FD_MUSTARD, 0.0, 0.0, 0.005)
+    }
+
+    // 4. RETRO 1980s BEIGE CRT MONITOR (Convex Curved Glass Tube + Mechanical Keyboard + Coiled Cord!)
+    let crt_o = fd_xform(desk_pos, drot, vec(-0.41, top_h, -0.09))
+    let crt_r = euler(0.0, rad(desk_yaw + 18.0), rad(-2.0))
+    fd_cyl(mut m, crt_o, add(crt_o, vec(0.0, 0.038, 0.0)), 0.112, 0.088, 22, FD_CRT_BEIGE, 0.0)
+    fd_box(mut m, fd_xform(crt_o, crt_r, vec(0.0, 0.185, 0.01)), vec(0.162, 0.144, 0.124), crt_r, FD_CRT_BEIGE, 0.0, 0.0, 0.015)
+    fd_box(mut m, fd_xform(crt_o, crt_r, vec(0.0, 0.185, -0.125)), vec(0.112, 0.104, 0.065), crt_r, FD_CRT_BEIGE, 0.0, 0.0, 0.012)
+    // Recessed dark bezel + authentic curved convex CRT glass dome reflecting the storm sky!
+    fd_box(mut m, fd_xform(crt_o, crt_r, vec(0.0, 0.198, 0.127)), vec(0.138, 0.110, 0.008), crt_r, FD_RUBBER, 0.0, 0.0, 0.005)
+    fd_pillow(mut m, fd_xform(crt_o, crt_r, vec(0.0, 0.198, 0.128)), vec(0.128, 0.100, 0.016), crt_r, FD_CRT_SCREEN, 0.0, false)
+    // Top ventilation louvres + green power LED + metallic badge!
+    for vx in [-0.075f32, -0.045f32, -0.015f32, 0.015f32, 0.045f32, 0.075f32] {
+        fd_box(mut m, fd_xform(crt_o, crt_r, vec(vx, 0.329, -0.02)), vec(0.004, 0.002, 0.055), crt_r, FD_RUBBER, 0.0, 0.0, 0.0005)
+    }
+    fd_box(mut m, fd_xform(crt_o, crt_r, vec(0.116, 0.064, 0.135)), vec(0.007, 0.004, 0.003), crt_r, FD_LED_GRN, 0.0, 0.0, 0.001)
+    fd_box(mut m, fd_xform(crt_o, crt_r, vec(-0.105, 0.064, 0.135)), vec(0.022, 0.005, 0.002), crt_r, FD_CHROME, 0.0, 0.0, 0.001)
+    let kb_o = fd_xform(desk_pos, drot, vec(-0.44, top_h, 0.17))
+    let kb_r = euler(rad(6.0), rad(desk_yaw + 14.0), rad(-2.0))
+    fd_box(mut m, fd_xform(kb_o, kb_r, vec(0.0, 0.014, 0.0)), vec(0.172, 0.013, 0.070), kb_r, FD_CRT_BEIGE, 0.0, 0.0, 0.004)
+    for row in 0i32..4 {
+        let kz = -0.044 + row.to_f32() * 0.025
+        let cols = if row == 3 { 7i32 } else { 13i32 }
+        for col in 0i32..cols {
+            let kx = if row == 3 && col == 3 { 0.0 }
+                     else { -0.142 + col.to_f32() * (0.284 / (cols - 1).to_f32()) }
+            let kw = if row == 3 && col == 3 { 0.064f32 } else { 0.0092f32 }
+            fd_box(mut m, fd_xform(kb_o, kb_r, vec(kx, 0.028, kz)), vec(kw, 0.006, 0.0092), kb_r, FD_KEYCAP, 0.0, 0.0, 0.0018)
+        }
+    }
+    fd_tube(mut m, fd_xform(kb_o, kb_r, vec(0.05, 0.015, -0.068)), fd_xform(kb_o, kb_r, vec(0.11, 0.012, -0.13)),
+            fd_xform(crt_o, crt_r, vec(0.06, 0.016, -0.02)), fd_xform(crt_o, crt_r, vec(0.02, 0.04, -0.11)), 0.0045, 14, 8, FD_CRT_BEIGE)
+
+    // 5. Optional Black Bakelite Rotary Telephone (pure Field Desk shot)
+    if add_phone {
+        let ph_o = fd_xform(desk_pos, drot, vec(0.02, top_h, 0.05))
+        let ph_r = euler(0.0, rad(desk_yaw + 8.0), rad(-2.0))
+        fd_box(mut m, fd_xform(ph_o, ph_r, vec(0.0, 0.036, 0.0)), vec(0.088, 0.036, 0.095), ph_r, FD_PHONE_BLK, 0.0, 0.0, 0.012)
+        fd_cyl(mut m, fd_xform(ph_o, ph_r, vec(0.0, 0.062, 0.048)), fd_xform(ph_o, ph_r, vec(0.0, 0.082, 0.068)), 0.044, 0.042, 24, FD_CHROME, 0.0)
+        fd_cyl(mut m, fd_xform(ph_o, ph_r, vec(0.0, 0.068, 0.054)), fd_xform(ph_o, ph_r, vec(0.0, 0.084, 0.070)), 0.032, 0.032, 24, FD_KEYCAP, 0.0)
+        fd_cyl(mut m, fd_xform(ph_o, ph_r, vec(0.0, 0.074, 0.060)), fd_xform(ph_o, ph_r, vec(0.0, 0.086, 0.072)), 0.016, 0.016, 18, FD_PHONE_BLK, 0.0)
+        fd_tube(mut m, fd_xform(ph_o, ph_r, vec(-0.105, 0.088, -0.02)), fd_xform(ph_o, ph_r, vec(-0.055, 0.118, -0.02)),
+                fd_xform(ph_o, ph_r, vec(0.055, 0.118, -0.02)), fd_xform(ph_o, ph_r, vec(0.105, 0.088, -0.02)), 0.015, 14, 12, FD_PHONE_BLK)
+        fd_cyl(mut m, fd_xform(ph_o, ph_r, vec(-0.105, 0.072, -0.02)), fd_xform(ph_o, ph_r, vec(-0.105, 0.096, -0.02)), 0.028, 0.022, 16, FD_PHONE_BLK, 0.0)
+        fd_cyl(mut m, fd_xform(ph_o, ph_r, vec( 0.105, 0.072, -0.02)), fd_xform(ph_o, ph_r, vec( 0.105, 0.096, -0.02)), 0.028, 0.022, 16, FD_PHONE_BLK, 0.0)
+        fd_tube(mut m, fd_xform(ph_o, ph_r, vec(-0.105, 0.068, -0.01)), fd_xform(ph_o, ph_r, vec(-0.14, 0.015, 0.05)),
+                fd_xform(ph_o, ph_r, vec(-0.11, 0.012, 0.08)), fd_xform(ph_o, ph_r, vec(-0.08, 0.022, 0.03)), 0.0055, 14, 8, FD_PHONE_BLK)
+    }
+
+    // 6. VINTAGE WALNUT TABLETOP RADIO (Backlit Amber Dial + Crimson Needle + Brass Bezel + Antenna!)
+    let rad_o = fd_xform(desk_pos, drot, vec(0.39, top_h, -0.03))
+    let rad_r = euler(0.0, rad(desk_yaw - 6.0), rad(-2.0))
+    fd_box(mut m, fd_xform(rad_o, rad_r, vec(0.0, 0.096, 0.0)), vec(0.152, 0.096, 0.082), rad_r, FD_WALNUT, 0.0, 0.0, 0.011)
+    fd_box(mut m, fd_xform(rad_o, rad_r, vec(-0.043, 0.104, 0.080)), vec(0.084, 0.066, 0.004), rad_r, FD_BRASS, 0.0, 0.0, 0.002)
+    fd_box(mut m, fd_xform(rad_o, rad_r, vec(-0.043, 0.104, 0.082)), vec(0.080, 0.062, 0.004), rad_r, FD_RADIO_GRILLE, 0.0, 0.0, 0.002)
+    fd_box(mut m, fd_xform(rad_o, rad_r, vec( 0.084, 0.125, 0.080)), vec(0.045, 0.033, 0.004), rad_r, FD_BRASS, 0.0, 0.0, 0.002)
+    fd_box(mut m, fd_xform(rad_o, rad_r, vec( 0.084, 0.125, 0.082)), vec(0.041, 0.029, 0.004), rad_r, FD_RADIO_DIAL, 0.0, 0.0, 0.002)
+    fd_box(mut m, fd_xform(rad_o, rad_r, vec( 0.078, 0.125, 0.0865)), vec(0.002, 0.025, 0.001), rad_r, FD_RADIO_NEEDLE, 0.0, 0.0, 0.0005)
+    let rn = basis_mul(rad_r, vec(0.0, 0.0, 1.0))
+    for kx in [0.064f32, 0.110f32] {
+        let kp = fd_xform(rad_o, rad_r, vec(kx, 0.052, 0.082))
+        fd_cyl(mut m, kp, add(kp, scale(rn, 0.018)), 0.016, 0.014, 20, FD_BRASS, 0.0)
+        fd_cyl(mut m, add(kp, scale(rn, 0.016)), add(kp, scale(rn, 0.020)), 0.010, 0.009, 16, FD_WALNUT, 0.0)
+    }
+    let ant_a = fd_xform(rad_o, rad_r, vec(0.105, 0.190, -0.045))
+    let ant_b = fd_xform(rad_o, rad_r, vec(0.125, 0.560, -0.075))
+    fd_cyl(mut m, ant_a, ant_b, 0.0032, 0.0014, 10, FD_CHROME, 0.0)
+    fd_sphere(mut m, ant_b, 0.0045, Basis {}, 8, 6, FD_CHROME, 0.0)
+
+    // 7. ANTIQUE WORLD GLOBE ON GRADUATED BRASS MERIDIAN & TURNED PEDESTAL
+    let gl_o = fd_xform(desk_pos, drot, vec(0.64, top_h, -0.05))
+    fd_cyl(mut m, gl_o, add(gl_o, vec(0.0, 0.022, 0.0)), 0.088, 0.076, 26, FD_WALNUT, 0.0)
+    fd_cyl(mut m, add(gl_o, vec(0.0, 0.020, 0.0)), add(gl_o, vec(0.0, 0.078, 0.0)), 0.024, 0.016, 20, FD_BRASS, 0.0)
+    let gl_c = add(gl_o, vec(0.0, 0.228, 0.0))
+    let gl_rot = euler(rad(23.5), rad(desk_yaw + 38.0), rad(-18.0))
+    fd_sphere(mut m, gl_c, 0.145, gl_rot, 40, 28, FD_GLOBE_MAP, 0.0)
+    let mer_r = euler(0.0, rad(desk_yaw + 16.0), rad(-18.0))
+    fd_tube(mut m, add(gl_c, basis_mul(mer_r, vec(0.0, -0.156, 0.0))),
+            add(gl_c, basis_mul(mer_r, vec(0.215, -0.152, 0.0))),
+            add(gl_c, basis_mul(mer_r, vec(0.215,  0.152, 0.0))),
+            add(gl_c, basis_mul(mer_r, vec(0.0,  0.156, 0.0))), 0.0072, 20, 12, FD_BRASS)
+    fd_cyl(mut m, add(gl_c, basis_mul(mer_r, vec(0.0, -0.165, 0.0))), add(gl_c, basis_mul(mer_r, vec(0.0, -0.140, 0.0))), 0.008, 0.008, 12, FD_BRASS, 0.0)
+    fd_cyl(mut m, add(gl_c, basis_mul(mer_r, vec(0.0,  0.140, 0.0))), add(gl_c, basis_mul(mer_r, vec(0.0,  0.165, 0.0))), 0.008, 0.008, 12, FD_BRASS, 0.0)
+
+    // 8. GLOSSY CRIMSON-RED ENAMEL METAL TOOLBOX UNDER THE DESK
+    let tb_p = fd_xform(desk_pos, drot, vec(0.18, 0.0, 0.14))
+    let tb_o = vec(tb_p.x, fd_hill_y(tb_p.x, tb_p.z) - 0.015, tb_p.z)
+    let tb_r = euler(0.0, rad(desk_yaw + 8.0), rad(-2.0))
+    fd_box(mut m, fd_xform(tb_o, tb_r, vec(0.0, 0.105, 0.0)), vec(0.205, 0.105, 0.102), tb_r, FD_TOOLBOX_RED, 0.0, 0.0, 0.008)
+    fd_box(mut m, fd_xform(tb_o, tb_r, vec(0.0, 0.210, 0.0)), vec(0.206, 0.005, 0.103), tb_r, FD_RUBBER, 0.0, 0.0, 0.001)
+    fd_box(mut m, fd_xform(tb_o, tb_r, vec(0.0, 0.220, 0.0)), vec(0.209, 0.016, 0.106), tb_r, FD_TOOLBOX_RED, 0.0, 0.0, 0.006)
+    for lx in [-0.108f32, 0.108f32] {
+        fd_box(mut m, fd_xform(tb_o, tb_r, vec(lx, 0.198, 0.106)), vec(0.014, 0.028, 0.006), tb_r, FD_CHROME, 0.0, 0.0, 0.002)
+    }
+    fd_tube(mut m, fd_xform(tb_o, tb_r, vec(-0.072, 0.234, 0.0)), fd_xform(tb_o, tb_r, vec(-0.072, 0.284, 0.0)),
+            fd_xform(tb_o, tb_r, vec( 0.072, 0.284, 0.0)), fd_xform(tb_o, tb_r, vec( 0.072, 0.234, 0.0)), 0.0075, 14, 10, FD_TOOLBOX_RED)
+
+    // 9. TALL BEIGE 4-DRAWER STEEL FILING CABINET + COUTURE SCULPTED BLACK BLAZER!
+    let cab_p = fd_xform(desk_pos, drot, vec(1.06, 0.0, 0.04))
+    let cab_o = vec(cab_p.x, fd_hill_y(cab_p.x, cab_p.z) - 0.02, cab_p.z)
+    // Angled cleanly at -38 deg relative to desk so the bespoke Black Blazer reads in gorgeous 3/4!
+    let cab_r = euler(0.0, rad(desk_yaw - 38.0), rad(-2.0))
+    fd_box(mut m, fd_xform(cab_o, cab_r, vec(0.0, 0.655, 0.0)), vec(0.225, 0.655, 0.295), cab_r, FD_CABINET_BEIGE, 0.0, 0.0, 0.008)
+    for d in 0i32..4 {
+        let dy = 0.18 + d.to_f32() * 0.312
+        fd_box(mut m, fd_xform(cab_o, cab_r, vec(0.0, dy, 0.295)), vec(0.204, 0.141, 0.006), cab_r, FD_RUBBER, 0.0, 0.0, 0.002)
+        fd_box(mut m, fd_xform(cab_o, cab_r, vec(0.0, dy, 0.300)), vec(0.198, 0.135, 0.009), cab_r, FD_CABINET_BEIGE, 1.0, 0.0, 0.004)
+        fd_box(mut m, fd_xform(cab_o, cab_r, vec(0.0, dy + 0.056, 0.311)), vec(0.044, 0.022, 0.005), cab_r, FD_CHROME, 0.0, 0.0, 0.002)
+        fd_box(mut m, fd_xform(cab_o, cab_r, vec(0.0, dy + 0.056, 0.315)), vec(0.036, 0.015, 0.002), cab_r, FD_KEYCAP, 0.0, 0.0, 0.001)
+        fd_tube(mut m, fd_xform(cab_o, cab_r, vec(-0.042, dy - 0.018, 0.307)), fd_xform(cab_o, cab_r, vec(-0.042, dy - 0.018, 0.333)),
+                fd_xform(cab_o, cab_r, vec( 0.042, dy - 0.018, 0.333)), fd_xform(cab_o, cab_r, vec( 0.042, dy - 0.018, 0.307)), 0.0055, 10, 8, FD_CHROME)
+    }
+    // Couture tailored jet-black wool blazer hanging on the right steel panel!
+    fd_build_black_blazer(mut m, cab_o, cab_r, time)
+}
+
+fn field_desk_pure_shot(w: u64, h: u64) -> FieldDeskShot fails { std.Malformed } {
+    let m = mesh_new()
+    fd_build_terrain(mut m)
+    fd_build_foliage(mut m, 0.0)
+    let desk_pos = vec(0.62, fd_hill_y(0.62, 0.02), 0.02)
+    fd_build_field_desk_props(mut m, desk_pos, -15.0, true, 0.0)
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    let rr = rad(-10.5)
+    let .Some(camera) = lens(vec(-0.62, 1.06, 3.38), vec(0.42, 0.90, -0.12), 38.5, 0.006, vec(rr.sin(), rr.cos(), 0.0))
+        else { fail std.Malformed { at: 2 } }
+    FieldDeskShot { mesh: move m, camera, aspect: w.to_f32() / h.to_f32(), time: 0.0 }
+}
+
+// -----------------------------------------------------------------------------
+// Rolling California Hillside Terrain + 56k Wind-Rippled Grass + Lush Sagebrush
+// -----------------------------------------------------------------------------
+
+priv fn fd_build_terrain(mut m: Mesh) {
+    let nx = 108u32
+    let nz = 108u32
+    let start = m.points.len().to_u32()
+    let cols = nx + 1
+    for j in 0u32..(nz + 1) {
+        let vz = j.to_f32() / nz.to_f32()
+        let z = 6.0 - 152.0 * (0.14 * vz + 0.86 * vz * vz * vz)
+        let span_x = 13.0 + hi(0.0, -z) * 1.45
+        for i in 0u32..cols {
+            let ux = i.to_f32() / nx.to_f32() * 2.0 - 1.0
+            let x = ux * span_x
+            let y = fd_hill_y(x, z)
+            let n = fd_hill_normal(x, z)
+            let _ = fd_vtx(mut m, vec(x, y, z), n, vec(x, y, z), FD_TERRAIN, 0.0, 0.0)
+        }
+    }
+    for j in 0u32..nz {
+        for i in 0u32..nx {
+            let a = start + j * cols + i
+            quad(mut m, a, a + 1, a + cols + 1, a + cols, FD_KIND_WORLD)
+        }
+    }
+
+    let rng = Stream { state: 0x3b81f421 }
+    let oaks: [[f32; 3]; 14] = [
+        [-42.0, -56.0, 1.05], [-37.0, -59.0, 0.78], [-27.5, -64.0, 1.15], [-22.0, -67.0, 0.75],
+        [-14.5, -70.0, 0.95], [-8.5, -68.0, 0.70], [-48.0, -78.0, 1.35], [-31.0, -82.0, 1.18],
+        [-4.0, -58.0, 0.65], [2.5, -62.0, 0.72], [36.0, -74.0, 1.10], [43.0, -68.0, 0.90],
+        [50.0, -80.0, 1.25], [-55.0, -90.0, 1.42]
+    ]
+    for ok in oaks {
+        let ox = ok[0]; let oz = ok[1]; let r = ok[2]
+        let oy = fd_hill_y(ox, oz)
+        fd_cyl(mut m, vec(ox, oy - 0.15, oz), vec(ox, oy + r * 0.48, oz), r * 0.12, r * 0.08, 6, FD_WALNUT, 0.0)
+        for _ in 0u32..10 {
+            let ang = rng.next() * TAU
+            let d = r * (0.15 + 0.85 * rng.next())
+            let dx = ang.cos() * d
+            let dz = ang.sin() * d * 0.85
+            let dy = r * (0.42 + 0.46 * rng.next())
+            let pr = r * (0.30 + 0.24 * rng.next())
+            fd_sphere(mut m, vec(ox + dx, oy + dy, oz + dz), pr, Basis {}, 8, 6, FD_OAK_TREE, 0.0)
+        }
+    }
+}
+
+priv fn fd_grass_blade(mut m: Mesh, base: V, h: f32, w: f32, yaw: f32, bend: f32, shade: f32) {
+    let cx = yaw.cos(); let sx = yaw.sin()
+    let side = vec(-sx * w * 0.5, 0.0, cx * w * 0.5)
+    let dir = vec(cx, 0.0, sx)
+    let p0l = sub(base, side); let p0r = add(base, side)
+    let mid = add(add(base, vec(0.0, h * 0.56, 0.0)), scale(dir, h * bend * 0.42))
+    let p1l = sub(mid, scale(side, 0.52)); let p1r = add(mid, scale(side, 0.52))
+    let tip = add(add(base, vec(0.0, h * 0.90, 0.0)), scale(dir, h * bend * 1.12))
+    let n = unit(vec(-sx * 0.18, 0.96, cx * 0.18))
+    let a = fd_vtx(mut m, p0l, n, vec(0.0, 0.0, shade), FD_GRASS, shade, 0.0)
+    let b = fd_vtx(mut m, p0r, n, vec(1.0, 0.0, shade), FD_GRASS, shade, 0.0)
+    let c = fd_vtx(mut m, p1r, n, vec(1.0, 0.55, shade), FD_GRASS, shade, 0.0)
+    let d = fd_vtx(mut m, p1l, n, vec(0.0, 0.55, shade), FD_GRASS, shade, 0.0)
+    let e = fd_vtx(mut m, tip, n, vec(0.5, 1.0, shade), FD_GRASS, shade, 0.0)
+    quad(mut m, a, b, c, d, FD_KIND_WORLD)
+    mesh_face(mut m, d, c, e, FD_KIND_WORLD)
+}
+
+// Soft organic multi-leaf California Artemisia sagebrush bush (with subtle wind rustle!)
+priv fn fd_sagebrush(mut m: Mesh, cx: f32, cz: f32, rad: f32, time: f32, mut rng: Stream) {
+    let cy = fd_hill_y(cx, cz) - 0.015
+    let stems = if rad > 0.38 { 68u32 } else if rad > 0.28 { 46u32 } else { 30u32 }
+    let gust = 0.032 * (cx * 0.65 + cz * 0.35 - time * 2.4).sin()
+    for _ in 0u32..stems {
+        let ang = rng.next() * TAU
+        let elev = 0.15 + rng.next() * 0.88
+        let len = rad * (0.38 + 0.64 * rng.next())
+        let dir = unit(vec(ang.cos() * elev.cos(), elev.sin() * 0.84, ang.sin() * elev.cos()))
+        let s0 = vec(cx + dir.x * rad * 0.08, cy, cz + dir.z * rad * 0.08)
+        for k in 0u32..9 {
+            let t = 0.22 + (k.to_f32() / 8.0) * 0.78
+            let sway = gust * t * t * rad
+            let lp = add(add(s0, scale(dir, len * t)), vec(sway, 0.0, sway * 0.35))
+            let jx = (rng.next() - 0.5) * rad * 0.12
+            let jy = (rng.next() - 0.3) * rad * 0.09
+            let jz = (rng.next() - 0.5) * rad * 0.12
+            let c = add(lp, vec(jx, jy, jz))
+            let la = rng.next() * TAU
+            let le = (rng.next() - 0.05) * 0.85
+            let ld = unit(vec(la.cos() * le.cos(), le.sin() + 0.45, la.sin() * le.cos()))
+            let lside = scale(perp(ld), rad * (0.044 + 0.026 * rng.next()))
+            let llen = rad * (0.105 + 0.062 * rng.next())
+            let tip = add(c, scale(ld, llen))
+            let mid = add(c, scale(ld, llen * 0.52))
+            let shade = 0.64 + 0.48 * sat(t * 0.78 + dir.y * 0.32) + 0.14 * (rng.next() - 0.5)
+            let n = unit(add(ld, vec(0.0, 0.84, 0.0)))
+            let ia = fd_vtx(mut m, c, n, vec(0.0, 0.0, shade), FD_SAGE, shade, 0.0)
+            let ib = fd_vtx(mut m, add(mid, lside), n, vec(1.0, 0.55, shade), FD_SAGE, shade, 0.0)
+            let ic = fd_vtx(mut m, tip, n, vec(0.5, 1.0, shade), FD_SAGE, shade, 0.0)
+            let id = fd_vtx(mut m, sub(mid, lside), n, vec(0.0, 0.55, shade), FD_SAGE, shade, 0.0)
+            mesh_face(mut m, ia, ib, ic, FD_KIND_WORLD)
+            mesh_face(mut m, ia, ic, id, FD_KIND_WORLD)
+        }
+    }
+}
+
+priv fn fd_build_foliage(mut m: Mesh, time: f32) {
+    let rng = Stream { state: 0x714a9c3d }
+    // 56,000 fine arched wind-rippled golden California grass blades with coherent traveling gusts!
+    for _ in 0u32..56000u32 {
+        let u = rng.next()
+        let z = if u < 0.78 { mixf(-1.6, 4.2, rng.next()) } else { mixf(-10.5, -1.6, rng.next()) }
+        let xspan = 3.2 + hi(0.0, 4.2 - z) * 0.48
+        let x = mixf(-xspan, xspan, rng.next())
+        let y = fd_hill_y(x, z) - 0.018
+        let h = mixf(0.14, 0.31, rng.next()) * (0.85 + 0.28 * sat((z + 2.0) / 5.0))
+        let w = mixf(0.0066, 0.0118, rng.next())
+        // Traveling golden wind gust waves rolling downhill across the California grass!
+        let gust = 0.5 + 0.5 * (x * 0.72 + z * 0.38 - time * 2.55).sin()
+        let micro_gust = 0.25 * (x * 1.9 - z * 1.1 - time * 4.4).cos()
+        let wind = 0.22 + 0.48 * noise(vec(x * 0.45, z * 0.45, 2.3))
+        let yaw = wind + (rng.next() - 0.5) * 1.05
+        let bend = mixf(0.38, 0.84, rng.next()) * (0.78 + 0.48 * gust + 0.16 * micro_gust)
+        let shade = 0.82 + 0.38 * rng.next()
+        fd_grass_blade(mut m, vec(x, y, z), h, w, yaw, bend, shade)
+    }
+    let shrubs: [[f32; 3]; 22] = [
+        [-1.32, 3.18, 0.58], [-1.72, 2.82, 0.52], [-0.95, 3.42, 0.44], [-1.98, 2.45, 0.46],
+        [-2.48, 1.55, 0.44], [-3.08, 0.58, 0.40], [-1.98, 0.10, 0.32],
+        [-3.65, -1.65, 0.44], [-2.35, -3.15, 0.38], [-1.05, -2.55, 0.30],
+        [ 1.38, 2.35, 0.36], [ 2.15, 2.72, 0.48], [ 2.65, 1.48, 0.38],
+        [ 3.05, -0.68, 0.36], [ 0.55, 3.15, 0.30], [-0.25, 3.35, 0.28],
+        [ 1.75, 3.25, 0.42], [ 2.45, 3.15, 0.48], [-1.52, 3.68, 0.52],
+        [-2.75, 2.35, 0.44], [ 3.55, -2.50, 0.40], [-4.50, -5.20, 0.48]
+    ]
+    for sh in shrubs {
+        fd_sagebrush(mut m, sh[0], sh[1], sh[2], time, mut rng)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Complete Animated Scene Assembly (Cached Guapagatchi for Fast Movie Streaming!)
+// -----------------------------------------------------------------------------
+
+priv fn fd_build_scene_mesh(cam_name: str, g_cache: GuapagatchiCache, time: f32) -> Mesh {
+    let m = mesh_new()
+    let with_gang = cam_name != "desk"
+    fd_build_terrain(mut m)
+    fd_build_foliage(mut m, time)
+
+    let desk_x = if with_gang { 0.90f32 } else { 0.62f32 }
+    let desk_z = if with_gang { -0.18f32 } else { 0.02f32 }
+    let desk_pos = vec(desk_x, fd_hill_y(desk_x, desk_z), desk_z)
+    let desk_yaw = -15.0f32
+    fd_build_field_desk_props(mut m, desk_pos, desk_yaw, !with_gang, time)
+
+    if with_gang {
+        let drot = euler(0.0, rad(desk_yaw), rad(-2.0))
+        let gp_pos = fd_xform(desk_pos, drot, vec(0.03, 0.76 - 0.003, 0.03))
+        fd_place_guapagatchi(mut m, g_cache, gp_pos, desk_yaw - 26.0, 0.46, time)
+
+        // 1. HERO FOREGROUND ANIME GUAP (full detail, hands-in-pockets swagger, living breeze braids!)
+        let gx = -0.80f32; let gz = 1.34f32
+        let gy = fd_hill_y(gx, gz) - 0.015
+        let hero_model = fd_build_guap_model(false, false)
+        let hero_pose = fd_cool_guap_pose(hero_model.anchors, false, time)
+        let hero_mesh = pose_mesh(move hero_model, hero_pose)
+        fd_append_zup_mesh(mut m, hero_mesh, vec(gx, gy, gz), 24.0, 0.0, 0.0, 1.0, V {}, FD_KIND_CHAR)
+
+        // 2. SMALL FLYING GUAP (soaring cleanly through open upper-left storm sky ABOVE Anime Guap's head!)
+        let fly_model = fd_build_guap_model(true, true)
+        let fly_pose = fd_fly_guap_pose(fly_model.anchors, time)
+        let fly_mesh = pose_mesh(move fly_model, fly_pose)
+        let fx = -2.28 + 0.17 * time + 0.08 * (time * 0.9).sin()
+        let fy = 2.08 + 0.095 * time + 0.10 * (time * 1.15 - 0.3).sin()
+        let fz = -1.08 - 0.08 * time
+        let f_bank = 26.0 + 10.0 * (time * 1.15).cos()
+        fd_append_zup_mesh(mut m, fly_mesh, vec(fx, fy, fz), 54.0 + 6.0 * (time * 0.9).sin(), -46.0, f_bank, 0.22, vec(0.0, 0.0, 0.92), FD_KIND_CHAR)
+
+        // 3. GIANT GUAP / TALLEST (loose boxy oversized 90s pinstripe suit + proportional shadowed head!)
+        let giant_model = fd_build_guap_model(true, false)
+        let giant_pose = fd_cool_guap_pose(giant_model.anchors, true, time)
+        let giant_mesh = pose_mesh(move giant_model, giant_pose)
+        fd_append_zup_mesh(mut m, giant_mesh, vec(13.8, -11.4, -49.0), -20.0, 0.0, 0.0, 15.2, V {}, FD_KIND_GIANT)
+    }
+    m
+}
+
+fn field_desk_mesh(cam_name: str, flight_path: str) -> Mesh needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let gc = fd_load_guapagatchi(flight_path)?
+    fd_build_scene_mesh(cam_name, gc, 0.0)
+}
+
+// -----------------------------------------------------------------------------
+// Premium Sky Clouds, Valley Mist, True 1-Bounce GI & Raytraced Reflections
+// -----------------------------------------------------------------------------
+
+priv fn fd_fbm(p: V, octs: u32) -> f32 {
+    let sum = 0.0f32; let amp = 0.5f32; let q = p
+    for _ in 0u32..octs {
+        sum += amp * noise(q)
+        q = add(scale(q, 2.04), vec(13.7, 7.1, 5.3))
+        amp *= 0.5
+    }
+    sum
+}
+
+priv fn fd_cloud_field(u: f32, v: f32) -> f32 {
+    let w1 = fd_fbm(vec(u * 0.55, v * 0.55, 1.3), 3)
+    let w2 = fd_fbm(vec(u * 0.55 + 4.3, v * 0.55 - 2.7, 3.1), 3)
+    let qx = u + w1 * 0.95
+    let qz = v + w2 * 0.95
+    let macro_c = fd_fbm(vec(qx * 0.82, qz * 0.82, 2.1), 4)
+    let billows = fd_fbm(vec(qx * 2.15 + 1.9, qz * 2.15 - 3.4, 5.7), 4)
+    let wisps = fd_fbm(vec(qx * 5.8, qz * 5.8, 8.9), 3)
+    macro_c * 0.72 + billows * 0.44 + wisps * 0.16
+}
+
+priv fn fd_sky_color(d: V, time: f32) -> V {
+    let h = hi(0.015, d.y)
+    let sun_dir = unit(vec(0.20, 0.30, -0.93))
+    let glare = sat(dot(d, sun_dir))
+
+    let sky_hi = vec(0.56, 0.62, 0.72)
+    let sky_lo = vec(1.06, 1.05, 1.06)
+    let sky_bg = mix(sky_lo, sky_hi, ease(0.02, 0.58, h))
+    let sky_open = add(sky_bg, scale(vec(0.88, 0.82, 0.74), glare.pow(2.2)))
+
+    // Slowly rolling storm clouds drifting smoothly across the California sky!
+    let persp = 2.05 / (h + 0.16)
+    let cu = d.x * persp + 0.95 + time * 0.085
+    let cv = d.z * persp - 0.55 + time * 0.032
+    let c0 = fd_cloud_field(cu, cv)
+    let rift = 0.22 * glare.pow(2.4)
+    let cov = smooth(-0.28, 0.04, c0 - rift) * ease(0.005, 0.09, h)
+
+    let c_sun = fd_cloud_field(cu + 0.26, cv - 0.36)
+    let thickness = smooth(-0.24, 0.24, c0)
+    let shadow_occ = smooth(-0.20, 0.22, c_sun)
+    let edge_lit = sat((c0 - c_sun) * 2.5 + 0.35) * (1.0 - 0.52 * thickness)
+
+    let dark_belly = mix(vec(0.13, 0.15, 0.21), vec(0.24, 0.27, 0.36), ease(0.02, 0.44, h))
+    let mid_cloud = vec(0.45, 0.48, 0.56)
+    let bright_rim = mix(vec(1.05, 1.03, 1.00), vec(1.62, 1.54, 1.44), glare.pow(1.5))
+
+    let shade = sat(0.18 + 0.82 * (1.0 - shadow_occ * 0.78) * (0.42 + 0.58 * edge_lit))
+    let cloud_c = mix(dark_belly, mid_cloud, smooth(0.08, 0.56, shade))
+    cloud_c = mix(cloud_c, bright_rim, smooth(0.50, 0.94, shade + 0.26 * glare.pow(2.2) * (1.0 - thickness)))
+    let wisp_hi = smooth(-0.10, 0.16, fd_cloud_field(cu * 1.48 - 3.2 + time * 0.03, cv * 1.48 + 2.1))
+    cloud_c = mix(cloud_c, vec(0.17, 0.20, 0.27), wisp_hi * 0.34 * cov)
+
+    let col = mix(sky_open, cloud_c, cov)
+    let horizon = vec(0.68, 0.71, 0.76)
+    mix(col, horizon, ease(0.09, 0.0, d.y))
+}
+
+priv fn fd_atmosphere(col: V, p: V, dist: f32, d: V, is_giant: bool, time: f32) -> V {
+    let far_u = smooth(18.0, 125.0, dist)
+    let fog = if is_giant { 0.16f32 } else { far_u * 0.65 }
+    let haze_c = mix(vec(0.32, 0.37, 0.46), vec(0.68, 0.71, 0.76), ease(-0.02, 0.22, d.y))
+    let out = mix(col, haze_c, sat(fog))
+    if dist > 22.0 {
+        let m_noise = 0.5 + 0.5 * fd_fbm(vec(p.x * 0.13 - time * 0.28, p.y * 0.22, p.z * 0.13 + time * 0.08), 4)
+        let band = bell((p.y - 0.9) / 2.6) * smooth(24.0, 44.0, dist) * (0.45 + 0.85 * m_noise)
+        out = mix(out, vec(0.89, 0.90, 0.93), sat(band * (if is_giant { 0.92 } else { 0.40 })))
+    }
+    out
+}
+
+// Fast 1-bounce GI / reflection surface radiance estimator for realistic color bleed & true mirror reflections!
+priv fn fd_bounce_radiance(m: Mesh, h: Hit, time: f32) -> V {
+    let pt = sample(m, h)
+    let kind = m.faces[h.id.to_u64()].kind
+    let key = unit(vec(-0.54, 0.68, 0.50))
+    let nl = sat(dot(pt.n, key))
+    let sun_e = add(vec(0.32, 0.34, 0.38), scale(vec(1.25, 1.12, 0.92), nl))
+    if kind == FD_KIND_CHAR || kind == FD_KIND_GIANT {
+        return mul(pt.local, sun_e)
+    }
+    let id = (pt.attr.x + 0.5).to_u32()
+    let c = vec(0.42, 0.34, 0.22)
+    if id == FD_TERRAIN { c = vec(0.54, 0.36, 0.16) }
+    else if id == FD_GRASS { c = vec(0.68, 0.48, 0.22) }
+    else if id == FD_SAGE { c = vec(0.50, 0.56, 0.52) }
+    else if id == FD_DESK_TOP { c = vec(0.84, 0.80, 0.70) }
+    else if id == FD_WALNUT { c = vec(0.26, 0.13, 0.06) }
+    else if id == FD_MUSTARD { c = vec(0.66, 0.34, 0.05) }
+    else if id == FD_CHROME { c = fd_sky_color(unit(vec(pt.n.x, hi(0.15, pt.n.y), pt.n.z)), time) }
+    else if id == FD_TOOLBOX_RED { c = vec(0.64, 0.05, 0.05) }
+    else if id == FD_CABINET_BEIGE { c = vec(0.74, 0.65, 0.48) }
+    else if id == FD_CRT_BEIGE || id == FD_KEYCAP { c = vec(0.76, 0.71, 0.60) }
+    else if id == FD_JACKET_HANG || id == FD_BLAZER_SATIN || id == FD_PHONE_BLK || id == FD_RUBBER { c = vec(0.05, 0.055, 0.065) }
+    else if id == FD_BRASS { c = vec(0.78, 0.56, 0.22) }
+    else if id == FD_GLOBE_MAP { c = vec(0.54, 0.38, 0.18) }
+    else if id == FD_RADIO_DIAL { return vec(1.1, 0.82, 0.42) }
+    mul(c, sun_e)
+}
+
+priv fn fd_shade_character(m: Mesh, v: Vertex, n: V, g: V, wo: V, _dist: f32, is_giant: bool, time: f32, mut rng: Stream) -> V {
+    let k = (v.attr.z + 0.5).to_i32()
+    let c = v.local
+    let o = add(v.p, scale(g, if is_giant { 0.04 } else { 0.0005 }))
+
+    let key_c = unit(vec(-0.54, 0.68, 0.50))
+    let (kt, kb) = fd_onb(key_c)
+    let kr = 0.095 * rng.next().sqrt(); let kp = TAU * rng.next()
+    let key = unit(add(key_c, add(scale(kt, kr * kp.cos()), scale(kb, kr * kp.sin()))))
+    let nl = dot(n, key)
+    let vis = if nl > 0.0 && (is_giant || trace(m, Ray { o, d: key }, SOLID_MASK, 18.0, true).id < 0) { 1.0f32 } else { 0.14f32 }
+
+    // True 1-bounce indirect Global Illumination (sky light on open hemisphere + real color bleed on hits!)
+    let gi_d = fd_cosine_sample(n, rng.next(), rng.next())
+    let gi_dist = if is_giant { 4.2f32 } else { 3.5f32 }
+    let gi_h = trace(m, Ray { o, d: gi_d }, SOLID_MASK, gi_dist, false)
+    let ao = if gi_h.id < 0 { 1.0f32 } else { 0.28 + 0.72 * sat(gi_h.t / (if is_giant { 3.5 } else { 0.26 })) }
+    let gi_light = if gi_h.id < 0 {
+        scale(fd_sky_color(gi_d, time), 0.54)
+    } else {
+        scale(fd_bounce_radiance(m, gi_h, time), 0.58)
+    }
+
+    if k == GLINT {
+        if is_giant { return vec(0.015, 0.017, 0.022) }
+        return scale(c, 3.2)
+    }
+    if k == STRIPE {
+        let a = v.attr.x; let t = v.attr.y * 72.0
+        c = add(c, scale(vec(0.068, 0.064, 0.060), bell((fract(a + 0.5) - 0.5) / 0.082)))
+        c = scale(c, 1.0 + 0.035 * (TAU * 9.0 * (a + t)).sin() + 0.075 * noise(vec(a * 6.0, t * 6.0, 3.0)))
+    }
+    if k == CASE_MAT {
+        let a = v.attr.x; let t = v.attr.y
+        c = scale(c, 1.0 + 0.16 * noise(vec(a * 425.0, t * 425.0, 4.0)) + 0.06 * noise(vec(a * 62.0, t * 62.0, 9.0)))
+    }
+    if k == EYE || k == IRIS { c = scale(c, if is_giant { 0.14 } else { 1.38 }) }
+    if k == HAIR { c = scale(c, if is_giant { 0.35 } else { 0.78 }) }
+
+    // Giant Guap's face & head are ALWAYS deeply obscured in dramatic shadow (Image 2 & 3!)
+    let giant_face_shadow = is_giant && (k == SKIN || k == LIP || k == EYE || k == IRIS || k == HAIR || k == TATTOO || k == INK)
+    if giant_face_shadow {
+        let fres_g = p5(1.0 - sat(dot(n, wo)))
+        let rim_g = sat(dot(n, unit(vec(0.26, 0.50, -0.82)))).pow(2.4) * (0.06 + 0.32 * fres_g)
+        let dark_base = mul(scale(c, 0.08), vec(0.12, 0.14, 0.20))
+        return scale(add(dark_base, scale(vec(0.38, 0.42, 0.50), rim_g * 0.18)), ao)
+    }
+
+    if k == METAL || k == BRASS {
+        let rd = unit(reflect(neg(wo), n))
+        let rh = trace(m, Ray { o, d: rd }, SOLID_MASK, 14.0, false)
+        let env = if rh.id >= 0 {
+            fd_bounce_radiance(m, rh, time)
+        } else if rd.y > 0.0 {
+            fd_sky_color(rd, time)
+        } else {
+            mix(vec(0.38, 0.26, 0.13), vec(0.62, 0.52, 0.38), sat(1.0 + rd.y * 2.0))
+        }
+        let spec_s = sat(dot(n, unit(add(key, wo)))).pow(48.0) * vis
+        let tint = add(scale(c, 0.88), splat(0.12))
+        return scale(add(mul(tint, scale(env, 1.25)), scale(vec(1.0, 0.96, 0.88), spec_s * 1.65)), ao)
+    }
+
+    let wrap = if k == SKIN || k == LIP { 0.24f32 } else if k == EYE || k == IRIS { 0.38f32 } else { 0.08f32 }
+    let diff_k = sat((nl + wrap) / (1.0 + wrap)) * vis
+    let sky_hemi = 0.5 + 0.5 * n.y
+    let sky_fill = mix(scale(gi_light, 0.72), mix(vec(0.24, 0.19, 0.12), vec(0.38, 0.43, 0.52), sky_hemi), 0.35)
+    if is_giant {
+        sky_fill = scale(sky_fill, 0.36)
+        if k == MAT_SHIRT.to_i32() { c = scale(c, 0.54) }
+    }
+    let sun_gain = if is_giant { 0.20f32 } else { 1.54f32 }
+    let sun_col = scale(vec(1.14, 1.02, 0.87), sun_gain)
+    let rim_d = unit(vec(0.26, 0.48, -0.84))
+    let fres = p5(1.0 - sat(dot(n, wo)))
+    let rim = sat(dot(n, rim_d)).pow(1.8) * (0.24 + 0.82 * fres)
+    let sp_pow = if k == LEATHER || k == BUTTON { 56.0f32 } else if k == CASE_MAT { 30.0f32 } else if k == SKIN { 24.0f32 } else { 18.0f32 }
+    let sp_str = if k == LEATHER || k == BUTTON { 0.46f32 } else if k == CASE_MAT { 0.18f32 } else if k == INK || k == TATTOO { 0.004f32 } else if k == SKIN { 0.075f32 } else { 0.030f32 }
+    let spec = sat(dot(n, unit(add(key, wo)))).pow(sp_pow) * sp_str * vis
+    let edge_ink = if is_giant || k == EYE || k == IRIS { 1.0f32 } else { 0.70 + 0.30 * ease(0.05, 0.28, sat(dot(n, wo))) }
+    let rim_gain = if is_giant { 0.74f32 } else if k == INK { 0.05f32 } else { 0.42f32 }
+    let lit = add(mul(c, add(sky_fill, scale(sun_col, diff_k))),
+                  add(scale(vec(0.98, 0.95, 0.90), spec + rim * rim_gain),
+                      scale(vec(0.75, 0.80, 0.88), fres * (if k == LEATHER { 0.24 } else { 0.05 }))))
+    scale(lit, ao * edge_ink)
+}
+
+priv fn fd_shade_world(m: Mesh, v: Vertex, n: V, g: V, wo: V, time: f32, mut rng: Stream) -> V {
+    let id = (v.attr.x + 0.5).to_u32()
+    let p = v.p; let loc = v.local
+    let alb = vec(0.5, 0.5, 0.5)
+    let rough = 0.55f32
+    let metal = 0.0f32
+    let f0 = splat(0.04)
+    let emit = V {}
+    let wool_sheen = 0.0f32
+
+    if id == FD_TERRAIN {
+        let n1 = fd_fbm(vec(p.x * 0.18, p.z * 0.18, 1.2), 3)
+        let n2 = fd_fbm(vec(p.x * 1.9, p.z * 0.95, 3.5), 3)
+        let straw = noise(vec(p.x * 26.0 + p.z * 7.0, p.z * 12.0, 2.0))
+        // Moving dramatic cloud-shadow bands sweeping across the distant California hills!
+        let cshad = 0.38 + 0.62 * smooth(-0.18, 0.22, fd_fbm(vec(p.x * 0.052 + 0.7 + time * 0.14, p.z * 0.072 + time * 0.05, 8.1), 3))
+        let dry_ochre = vec(0.46, 0.29, 0.12)
+        let dry_gold = vec(0.72, 0.48, 0.20)
+        let earth_rich = vec(0.22, 0.135, 0.060)
+        let c0 = mix(dry_ochre, dry_gold, sat(0.46 + 0.75 * n1 + 0.25 * n2))
+        alb = scale(mix(earth_rich, c0, sat(0.50 + 0.58 * n2)), (0.88 + 0.24 * straw) * mixf(1.0, cshad, smooth(6.0, 26.0, -p.z)))
+        rough = 0.90
+    } else if id == FD_GRASS {
+        let tip = sat(loc.y)
+        let sh = v.attr.y
+        alb = scale(mix(vec(0.38, 0.23, 0.09), vec(0.86, 0.61, 0.27), tip), sh)
+        rough = 0.74
+    } else if id == FD_SAGE {
+        let sh = v.attr.y
+        let tip = sat(loc.y)
+        alb = scale(mix(vec(0.22, 0.28, 0.25), vec(0.70, 0.77, 0.72), tip), sh)
+        rough = 0.84
+    } else if id == FD_DESK_TOP {
+        let micro = 0.98 + 0.025 * noise(scale(loc, 65.0))
+        alb = scale(vec(0.85, 0.81, 0.71), micro)
+        f0 = splat(0.048); rough = 0.26
+    } else if id == FD_WALNUT {
+        let grain = 0.84 + 0.22 * (loc.x * 48.0 + loc.y * 42.0 + 3.0 * noise(scale(loc, 18.0))).sin()
+        alb = scale(vec(0.26, 0.125, 0.056), grain)
+        f0 = splat(0.052); rough = 0.28
+    } else if id == FD_MUSTARD {
+        let grain = 0.94 + 0.08 * noise(scale(loc, 180.0))
+        let tuft = 1.0f32
+        if v.attr.y > 1.5 {
+            let d1 = absf(loc.x - 0.115); let d2 = absf(loc.x); let d3 = absf(loc.x + 0.115)
+            let dx = lo(d1, lo(d2, d3))
+            let dy = lo(absf(loc.y - 0.082), absf(loc.y + 0.082))
+            let r = (dx * dx + dy * dy).sqrt()
+            tuft = 0.46 + 0.54 * ease(0.008, 0.055, r)
+        }
+        alb = scale(vec(0.66, 0.34, 0.046), grain * tuft)
+        f0 = splat(0.058); rough = 0.22
+    } else if id == FD_CHROME {
+        f0 = vec(0.93, 0.94, 0.96); rough = 0.06; metal = 1.0
+    } else if id == FD_RUBBER {
+        alb = vec(0.032, 0.034, 0.038); rough = 0.56
+    } else if id == FD_CRT_BEIGE {
+        alb = scale(vec(0.75, 0.70, 0.58), 0.97 + 0.03 * noise(scale(loc, 95.0)))
+        rough = 0.36
+    } else if id == FD_CRT_SCREEN {
+        let scan = 0.94 + 0.06 * (loc.y * 520.0).sin()
+        alb = scale(vec(0.040, 0.054, 0.050), scan)
+        f0 = splat(0.095); rough = 0.04
+    } else if id == FD_KEYCAP {
+        alb = vec(0.84, 0.80, 0.70); rough = 0.34
+    } else if id == FD_RADIO_GRILLE {
+        let h_slat = if fract((loc.y + 1.0) * 110.0) < 0.40 { 0.42f32 } else { 1.0f32 }
+        let v_weave = 0.88 + 0.12 * (loc.x * 240.0).sin()
+        alb = scale(vec(0.74, 0.64, 0.46), h_slat * v_weave); rough = 0.70
+    } else if id == FD_RADIO_DIAL {
+        let tick = if fract((loc.x + 1.0) * 155.0) < 0.18 { 0.42f32 } else { 1.0f32 }
+        let glow_pulse = 0.96 + 0.04 * (time * 5.0).sin()
+        alb = scale(vec(0.92, 0.80, 0.54), tick)
+        emit = scale(vec(0.56, 0.36, 0.12), tick * glow_pulse)
+        rough = 0.14
+    } else if id == FD_RADIO_NEEDLE {
+        alb = vec(0.82, 0.08, 0.06); emit = vec(0.35, 0.04, 0.03); rough = 0.25
+    } else if id == FD_GLOBE_MAP {
+        let cont = fd_fbm(scale(loc, 2.35), 4)
+        let land = smooth(0.02, 0.14, cont)
+        let lat = absf(fract((loc.y + 1.0) * 6.0) - 0.5)
+        let lon = absf(fract((loc.z.atan2(loc.x) / TAU + 1.0) * 12.0) - 0.5)
+        let grid_line = if lat < 0.020 || lon < 0.020 { 0.60f32 } else { 1.0f32 }
+        let ocean = vec(0.36, 0.25, 0.115)
+        let earth = vec(0.68, 0.44, 0.17)
+        alb = scale(mix(ocean, earth, land), grid_line)
+        f0 = splat(0.068); rough = 0.14
+    } else if id == FD_BRASS {
+        f0 = vec(0.82, 0.60, 0.22); rough = 0.16; metal = 1.0
+    } else if id == FD_TOOLBOX_RED {
+        alb = vec(0.64, 0.042, 0.040); f0 = splat(0.066); rough = 0.16
+    } else if id == FD_CABINET_BEIGE {
+        let base = if v.attr.y > 0.5 { vec(0.72, 0.63, 0.45) } else { vec(0.77, 0.68, 0.50) }
+        alb = scale(base, 0.98 + 0.025 * noise(scale(loc, 40.0)))
+        f0 = splat(0.052); rough = 0.30
+    } else if id == FD_JACKET_HANG {
+        // Couture obsidian-black superfine worsted wool with tactile herringbone micro-weave & lapel luster!
+        let twill = ((loc.y * 340.0 + absf(fract(loc.z * 95.0) - 0.5) * 18.0).sin()) * 0.5 + 0.5
+        let micro = 0.88 + 0.16 * twill + 0.07 * noise(scale(loc, 160.0))
+        let is_lapel = v.attr.y > 0.5
+        alb = scale(if is_lapel { vec(0.044, 0.046, 0.055) } else { vec(0.034, 0.036, 0.044) }, micro)
+        f0 = splat(if is_lapel { 0.064 } else { 0.048 })
+        rough = if is_lapel { 0.38 } else { 0.58 }
+        wool_sheen = if is_lapel { 0.30 } else { 0.22 }
+    } else if id == FD_BLAZER_SATIN {
+        // Lustrous midnight-obsidian silk interior lining & satin lapel trim!
+        alb = vec(0.026, 0.028, 0.036)
+        f0 = splat(0.072); rough = 0.20; wool_sheen = 0.26
+    } else if id == FD_BLAZER_BTN {
+        // Polished dark horn suit button with warm smoky edge sheen!
+        let horn = 0.85 + 0.22 * noise(scale(loc, 240.0))
+        alb = scale(vec(0.055, 0.048, 0.045), horn)
+        f0 = splat(0.085); rough = 0.14
+    } else if id == FD_OAK_TREE {
+        alb = scale(vec(0.065, 0.075, 0.055), 0.75 + 0.38 * noise(scale(p, 2.2)))
+        rough = 0.94
+    } else if id == FD_PHONE_BLK {
+        alb = vec(0.025, 0.027, 0.031); f0 = splat(0.075); rough = 0.10
+    } else if id == FD_LED_GRN {
+        let pulse = 0.92 + 0.08 * (time * 6.0).sin()
+        alb = vec(0.15, 0.9, 0.25); emit = scale(vec(0.4, 2.6, 0.5), pulse); rough = 0.2
+    }
+
+    // Subtle cinema tactile micro-normal bump on worsted wool, leather grain, and walnut wood!
+    let sn = n
+    if id == FD_JACKET_HANG || id == FD_MUSTARD || id == FD_WALNUT {
+        let freq = if id == FD_JACKET_HANG { 190.0f32 } else if id == FD_MUSTARD { 145.0f32 } else { 75.0f32 }
+        let amp = if id == FD_JACKET_HANG { 0.065f32 } else if id == FD_MUSTARD { 0.055f32 } else { 0.040f32 }
+        let (bt, bb) = fd_onb(n)
+        let bx = noise(scale(loc, freq))
+        let by = noise(add(scale(loc, freq), vec(11.3, 7.7, 3.1)))
+        sn = unit(add(n, add(scale(bt, bx * amp), scale(bb, by * amp))))
+        if dot(sn, wo) <= 0.02 { sn = n }
+    }
+
+    let o = add(p, scale(g, 0.0005))
+    let key_c = unit(vec(-0.54, 0.68, 0.50))
+    let (kt, kb) = fd_onb(key_c)
+    let kr = 0.095 * rng.next().sqrt(); let kp = TAU * rng.next()
+    let key = unit(add(key_c, add(scale(kt, kr * kp.cos()), scale(kb, kr * kp.sin()))))
+    let nl = dot(sn, key)
+    let vis = if nl > 0.0 && trace(m, Ray { o, d: key }, SOLID_MASK, 24.0, true).id < 0 { 1.0f32 } else { 0.15f32 }
+
+    // True 1-Bounce Global Illumination (real sky dome integration + warm golden/colored bounce light!)
+    let gi_d = fd_cosine_sample(sn, rng.next(), rng.next())
+    let gi_len = if id == FD_TERRAIN { 3.0f32 } else if id == FD_GRASS { 0.25f32 } else { 4.0f32 }
+    let gi_h = trace(m, Ray { o, d: gi_d }, SOLID_MASK, gi_len, false)
+    let ao_min = if id == FD_GRASS || id == FD_SAGE { 0.54f32 } else { 0.24f32 }
+    let ao_ref = if id == FD_TERRAIN { 1.10f32 } else if id == FD_GRASS { 0.12f32 } else { 0.36f32 }
+    let ao = if gi_h.id < 0 { 1.0f32 } else { ao_min + (1.0 - ao_min) * sat(gi_h.t / ao_ref) }
+    let gi_col = if gi_h.id < 0 {
+        scale(fd_sky_color(gi_d, time), 0.58)
+    } else {
+        scale(fd_bounce_radiance(m, gi_h, time), 0.62)
+    }
+
+    // Real Raytraced Specular Reflections on chrome, brass, CRT glass, Bakelite, globe & glossy paint!
+    let rd = unit(reflect(neg(wo), sn))
+    let env_ref = if rd.y > 0.02 { fd_sky_color(rd, time) }
+                  else { mix(vec(0.38, 0.26, 0.13), vec(0.62, 0.52, 0.40), sat(1.0 + rd.y * 2.5)) }
+    if metal > 0.5 || rough < 0.24 {
+        let rh = trace(m, Ray { o, d: rd }, SOLID_MASK, 14.0, false)
+        if rh.id >= 0 {
+            env_ref = mix(env_ref, fd_bounce_radiance(m, rh, time), 0.85 * (1.0 - rough))
+        }
+    }
+
+    let nv_c = sat(dot(sn, wo))
+    let fres = mix(f0, splat(1.0), p5(1.0 - nv_c))
+    let sky_hemi = 0.5 + 0.5 * sn.y
+    let amb = mix(gi_col, mix(vec(0.26, 0.19, 0.11), vec(0.38, 0.43, 0.52), sky_hemi), 0.30)
+    let sun_col = vec(1.68, 1.44, 1.14)
+    let wrap_f = if id == FD_GRASS || id == FD_SAGE { 0.42f32 } else { 0.0f32 }
+    let diff_term = sat((nl + wrap_f) / (1.0 + wrap_f)) * vis
+    let diff = mul(scale(alb, 1.0 - metal), add(amb, scale(sun_col, diff_term)))
+    let hv = unit(add(key, wo))
+    let sp_pow = hi(4.0, 2.0 / hi(0.003, rough * rough * rough * rough) - 2.0)
+    let spec_direct = scale(mul(fres, sun_col), sat(dot(sn, hv)).pow(lo(180.0, sp_pow)) * (0.32 + 0.68 * (1.0 - rough)) * vis)
+    let spec_env = mul(fres, scale(env_ref, (1.0 - rough * 0.72) * (if metal > 0.5 { 1.28 } else { 0.78 })))
+    // Luxury worsted-wool grazing cloth sheen so every black blazer lapel, fold, and sleeve pops cleanly!
+    let sheen = if wool_sheen > 0.0 {
+        scale(vec(0.46, 0.50, 0.60), wool_sheen * (1.0 - nv_c).pow(2.4) * (0.35 + 0.65 * sky_hemi))
+    } else { V {} }
+    add(emit, scale(add(add(diff, spec_direct), add(spec_env, sheen)), ao))
+}
+
+priv fn fd_grade(c: V, u: f32, v: f32) -> V {
+    let vig = 1.0 - 0.17 * (sq(u * 2.0 - 1.0) + sq(v * 2.0 - 1.0)) * 0.5
+    let x = scale(vmax(c, V {}), 0.92 * vig)
+    let r = (x.x * (2.51 * x.x + 0.03)) / (x.x * (2.43 * x.x + 0.59) + 0.14)
+    let g = (x.y * (2.51 * x.y + 0.03)) / (x.y * (2.43 * x.y + 0.59) + 0.14)
+    let b = (x.z * (2.51 * x.z + 0.03)) / (x.z * (2.43 * x.z + 0.59) + 0.14)
+    let lift = 0.57f32
+    vec(sat(r) * lift, sat(g) * lift, sat(b) * lift)
+}
+
+priv fn fd_onb(n: V) -> (V, V) {
+    let t = perp(n)
+    (t, unit(cross(n, t)))
+}
+
+priv fn fd_cosine_sample(n: V, u1: f32, u2: f32) -> V {
+    let r = u1.sqrt(); let phi = TAU * u2
+    let (t, b) = fd_onb(n)
+    unit(add(add(scale(t, r * phi.cos()), scale(b, r * phi.sin())), scale(n, hi(0.0, 1.0 - u1).sqrt())))
+}
+
+struct FieldDeskShot {
+    mesh: Mesh,
+    camera: Lens,
+    aspect: f32,
+    time: f32
+}
+
+impl Shader for FieldDeskShot {
+    fn shade(scene: FieldDeskShot, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let w = (size.to_f32() * scene.aspect).round()
+        let u = (i.to_f32() + at(s, 0)) / w
+        let v = (j.to_f32() + at(s, 1)) / size.to_f32()
+        let offset = V {}
+        if scene.camera.radius > 0.0 {
+            let r = scene.camera.radius * at(s, 2).sqrt()
+            let phi = TAU * at(s, 3)
+            offset = scale(add(scale(scene.camera.right, phi.cos()), scale(scene.camera.up, phi.sin())), r)
+        }
+        let film = add(
+            scale(scene.camera.right, (2.0 * u - 1.0) * scene.aspect * scene.camera.half_span),
+            scale(scene.camera.up, (1.0 - 2.0 * v) * scene.camera.half_span)
+        )
+        let ray = Ray { o: add(scene.camera.eye, offset), d: unit(sub(add(scene.camera.forward, film), offset)) }
+        let seed = hash32(s.pixel ^ s.step.wrapping_mul(0x9e3779b9) ^ 0x517cc1b7)
+        let rng = Stream { state: seed }
+        let h = trace(scene.mesh, ray, VISIBLE, 1.0e15, false)
+        let raw = V {}
+        if h.id < 0 {
+            raw = fd_sky_color(ray.d, scene.time)
+        } else {
+            let pt = sample(scene.mesh, h)
+            let kind = scene.mesh.faces[h.id.to_u64()].kind
+            let g0 = geometric_normal(scene.mesh, h)
+            let front = dot(ray.d, g0) < 0.0
+            let g = if front { g0 } else { neg(g0) }
+            let n = if dot(g, pt.n) > 0.0 { pt.n } else { neg(pt.n) }
+            if dot(ray.d, n) >= -0.001 { n = g }
+            let wo = neg(ray.d)
+            if kind == FD_KIND_CHAR || kind == FD_KIND_GIANT {
+                raw = fd_shade_character(scene.mesh, pt, n, g, wo, h.t, kind == FD_KIND_GIANT, scene.time, mut rng)
+            } else {
+                raw = fd_shade_world(scene.mesh, pt, n, g, wo, scene.time, mut rng)
+            }
+            raw = fd_atmosphere(raw, pt.p, h.t, ray.d, kind == FD_KIND_GIANT, scene.time)
+        }
+        fd_grade(vmin(raw, splat(6.0)), u, v)
+    }
+}
+
+priv fn fd_camera_for(cam_name: str, time: f32, dur: f32) -> Lens fails { std.Malformed } {
+    let p = sat(if dur > 0.001 { time / dur } else { 0.0 })
+    let s = ease(0.0, 1.0, p)
+    let breathe = 0.014 * (time * 1.1).sin()
+
+    // Default Hero Gang wide shot (smooth sweeping cinema dolly & parallax arc when animated!)
+    let eye = vec(-0.24 + 0.56 * s, 1.04 + 0.06 * s + breathe, 4.46 - 0.52 * s)
+    let target = vec(0.30 + 0.16 * s, 1.07 - 0.02 * s, -0.25)
+    let fov = 38.5 - 1.8 * s
+    let ap = 0.0055f32
+    let roll_deg = -6.2 + 1.4 * s
+
+    if cam_name == "desk" {
+        eye = vec(-0.66 + 0.42 * s, 1.06 + 0.04 * s + breathe, 3.42 - 0.36 * s)
+        target = vec(0.42 + 0.12 * s, 0.90, -0.12)
+        fov = 38.5 - 1.5 * s
+        ap = 0.006
+        roll_deg = -10.5 + 1.8 * s
+    } else if cam_name == "closeup" {
+        eye = vec(0.36 + 0.35 * s, 1.15 + breathe * 0.5, 1.92 - 0.24 * s)
+        target = vec(0.90 + 0.14 * s, 0.96, -0.15)
+        fov = 28.0
+        ap = 0.0085
+        roll_deg = -3.0 + 0.8 * s
+    } else if cam_name == "blazer" {
+        // Dedicated Hero Couture Black Blazer & Filing Cabinet Portrait Camera!
+        // Frames the full hanging jacket from brass peg & walnut hanger down to cutaway hem & 3 kissing cuff buttons!
+        eye = vec(2.68 + 0.18 * s, 0.90 + breathe * 0.4, 1.56 - 0.12 * s)
+        target = vec(2.04, 0.78, 0.02)
+        fov = 29.0
+        ap = 0.007
+        roll_deg = -2.2
+    }
+    let rr = rad(roll_deg)
+    let up_tilted = vec(rr.sin(), rr.cos(), 0.0)
+    let .Some(camera) = lens(eye, target, fov, ap, up_tilted)
+        else { fail std.Malformed { at: 2 } }
+    camera
+}
+
+fn field_desk_shot(cam_name: str, flight_path: str, w: u64, h: u64, time: f32, dur: f32) -> FieldDeskShot
+    needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    if cam_name == "desk" && time == 0.0 { return field_desk_pure_shot(w, h)? }
+    let gc = fd_load_guapagatchi(flight_path)?
+    let m = fd_build_scene_mesh(cam_name, gc, time)
+    if !build(mut m) { fail std.Malformed { at: 1 } }
+    let camera = fd_camera_for(cam_name, time, dur)?
+    FieldDeskShot { mesh: move m, camera, aspect: w.to_f32() / h.to_f32(), time }
+}
+
+priv fn fd_stream_movie(args: [str]) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    // plasma fielddesk movie W H SPP FRAMES FPS [--cam gang|desk|closeup|blazer] [--flight PATH] [--start N] [--count N]
+    if args.len() < 7 { fail std.Malformed { at: 2 } }
+    let w = whole(args[2], 160, 3840)?
+    let h = whole(args[3], 90, 2160)?
+    let spp = whole(args[4], 1, 512)?.to_u32()
+    let frames = whole(args[5], 1, 3600)?
+    let fps = whole(args[6], 1, 120)?
+    let cam = "gang"
+    let flight_path = "scene/Flight.pflight"
+    let first = 0u64
+    let count = frames
+    let i = 7u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cam" && i + 1 < args.len() { cam = args[i + 1]; i += 1 }
+        else if a == "--flight" && i + 1 < args.len() { flight_path = args[i + 1]; i += 1 }
+        else if a == "--start" && i + 1 < args.len() { first = whole(args[i + 1], 0, frames - 1)?; i += 1 }
+        else if a == "--count" && i + 1 < args.len() { count = whole(args[i + 1], 1, frames)?; i += 1 }
+        else { fail std.Malformed { at: i } }
+        i += 1
+    }
+    if first + count > frames { count = frames - first }
+    let dur = (frames - 1).to_f32() / fps.to_f32()
+    let gc = fd_load_guapagatchi(flight_path)?
+    let aspect = w.to_f32() / h.to_f32()
+    let tol = if spp >= 12 { 0.048f32 } else { 0.0f32 }
+    for f in first..(first + count) {
+        let t0 = std.sys.Clock.now()
+        let time = f.to_f32() / fps.to_f32()
+        let m = fd_build_scene_mesh(cam, gc, time)
+        if !build(mut m) { fail std.Malformed { at: 1 } }
+        let camera = fd_camera_for(cam, time, dur)?
+        let shot = FieldDeskShot { mesh: move m, camera, aspect, time }
+        let opt = RenderOptions { size: h, width: w, spp, workers: 24, tolerance: tol, seed: 20261224 }
+        let enc = integrate_ppm(shot, opt)?
+        let bytes = enc.data.view_of()
+        let meta = ppm_layout(bytes)?
+        std.sys.Stdio.write_out_or_broken_pipe(bytes[meta.start..bytes.len()])?
+        let dt = (std.sys.Clock.now() - t0).to_f32() / 1000000000.0
+        let sec = fmt4(dt)
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("frame $f/$frames t=$time sec=$sec\n"))?
+    }
+    true
+}
+
+fn field_desk_command(args: [str]) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() < 2 || args[0] != "fielddesk" { return false }
+    if args[1] == "movie" { return fd_stream_movie(args)? }
+    let path = args[1]
+    if !std.text.ends_with(path, ".png") && !std.text.ends_with(path, ".ppm") && !std.text.ends_with(path, ".obj") {
+        fail std.Malformed { at: 1 }
+    }
+    let w = 1920u64
+    let h = 1080u64
+    let spp = 24u32
+    let cam = "gang"
+    let flight_path = "scene/Flight.pflight"
+    let time = 0.0f32
+    let dur = 6.0f32
+    let i = 2u64
+    if i < args.len() && !std.text.starts_with(args[i], "--") { w = whole(args[i], 160, 3840)?; i += 1 }
+    if i < args.len() && !std.text.starts_with(args[i], "--") { h = whole(args[i], 90, 2160)?; i += 1 }
+    if i < args.len() && !std.text.starts_with(args[i], "--") { spp = whole(args[i], 1, 512)?.to_u32(); i += 1 }
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cam" && i + 1 < args.len() { cam = args[i + 1]; i += 1 }
+        else if a == "--flight" && i + 1 < args.len() { flight_path = args[i + 1]; i += 1 }
+        else if a == "--time" && i + 1 < args.len() { time = std.num.parse_f32(args[i + 1])?; i += 1 }
+        else if a == "--dur" && i + 1 < args.len() { dur = std.num.parse_f32(args[i + 1])?; i += 1 }
+        else { fail std.Malformed { at: i } }
+        i += 1
+    }
+    if std.text.ends_with(path, ".obj") {
+        let m = field_desk_mesh(cam, flight_path)?
+        let out = obj(m)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(out))?
+        return true
+    }
+    let t0 = std.sys.Clock.now()
+    let shot = field_desk_shot(cam, flight_path, w, h, time, dur)?
+    let tris = shot.mesh.faces.len()
+    let opt = RenderOptions { size: h, width: w, spp, workers: 24, tolerance: if spp >= 12 { 0.042 } else { 0.0 }, seed: 20261224 }
+    let enc = integrate_ppm(shot, opt)?
+    if std.text.ends_with(path, ".ppm") {
+        std.sys.Fs.write_atomic(path, enc.data.view_of())?
+    } else {
+        let bytes = enc.data.view_of()
+        let meta = ppm_layout(bytes)?
+        let hdr = png_header(w, h, 1)
+        let body = png_frame(bytes[meta.start..bytes.len()], w, h, 0, 1, 1)?
+        hdr.push_bytes(body.view_of())
+        std.sys.Fs.write_atomic(path, hdr.view_of())?
+    }
+    let dt = (std.sys.Clock.now() - t0).to_f32() / 1000000000.0
+    let sec = fmt4(dt)
+    let samps = enc.samples
+    std.sys.Stdio.write_out("{\"scene\":\"fielddesk\",\"cam\":\"$cam\",\"width\":$w,\"height\":$h,\"spp\":$spp,\"time\":$time,\"triangles\":$tris,\"samples\":$samps,\"seconds\":$sec,\"output\":\"$path\"}\n")?
+    true
+}

@@ -1,0 +1,46 @@
+namespace plasma
+
+test "P6 comparison preserves leading sample bytes and ignores header formatting" {
+    let a=b"P6\n1 1\n255\n\n #"
+    let b=b"P6\r\n# comment\r\n1\t1\r\n255\r\n\n #"
+    let c=b"P6 1 1 255\r\n #"
+    let report=compare_ppm(a,b)?
+    assert report.width==1 && report.height==1
+    assert report.left_hash==report.right_hash
+    assert report.changed_pixels==0 && report.max_error==0
+    assert report.mae==0.0 && report.rmse==0.0
+    assert ppm_histogram(report,3)=="{\"0\":3}"
+    let cr=compare_ppm(a,c)?
+    assert cr.changed_pixels==0
+}
+
+test "P6 thresholds count pixels and MAE and RMSE use all channels" {
+    let a=b"P6 3 1 255\nAAAAAAAAA"
+    let b=b"P6 3 1 255\nBAAIJCAIC"
+    let report=compare_ppm(a,b)?
+    assert report.changed_pixels==3 && report.over_1==2 && report.over_8==1
+    assert report.max_error==9
+    assert report.mae==30.0/9.0 && report.rmse==(218.0f64/9.0).sqrt()
+    assert report.left_hash!=report.right_hash
+    assert ppm_histogram(report,1)=="{\"0\":1,\"8\":1,\"9\":1}"
+}
+
+fn ppm_rejected(d:[u8]) -> bool {
+    try {
+        let diff=compare_ppm(b"P6 1 1 255\nxyz",d)?
+        diff.width==0
+    } catch {std.Malformed {..} => true}
+}
+test "P6 rejects wrong dimensions, malformed headers and wrong payload lengths" {
+    assert ppm_rejected(b"")
+    assert ppm_rejected(b"P3 1 1 255\nxyz")
+    assert ppm_rejected(b"P6 1 1 65535\nxyz")
+    assert ppm_rejected(b"P6 1 1 255xyz")
+    assert ppm_rejected(b"P6 1 1 255\nxy")
+    assert ppm_rejected(b"P6 1 1 255\nxyzz")
+    assert ppm_rejected(b"P6 1 2 255\nxyzxyz")
+    assert ppm_rejected(b"P6 0 1 255\n")
+    assert ppm_rejected(b"P6 8193 1 255\nxyz")
+    assert ppm_rejected(b"P6 99999999999999999999999999 1 255\nxyz")
+    assert ppm_rejected(b"P6 1 # unterminated")
+}

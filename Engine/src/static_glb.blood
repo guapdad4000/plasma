@@ -1,0 +1,226 @@
+namespace plasma
+
+// Static GLB uses the same coordinates and triangle winding as OBJ.
+// Group geometry by the actual material rather than the ray visibility mask.
+priv fn static_slot(v:Vertex,kind:u32,atelier:bool,pin:bool) -> u32 fails {std.Malformed} {
+    if kind>=32 {fail std.Malformed {at:0}}
+    if !atelier && !pin {return kind}
+    let code=if pin {v.attr.z} else {v.attr.x}
+    let limit:f32=if pin {19.0} else {10.0}
+    if !(code>=0.0 && code<limit && code==code.floor()) {fail std.Malformed {at:1}}
+    code.to_u32()
+}
+
+// Laboratory material approximations for interchange. Procedural illumination,
+// refraction paths and studio backdrop remain part of the Blood render.
+struct StaticFinish {
+    name:str, rgb:V, rough:f32=0.4, metal:f32=0.0, transmission:f32=0.0, ior:f32=1.52
+}
+fn static_finish(name:str,id:u32,atelier:bool) -> StaticFinish {
+    if atelier {
+        let marine=name=="marine"
+        if id==AT_BOTTLE || id==AT_LENS {
+            return StaticFinish {name:"Optical glass",rgb:vec(0.986,0.979,0.974),rough:0.018,transmission:1.0,ior:1.518}
+        }
+        if id==AT_CAVITY || id==AT_TOP {
+            let liquid=if marine {vec(0.19,0.71,0.89)} else {vec(1.0,0.48,0.09)}
+            return StaticFinish {name:if id==AT_TOP {"Meniscus"} else {"Elixir"},rgb:liquid,rough:0.035,transmission:0.94,ior:1.36}
+        }
+        if id==AT_DARK {return StaticFinish {name:"Graphite",rgb:vec(0.012,0.014,0.021),rough:0.1235,metal:0.62}}
+        if id==AT_ROSE {return StaticFinish {name:"Rose gold",rgb:vec(0.93,0.46,0.28),rough:0.19,metal:1.0}}
+        if id==AT_LIGHT {return StaticFinish {name:"Platinum",rgb:vec(0.78,0.80,0.84),rough:0.304,metal:1.0}}
+        if id==AT_CAP {
+            let base=if marine {vec(0.34,0.42,0.49)} else {vec(0.80,0.50,0.194)}
+            return StaticFinish {name:"Fluted cap",rgb:base,rough:0.305,metal:1.0}
+        }
+        let band=if marine {vec(0.74,0.84,0.93)} else {vec(0.92,0.61,0.24)}
+        return StaticFinish {name:if id==AT_BAND {"Band"} else {"Collar"},rgb:band,rough:0.085,metal:1.0}
+    }
+    if name=="knot" {return StaticFinish {name:"Glaze",rgb:splat(1.0),rough:0.19}}
+    if name=="triangle" {return StaticFinish {name:"Coral",rgb:vec(0.85,0.11,0.06)}}
+    if name=="glass" || id==CRYSTAL {
+        let ior:f32=if name=="glass" {1.46} else {1.52}
+        return StaticFinish {name:"Crown",rgb:vec(0.97,0.985,1.0),rough:0.018,transmission:1.0,ior}
+    }
+    if id==GEL {return StaticFinish {name:"Ruby",rgb:vec(0.56,0.003,0.006),rough:0.34}}
+    if name=="strawberry" {
+        if id==ACCENT {return StaticFinish {name:"Seeds",rgb:vec(0.96,0.35,0.018),rough:0.105}}
+        return StaticFinish {name:"Leaves",rgb:vec(0.046,0.279,0.012),rough:0.22}
+    }
+    if id==ACCENT {return StaticFinish {name:"Style",rgb:vec(0.38,0.13,0.02)}}
+    if name=="nectar" || name=="velvet" {
+        return StaticFinish {name:"Filaments",rgb:vec(0.89,0.68,0.61),rough:0.65}
+    }
+    StaticFinish {name:"Solid",rgb:splat(0.5)}
+}
+
+fn static_material(mut g:GlbFile,mat:StaticFinish) -> u64 {
+    let label=mat.name
+    let text="{\"name\":\"$label\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":["
+    for x in [mat.rgb.x,mat.rgb.y,mat.rgb.z] {
+        std.text.push_f32_shortest(mut text,x)
+        std.text.push(mut text,",")
+    }
+    std.text.push(mut text,"1],\"metallicFactor\":")
+    std.text.push_f32_shortest(mut text,mat.metal)
+    std.text.push(mut text,",\"roughnessFactor\":")
+    std.text.push_f32_shortest(mut text,mat.rough)
+    std.text.push(mut text,"}")
+    if mat.transmission>0.0 {
+        std.text.push(mut text,",\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":")
+        std.text.push_f32_shortest(mut text,mat.transmission)
+        std.text.push(mut text,"},\"KHR_materials_ior\":{\"ior\":")
+        std.text.push_f32_shortest(mut text,mat.ior)
+        std.text.push(mut text,"}}")
+    }
+    std.text.push(mut text,"}")
+    glb_item(mut g.materials,text)
+}
+
+priv fn static_vertex(mut out:std.bytes.Bytes,v:Vertex,face_n:V,id:u32,pin:bool,knot:bool)
+    fails {std.Malformed} {
+    let normal_dir=if dot(v.n,v.n)>1.0e-8 {unit(v.n)} else {face_n}
+    if !(dot(normal_dir,normal_dir)>0.99) {fail std.Malformed {at:out.len()}}
+    glb_vec(mut out,v.p)
+    glb_vec(mut out,normal_dir)
+    if pin || knot {
+        if !valid_v(v.local) {fail std.Malformed {at:out.len()}}
+        let gain:f32=if id==MAT_STRIPE {1.57} else if id==MAT_EYE {1.39} else {1.0}
+        let color=if knot {
+            mix(vec(0.012,0.036,0.19),vec(0.02,0.52,0.62),ease(-2.4,2.5,v.local.y))
+        } else {scale(v.local,gain)}
+        out.push_u16_le(glb_unorm(color.x))
+        out.push_u16_le(glb_unorm(color.y))
+        out.push_u16_le(glb_unorm(color.z))
+        out.push_u16_le(65535)
+        if pin && id==MAT_STRIPE {
+            if !valid_v(v.attr) {fail std.Malformed {at:out.len()}}
+            out.push_u32_le(v.attr.x.to_bits())
+            out.push_u32_le(v.attr.y.to_bits())
+        }
+    }
+}
+
+// Remap each material to its own dense vertex stream. A viewer can upload
+// one primitive without copying the vertex arrays for all of its siblings.
+priv fn static_group(mut g:GlbFile,mesh:Mesh,slots:[u8],id:u32,material:u64,pin:bool,knot:bool,
+                mut mapping:Vec<u32>,mut indices:Vec<u32>) fails {std.Malformed} {
+    indices.clear()
+    let start=g.bin.len()
+    let count:u32=0
+    let bounds3=box_empty()
+    for i in 0u64..slots.len() {
+        if slots[i].to_u32()!=id {continue}
+        let f=mesh.faces[i]
+        let face_n=V {}
+        for k in [f.a.to_u64(),f.b.to_u64(),f.c.to_u64()] {
+            if mapping[k]==0xffffffff {
+                let v=mesh.points[k]
+                if dot(v.n,v.n)<=1.0e-8 {
+                    let a=mesh.points[f.a.to_u64()].p
+                    face_n=unit(cross(sub(mesh.points[f.b.to_u64()].p,a),sub(mesh.points[f.c.to_u64()].p,a)))
+                }
+                if count==0 {bounds3=Box {lo:v.p,hi:v.p}}
+                bounds3=box_point(bounds3,v.p)
+                static_vertex(mut g.bin,v,face_n,id,pin,knot)?
+                mapping.items.set(k,count)
+                count+=1
+            }
+            indices.push(mapping[k])
+        }
+    }
+    for value in mut mapping {value=0xffffffff}
+    let stripe=pin && id==MAT_STRIPE
+    let stride:u32=if stripe {40} else if pin || knot {32} else {24}
+    let view=glb_view(mut g,start,",\"target\":34962,\"byteStride\":$stride")
+    let minpos=glb_xyz(bounds3.lo)
+    let maxpos=glb_xyz(bounds3.hi)
+    let n=count.to_u64()
+    let p=glb_attr(mut g,view,n,"VEC3",5126,0,",\"min\":$minpos,\"max\":$maxpos")
+    let normal_id=glb_attr(mut g,view,n,"VEC3",5126,12,"")
+    let attrs="\"POSITION\":$p,\"NORMAL\":$normal_id"
+    if pin || knot {
+        let color=glb_attr(mut g,view,n,"VEC4",5123,24,",\"normalized\":true")
+        std.text.push(mut attrs,",\"COLOR_0\":$color")
+    }
+    if stripe {
+        let uv=glb_attr(mut g,view,n,"VEC2",5126,32,"")
+        std.text.push(mut attrs,",\"TEXCOORD_0\":$uv")
+    }
+    let index_start=g.bin.len()
+    if count<=65535 {
+        for i in indices {g.bin.push_u16_le(i.to_u16())}
+    } else {
+        for i in indices {g.bin.push_u32_le(i)}
+    }
+    let stream=glb_view(mut g,index_start,",\"target\":34963")
+    let fmt=if count<=65535 {5123u32} else {5125u32}
+    let ix=glb_attr(mut g,stream,indices.len(),"SCALAR",fmt,0,"")
+    let _=glb_item(mut g.primitives,"{\"material\":$material,\"indices\":$ix,\"attributes\":{$attrs}}")
+}
+
+fn static_glb(mesh:Mesh,name:str) -> std.bytes.Bytes fails {std.Malformed} {
+    let nv=mesh.points.len()
+    let nf=mesh.faces.len()
+    if nv==0 || nf==0 || nv>6000000 || nf>12000000 || name.len()>1024 {fail std.Malformed {at:0}}
+    let pin=name=="pinstripe"
+    let knot=name=="knot"
+    let atelier=name=="alloy" || name=="lens" || name=="perfume" || name=="marine"
+    let used:[bool;32]=[false;32]
+    let mapping:Vec<u32> = Vec.with_capacity(nv)
+    for v in mesh.points {
+        if !valid_v(v.p) || !valid_v(v.n) {fail std.Malformed {at:mapping.len()}}
+        mapping.push(0xffffffff)
+    }
+    let slots:Vec<u8> = Vec.with_capacity(nf)
+    for f in mesh.faces {
+        let slot:u32=32
+        for id in [f.a,f.b,f.c] {
+            if id.to_u64()>=nv {fail std.Malformed {at:slots.len()}}
+            let code=static_slot(mesh.points[id.to_u64()],f.kind,atelier,pin)?
+            if slot!=32 && code!=slot {fail std.Malformed {at:slots.len()}}
+            slot=code
+        }
+        slots.push(slot.to_u8())
+        used[slot.to_u64()]=true
+    }
+    let g=GlbFile {bin:std.bytes.Bytes.with_capacity(nv*24+nf*12+1024)}
+    let indices:Vec<u32> = []
+    let glass=false
+    for id in 0u32..32 {
+        if !used[id.to_u64()] {continue}
+        let material=if pin {glb_material(mut g,id)} else {
+            let mat=static_finish(name,id,atelier)
+            if mat.transmission>0.0 {glass=true}
+            static_material(mut g,mat)
+        }
+        static_group(mut g,mesh,slots,id,material,pin,knot,mut mapping,mut indices)?
+    }
+    let texture=if pin && used[MAT_STRIPE.to_u64()] {glb_pinstripe(mut g)} else {""}
+    let n=g.bin.len()
+    let primitives=g.primitives.items
+    let materials=g.materials.items
+    let accessors=g.accessors.items
+    let views=g.views.items
+    let escaped=std.bytes.Bytes.with_capacity(name.len()+2)
+    std.json.push_str(mut escaped,name)
+    let title=std.text.from_utf8_slice(escaped.view_of())?
+    let json="{\"asset\":{\"version\":\"2.0\",\"generator\":\"Plasma (Blood)\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+    std.text.push(mut json,"\"nodes\":[{\"name\":$title,\"mesh\":0}],\"meshes\":[{\"name\":$title,\"primitives\":[$primitives]}],")
+    if glass {std.text.push(mut json,"\"extensionsUsed\":[\"KHR_materials_transmission\",\"KHR_materials_ior\"],")}
+    std.text.push(mut json,"\"materials\":[$materials]$texture,\"accessors\":[$accessors],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":$n}]}")
+    while json.len()%4!=0 {std.text.push(mut json," ")}
+    let size=28+json.len()+n
+    if size>0xffffffff {fail std.Malformed {at:size}}
+    let data=std.bytes.Bytes.with_capacity(size)
+    data.push_u32_le(0x46546c67)
+    data.push_u32_le(2)
+    data.push_u32_le(size.to_u32())
+    data.push_u32_le(json.len().to_u32())
+    data.push_u32_le(0x4e4f534a)
+    data.push_str(json)
+    data.push_u32_le(n.to_u32())
+    data.push_u32_le(0x004e4942)
+    data.push_bytes(g.bin.view_of())
+    data
+}

@@ -1,0 +1,79 @@
+namespace plasma
+
+test "Nectar preserves the indexed botanical recipe and grows the full filament layer" {
+    let cells=nectar_recipe()
+    assert cells.len()==101
+    let styles:u64=0
+    for cell in cells {if cell.style {styles+=1}}
+    assert styles==91
+    let m=nectar_mesh()
+    assert m.points.len()==82057+3*147513
+    assert m.faces.len()==163346+147513
+    assert m.faces[136955].kind==GEL && m.faces[136956].kind==ACCENT
+    assert m.faces[163345].kind==ACCENT && m.faces[163346].kind==SOLID
+    let f=m.faces[163346]
+    assert f.a==82057 && f.b==82059 && f.c==82058
+    let v=m.points[82057]
+    assert absf(dot(v.n,v.local))<0.00001 && absf(length(v.n)-1.0)<0.00001
+}
+
+test "Nectar samples match reference colors at the sweep, shoulder, pulp and base" {
+    // C++ benchmark renderRGB, 32 x 32 with four samples per pixel.
+    provide {std.tasks.PoolTasks} {
+        let opt=RenderOptions {size:32,spp:4,workers:2}
+        let frame=nectar_frame("nectar",opt,Controls {})?
+        assert frame.finite && frame.samples==4096
+        let data=frame.data.view_of()
+        assert data.len()==13+32*32*3
+        let locations:[u64;4]=[0,7*32+13,16*32+16,25*32+17]
+        let expected:[u8;12]=[247,233,220,224,70,69,87,3,9,35,3,9]
+        for i in 0u64..4 {
+            for channel in 0u64..3 {
+                let value=data[13+3*locations[i]+channel]
+                assert absf(value.to_f32()-expected[3*i+channel].to_f32())<=1.0
+            }
+        }
+    }
+}
+
+test "Nectar macro controls move the lens and the focus plane before sampling" {
+    let ctl=Controls {elevation:33.0,scale:1.7,offset_x: -0.118,offset_y:0.321,focus:0.412,aperture:0.053}
+    let lens=nectar_lens(ctl)?
+    let s=Samples {pixel:13,step:1}
+    let macro_ray=nectar_primary(lens,5,12,32,s)
+    assert macro_ray.o.y>4.8 && macro_ray.o.z<7.6
+    ctl.pinhole=true
+    let pinhole=nectar_primary(nectar_lens(ctl)?,5,12,32,s)
+    assert length(sub(macro_ray.o,pinhole.o))>0.001
+    // Every aperture sample reaches the same point on the rotated focus plane.
+    let axis=nectar_world(lens,V {z:1.0})
+    let a=ray_at(macro_ray,(ctl.focus-dot(macro_ray.o,axis))/dot(macro_ray.d,axis))
+    let b=ray_at(pinhole,(ctl.focus-dot(pinhole.o,axis))/dot(pinhole.d,axis))
+    assert length(sub(a,b))<0.00001
+    ctl.pinhole=false
+    provide {std.tasks.PoolTasks} {
+        let opt=RenderOptions {size:32,spp:4,workers:2}
+        let frame=nectar_frame("nectar",opt,ctl)?
+        let data=frame.data.view_of()
+        // C++ Framing {33,170,-118,321,412,53}.
+        let locations:[u64;4]=[0,7*32+13,16*32+16,25*32+17]
+        let expected:[u8;12]=[248,234,222,232,102,101,187,65,60,189,12,12]
+        for i in 0u64..4 {
+            for channel in 0u64..3 {
+                let value=data[13+3*locations[i]+channel]
+                assert absf(value.to_f32()-expected[3*i+channel].to_f32())<=1.0
+            }
+        }
+    }
+}
+
+test "Nectar background stays finite and level at both elevation stops" {
+    let s=Samples {pixel:23,step:6}
+    let flat=nectar_lens(Controls {})?
+    let ref=nectar_backdrop(flat,nectar_primary(flat,0,1,16,s))
+    for a in [-82.0f32,82.0f32] {
+        let lens=nectar_lens(Controls {elevation:a})?
+        let r=nectar_primary(lens,0,1,16,s)
+        assert absf(nectar_backdrop(lens,r)-ref)<0.00001
+    }
+}

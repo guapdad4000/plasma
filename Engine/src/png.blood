@@ -1,0 +1,78 @@
+namespace plasma
+
+// RGB8 PNG and animated PNG. Stream one frame at a time. All lengths,
+// checksums and APNG sequence numbers are big-endian on disk.
+fn png_chunk(mut out:std.bytes.Bytes,tag:str,payload:[u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let start=out.len()
+    out.push_str(tag)
+    out.push_bytes(payload)
+    let crc=std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+fn png_header(w:u64,h:u64,count:u64) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.with_capacity(96)
+    let magic:[u8;8]=[137,80,78,71,13,10,26,10]
+    out.push_bytes(magic)
+    let hdr=std.bytes.Bytes.with_capacity(13)
+    hdr.push_u32_be(w.to_u32())
+    hdr.push_u32_be(h.to_u32())
+    hdr.push_byte(8)
+    hdr.push_byte(2)
+    hdr.push_byte(0)
+    hdr.push_byte(0)
+    hdr.push_byte(0)
+    png_chunk(mut out,"IHDR",hdr.view_of())
+    let srgb:[u8;1]=[0]
+    png_chunk(mut out,"sRGB",srgb)
+    if count>1 {
+        let ctl=std.bytes.Bytes.with_capacity(8)
+        ctl.push_u32_be(count.to_u32())
+        ctl.push_u32_be(0)
+        png_chunk(mut out,"acTL",ctl.view_of())
+    }
+    out
+}
+fn png_pixels(rgb:[u8],w:u64,h:u64) -> Vec<u8> {
+    // The first RGB triple has no left neighbor. Later triples store a
+    // modulo-256 difference, making gradients and large flat areas cheap.
+    let data=std.bytes.Bytes.with_capacity((3*w+1)*h)
+    for y in 0u64..h {
+        let a=y*w*3
+        data.push_byte(1)
+        data.push_bytes(rgb[a..a+3])
+        for i in (a+3)..(a+3*w) { data.push_byte(rgb[i].wrapping_sub(rgb[i-3])) }
+    }
+    std.compress.deflate.deflate_zlib_level(data.view_of(),3)
+}
+fn png_frame(rgb:[u8],w:u64,h:u64,i:u64,count:u64,fps:u64) -> std.bytes.Bytes fails {std.Malformed} {
+    if w==0 || h==0 || w>8192 || h>8192 || rgb.len()!=3*w*h || i>=count ||
+       count>4096 || fps==0 || fps>1000 {fail std.Malformed {at:i}}
+    let compressed=png_pixels(rgb,w,h)
+    let out=std.bytes.Bytes.with_capacity(compressed.len()+80)
+    if count>1 {
+        let fc=std.bytes.Bytes.with_capacity(26)
+        fc.push_u32_be(if i==0 {0} else {(i*2-1).to_u32()})
+        fc.push_u32_be(w.to_u32())
+        fc.push_u32_be(h.to_u32())
+        fc.push_u32_be(0)
+        fc.push_u32_be(0)
+        fc.push_u16_be(1)
+        fc.push_u16_be(fps.to_u16())
+        fc.push_byte(0)
+        fc.push_byte(0)
+        png_chunk(mut out,"fcTL",fc.view_of())
+    }
+    if i==0 {png_chunk(mut out,"IDAT",compressed)}
+    else {
+        let fd=std.bytes.Bytes.with_capacity(4+compressed.len())
+        fd.push_u32_be((i*2).to_u32())
+        fd.push_bytes(compressed)
+        png_chunk(mut out,"fdAT",fd.view_of())
+    }
+    if i+1==count {
+        let empty:Vec<u8> = []
+        png_chunk(mut out,"IEND",empty)
+    }
+    out
+}

@@ -1,0 +1,187 @@
+namespace plasma
+
+@derive(Copy)
+struct NectarPlane { axis:ND, bound:f64 }
+
+// Limit each drupelet against its immediate neighbours. The base rings
+// swell inward toward the floor of the cavity before soft separation.
+fn nectar_separate(mut points:Vec<ND>,centers:[ND],id:u64) {
+    let c=centers[id]
+    let floor=nd_unit(nd_sub(nd_pose(nd(0.0,-0.435,0.0)),c))
+    let planes:Vec<NectarPlane> = []
+    for k in 0u64..centers.len() {
+        if k==id {continue}
+        let axis=nd_sub(centers[k],c)
+        let bound=nd_dot(axis,axis)*0.496
+        if bound<0.26 { planes.push(NectarPlane {axis,bound}) }
+    }
+    for p in mut points {
+        let r=nd_sub(p,c)
+        let inward:f64=0.0
+        if id>=86 {
+            inward=(nd_dot(floor,r)/nd_dot(r,r).sqrt()-0.24)/0.65
+            if inward<0.0 {inward=0.0}
+            if inward>1.0 {inward=1.0}
+        }
+        let growth:f64=if id==100 {1.26} else {0.783}
+        let factor=1.0+inward*inward*(3.0-2.0*inward)*growth
+        let width=0.185-0.149*inward
+        for plane in planes {
+            let t=nd_dot(plane.axis,r)
+            if t<plane.bound*0.88/factor {continue}
+            let limit=plane.bound/t
+            let blend=width-(factor-limit).abs()
+            if limit<factor {factor=limit}
+            if blend>0.0 {factor-=blend*blend/(4.0*width)}
+        }
+        if factor!=1.0 {p=nd_add(c,nd_mul(r,factor))}
+    }
+}
+
+// Keep the reference indices and winding. Their order seeds the coat.
+fn nectar_surface(mut m:Mesh,c:Drupelet,centers:[ND],id:u64,style:bool) {
+    let seg:u64=if style {7} else {34}
+    let rows:u64=if style {20} else {19}
+    let kind=if style {ACCENT} else {GEL}
+    let base=m.points.len().to_u32()
+    let points:Vec<ND> = Vec.with_capacity((rows+1)*seg)
+    for j in 0u64..(rows+1) {
+        let t=j.to_f64()/rows.to_f64()
+        for i in 0u64..seg {
+            points.push(nectar_point(c,i.to_f64()*NECTAR_TAU/seg.to_f64(),t,style))
+        }
+    }
+    if !style {nectar_separate(mut points,centers,id)}
+    for j in 0u64..(rows+1) {
+        let t=j.to_f64()/rows.to_f64()
+        for i in 0u64..seg {
+            let k=j*seg+i
+            let n=if style || j==0 || j==rows {
+                let u=i.to_f64()*NECTAR_TAU/seg.to_f64()
+                let h:f64=0.00012
+                let a=nd_sub(nectar_point(c,u+h,t,style),nectar_point(c,u-h,t,style))
+                let b=nd_sub(nectar_point(c,u,if j==rows {1.0} else {t+h},style),
+                             nectar_point(c,u,if j==0 {0.0} else {t-h},style))
+                nd_float(nd_unit(nd_cross(a,b)))
+            } else {
+                let a=nd_sub(points[j*seg+(i+1)%seg],points[j*seg+(i+seg-1)%seg])
+                let b=nd_sub(points[k+seg],points[k-seg])
+                nd_float(nd_unit(nd_cross(a,b)))
+            }
+            let p=nd_float(points[k])
+            m.points.push(Vertex {p,n,local:p,attr:n})
+        }
+    }
+    let step=seg.to_u32()
+    for j in 0u32..rows.to_u32() {
+        for i in 0u32..step {
+            let k=base+j*step+i
+            let l=base+j*step+(i+1)%step
+            mesh_face(mut m,k,l,k+step,kind)
+            mesh_face(mut m,k+step,l,l+step,kind)
+        }
+    }
+    let last=base+rows.to_u32()*step
+    for i in 1u32..(step-1) {
+        mesh_face(mut m,base,base+i+1,base+i,kind)
+        mesh_face(mut m,last,last+i,last+i+1,kind)
+    }
+}
+
+fn nectar_body() -> Mesh {
+    let cells=nectar_recipe()
+    let centers:Vec<ND> = Vec.with_capacity(cells.len())
+    for c in cells {centers.push(nectar_local(c,nd(0.0,0.0,0.018)))}
+    let m=mesh_new()
+    m.points.reserve(cells.len()*(680+147))
+    m.faces.reserve(cells.len()*(1356+290))
+    for i in 0u64..cells.len() { nectar_surface(mut m,cells[i],centers,i,false) }
+    for i in 0u64..cells.len() {
+        if cells[i].style {nectar_surface(mut m,cells[i],centers,i,true)}
+    }
+    m
+}
+
+// Three positions share a single normal and longitudinal tangent. Keep the
+// original positions for interpolation even after caching edge vectors.
+@derive(Copy)
+struct NectarStrand { a:V, b:V, c:V, n:V, tangent:V }
+fn nectar_grow(m:Mesh,yaw:f32) -> Vec<NectarStrand> {
+    let strands:Vec<NectarStrand> = Vec.with_capacity(148000)
+    for f in m.faces {
+        if f.kind!=GEL {continue}
+        let a=m.points[f.a.to_u64()]
+        let b=m.points[f.b.to_u64()]
+        let c=m.points[f.c.to_u64()]
+        let gen=Stream {state:hash32(grid(f.a.to_i32(),f.b.to_i32(),f.c.to_i32()))}
+        let area=0.5*length(cross(sub(b.local,a.local),sub(c.local,a.local)))
+        let count=(6100.0*area+gen.next()).to_u32()
+        for _i in 0u32..count {
+            let t=gen.next().sqrt()
+            let u=1.0-t
+            let v=t*gen.next()
+            let w=t-v
+            let root=add(add(scale(a.local,u),scale(b.local,v)),scale(c.local,w))
+            let n=unit(add(add(scale(a.attr,u),scale(b.attr,v)),scale(c.attr,w)))
+            if dot(n,root)< -0.09 {continue}
+            let r=perp(n)
+            let phi=TAU*gen.next()
+            let axis=add(scale(r,phi.cos()),scale(cross(n,r),phi.sin()))
+            let side=cross(n,axis)
+            let width=gen.between(0.00029,0.00058)
+            let len=gen.between(0.0042,0.016)
+            let end=add(root,scale(add(axis,scale(n,gen.between(0.14,0.89))),len))
+            strands.push(NectarStrand {
+                a:turn(sub(root,scale(side,width)),yaw),b:turn(add(root,scale(side,width)),yaw),
+                c:turn(end,yaw),n:turn(n,yaw),tangent:turn(axis,yaw)
+            })
+        }
+    }
+    strands
+}
+
+// Use the shared BVH splitter directly over compact strands. The three virtual
+// vertex indices address corners of a strand rather than a full Vertex array.
+fn nectar_coat_nodes(strands:[NectarStrand]) -> Mesh {
+    let n=strands.len()
+    let data:Vec<Primitive> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let s=strands[i]
+        let box=box_point(box_point(box_point(box_empty(),s.a),s.b),s.c)
+        let center=scale(add(box.lo,box.hi),0.5)
+        let j=i.to_u32()*3
+        data.push(Primitive {box,center,face:Face {a:j,b:j+1,c:j+2,kind:SOLID}})
+    }
+    let m=mesh_new()
+    m.nodes.reserve(n*2/3+1)
+    m.nodes.push(Node {box:box_empty(),first:0,count:0,mask:0})
+    mesh_split(mut m.nodes,mut data,0,0,n,0)
+    m.faces.reserve(n)
+    for d in data {m.faces.push(d.face)}
+    m
+}
+fn nectar_coat(strands:[NectarStrand]) -> Mesh {
+    let m=nectar_coat_nodes(strands)
+    let n=strands.len()
+    m.tri.reserve(n)
+    for f in m.faces {
+        let s=strands[(f.a/3).to_u64()]
+        m.tri.push(Tri {a:s.a,ab:sub(s.b,s.a),ac:sub(s.c,s.a),mask:1u32<<SOLID})
+    }
+    m
+}
+
+// Expand the compact strands only for exchange. Reverse the tapered
+// triangles for outward winding, as in the Blender bridge.
+fn nectar_mesh() -> Mesh {
+    let m=nectar_body()
+    let strands=nectar_grow(m,0.0)
+    m.points.reserve(3*strands.len())
+    m.faces.reserve(strands.len())
+    for s in strands {
+        let a=m.points.len().to_u32()
+        for p in [s.a,s.b,s.c] {m.points.push(Vertex {p,n:s.n,local:s.tangent})}
+        mesh_face(mut m,a,a+2,a+1,SOLID)
+    }
+    m
+}

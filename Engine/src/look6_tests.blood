@@ -1,0 +1,148 @@
+namespace plasma
+
+fn reject_look6(s:str) -> bool {
+    let l=Look6 {}
+    try {
+        parse_look6(mut l,std.text.split_whitespace(s))?
+        false
+    } catch {std.Malformed {..} => true
+             std.Overflow {} => true}
+}
+
+test "actor looks default to no records and reject unsafe ranges without partial changes" {
+    let l=Look6 {}
+    assert look_text6(l)==""
+    let txt="tailor 1.15 0.9 1.5 0.0 0 1\ncoat 0 2 123456 0.6 0.82\ncoat 7 5 16777215 0.5 0.0\n"
+    for line in std.text.lines(txt) {
+        if line!="" {parse_look6(mut l,std.text.split_whitespace(line))?}
+    }
+    assert look_text6(l)==txt
+    assert l.parts[0].kind==2 && l.parts[7].kind==5 && l.parts[1].kind==0 && !l.case_on && l.tie_on
+    let cp=copy_look6(l)
+    cp.parts[7].kind=3
+    assert l.parts[7].kind==5 && cp.parts[7].kind==3
+    for bad in ["", "coat 8 1 2 0 0", "coat 1 6 1 0 0", "coat 0 2 16777216 1 1", "coat 1 0 1 nan 1",
+                "coat 0 0 0 1 2", "coat 0 1 1 1", "tailor 0 1 1 1 1 1", "tailor 1 1 1 1 2 1"] {
+        assert reject_look6(bad)
+    }
+}
+
+test "all six previews, roughness and glass background are independently reactive" {
+    let n=unit(vec(-0.23,0.35,0.89))
+    let colors:[u32;6]=[0;6]
+    for i in 0u64..6u64 {
+        let c=Coat6 {kind:i.to_u32(),rgb:0xdd1442,amount:1.0}
+        let rgb=swatch6(c,n,0x140a12,-5.0)
+        assert rgb<=0xffffff && rgb!=0
+        for j in 0u64..i {assert rgb!=colors[j]}
+        colors[i]=rgb
+        if i>0 {
+            c.rough=0.96
+            assert swatch6(c,n,0x140a12,-5.0)!=rgb
+        }
+    }
+    let glass=Coat6 {kind:5}
+    assert swatch6(glass,n,0x101020,0.0)!=swatch6(glass,n,0xefcb99,0.0)
+    let mesh=triangle_mesh()
+    let actor=Paint4 {id:1,pin:true,atelier6:true}
+    actor.look6.parts[0]=Coat6 {kind:2,rgb:0x102040,amount:1.0}
+    let v=Vertex {local:splat(0.05),attr:V {z:8.0}}
+    assert raster_finish4(actor,mesh.faces[0],v,v,v,0.0,0.0).kind==2
+    v.attr.z=10.0
+    assert raster_finish4(actor,mesh.faces[0],v,v,v,0.0,0.0).kind==0
+    v.attr.z=6.0
+    assert part6(v)==8
+}
+
+test "Pinstripe geometry is rebuilt from bind space without losing edits or altering contact" {
+    let a=stage_pin6()
+    let count=a.mesh.faces.len()
+    let anchor=a.rig.anchors[2]
+    let foot=a.rig.rest[8].origin
+    actor_key4(mut a,5,12,V {z:21.0})
+    a.position=V {x:1.1}
+    a.look=Look6 {head:1.08,build:1.15,braids:1.53,stripes:0.0,tie_on:false,case_on:false}
+    shape6(mut a)
+    assert a.mesh.faces.len()<count && a.rig.rest.len()==59
+    for f in a.mesh.faces {
+        let id=f.a.to_u64()
+        assert a.rest[id].attr.z!=8.0 && a.rest[id].attr.z!=11.0 && a.rig.weights[id].ids[0]!=22
+    }
+    let point=a.rig.anchors[2]
+    assert point.z<anchor.z
+    assert length(sub(a.rig.rest[25].origin,point))==0.0
+    assert length(sub(a.rig.rest[8].origin,foot))==0.0
+    sample_actor5(mut a,115)
+    assert a.joints.len()==59 && length(sub(a.joints[25].origin,point))==0.0
+    restyle6(mut a,stage_pin6())
+    assert a.position.x==1.1 && has_key4(a,5,12)
+    assert length(sub(a.rig.anchors[2],point))==0.0
+    a.look=Look6 {}
+    restyle6(mut a,stage_pin6())
+    assert a.mesh.faces.len()==count && length(sub(a.rig.anchors[2],anchor))==0.0
+}
+
+test "studio transmission picks up an actor behind a glass panel" {
+    let w=World4 {center:V {},pitch:0.0,yaw:0.0}
+    let front=test_actor4()
+    front.look.parts[0]=Coat6 {kind:5,rough:0.1}
+    w.objects.push(move front)
+    let rear=test_actor4()
+    rear.position.y=0.5
+    rear.size=0.86
+    rear.tint=V {x:1.0}
+    w.objects.push(move rear)
+    provide {std.tasks.PoolTasks} {
+        let opt=RenderOptions {size:40,spp:2,workers:2}
+        let red=trace4(w,opt)?
+        w.objects[1].tint=V {z:1.0}
+        let blue=trace4(w,opt)?
+        let diff=compare_ppm(red.data.view_of(),blue.data.view_of())?
+        assert red.finite && blue.finite && diff.changed_pixels>180
+    }
+}
+
+test "rigged GLB records original, fabric, chrome, glaze, gel and glass PBR settings" {
+    let g=GlbFile {bin:std.bytes.Bytes.with_capacity(128)}
+    for kind in 0u32..6u32 {
+        let _=material_glb6(mut g,MAT_CASE,Coat6 {kind,rough:0.27})
+    }
+    let ext=extensions_glb6(g.materials.items)
+    let mats=g.materials.items
+    let text="{$ext\"materials\":[$mats]}"
+    let doc=std.json.Doc.parse_bytes(std.bytes.of_str(text))?
+    assert doc.root().is_object()
+    for marker in ["KHR_materials_sheen","KHR_materials_clearcoat","KHR_materials_transmission","KHR_materials_ior"] {
+        assert std.text.contains(ext,marker)
+    }
+    assert std.text.contains(text,"\"metallicFactor\":1")
+    assert std.text.contains(text,"\"roughnessFactor\":0.27")
+}
+
+test "crop and fade replace only the scalp stream and remain valid animated skins" {
+    for cut in [1u32,2u32] {
+        let a=stage_pin6()
+        let count=a.rest.len()
+        let first=a.rest[0]
+        a.look.cut=cut
+        let txt=look_text6(a.look)
+        let style=Look6 {}
+        parse_look6(mut style,std.text.split_whitespace(txt))?
+        assert style.cut==cut
+        shape6(mut a)
+        assert a.rest.len()<count && a.rest.len()==a.rig.weights.len()
+        assert a.rest.len()==a.mesh.points.len() && length(sub(a.rest[0].p,first.p))==0.0
+        let exposed=false
+        for i in 0u64..a.rest.len() {
+            if a.rest[i].attr.z==3.0 && a.rest[i].attr.x>0.0 {exposed=true}
+            assert a.rig.weights[i].ids[0]<23
+        }
+        assert exposed==(cut==2)
+        for f in a.mesh.faces {
+            assert f.a.to_u64()<a.rest.len() && f.b.to_u64()<a.rest.len() && f.c.to_u64()<a.rest.len()
+        }
+        sample_actor5(mut a,93)
+        assert a.joints.len()==59 && valid_v(a.mesh.points[a.rest.len()-1].p)
+    }
+    assert reject_look6("tailor 1 1 1 1 0 0 3")
+}

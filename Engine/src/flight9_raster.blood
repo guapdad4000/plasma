@@ -1,0 +1,174 @@
+namespace plasma
+
+// Project once. Each worker only builds a depth buffer for its strip of
+// supersamples, so working memory does not scale like a full 5760x3240 G-buffer.
+@derive(Copy)
+struct Lens9 {w:u64,h:u64,r:u64,t:u64}
+struct Film9 {rgb:Vec<V>,depth:Vec<f32>,group:Vec<u8>,velocity:Vec<V>}
+fn gone9(g:u32,t:u64,q:[f32]) -> bool {
+    if g==2 {return t>=216}
+    if t<755 {return false}
+    if g==0 {q[81]<0.56} else if g==1 {q[82]<0.42} else {q[80]<0.22}
+}
+fn bins9(c:Lens9,faces:[Face],q:[f32],xy:[V],begin:u64) -> Bin8 {
+    let bin=Bin8 {}
+    for j in 0u64..((c.h+ROWS8-1)/ROWS8) {bin.bands.push(Rows8 {})}
+    let r=c.r.to_f32()
+    let right=(c.w*c.r-1).to_f32()
+    let bottom=(c.h*c.r-1).to_f32()
+    let last=if begin+4096>faces.len() {faces.len()} else {begin+4096}
+    for k in begin..last {
+        let f=faces[k]
+        if gone9(f.kind,c.t,q) {continue}
+        let a=xy[f.a.to_u64()]
+        let b=xy[f.b.to_u64()]
+        let d=xy[f.c.to_u64()]
+        let left=hi(0.0,lo(a.x,lo(b.x,d.x))*r-0.5).ceil()
+        let end=lo(right,hi(a.x,hi(b.x,d.x))*r-0.5)
+        if left>end {continue}
+        let top=hi(0.0,lo(a.y,lo(b.y,d.y))*r-0.5).ceil()
+        let stop=lo(bottom,hi(a.y,hi(b.y,d.y))*r-0.5)
+        if top>stop {continue}
+        let x0=left.to_u64()
+        let x1=end.to_u64()+1
+        let y0=top.to_u64()
+        let y1=stop.to_u64()+1
+        let row=Range8 {face:k.to_u32(),x0:x0.to_u16(),x1:x1.to_u16(),y0:y0.to_u16(),y1:y1.to_u16()}
+        for j in (y0/(ROWS8*c.r))..((y1-1)/(ROWS8*c.r)+1) {
+            bin.bands[j].ranges.push(row)
+            if x0<bin.bands[j].x0 {bin.bands[j].x0=x0}
+            if x1>bin.bands[j].x1 {bin.bands[j].x1=x1}
+        }
+    }
+    move bin
+}
+@derive(Copy)
+struct Sample9 {face:u32=0,z:f32=1.0e8,u:f32=0.0,v:f32=0.0}
+fn split9(a:V,b:V,d:V,s:Sample9) -> V {
+    add(a,add(scale(sub(b,a),s.u),scale(sub(d,a),s.v)))
+}
+fn sample9(s:Sample9,f:Face,points:[Vertex],normal:[Surface9],q:[f32],l:Lamp9) -> V {
+    let i=f.a.to_u64()
+    let j=f.b.to_u64()
+    let k=f.c.to_u64()
+    let a=points[i]
+    let b=points[j]
+    let d=points[k]
+    let v=Vertex {p:split9(a.p,b.p,d.p,s),n:unit(split9(normal[i].n,normal[j].n,normal[k].n,s)),
+                  local:split9(a.local,b.local,d.local,s),attr:split9(a.attr,b.attr,d.attr,s)}
+    shade9(v,f.kind,split9(normal[i].light,normal[j].light,normal[k].light,s),q,l)
+}
+fn hits9(c:Lens9,q:[f32],faces:[Face],xy:[V],bins:[Bin8],band:u64,left:u64,width:u64) -> Vec<Sample9> {
+    let r=c.r.to_f32()
+    let start=band*ROWS8*c.r
+    let last=start+ROWS8*c.r
+    let layer=Vec.filled(width*ROWS8*c.r,Sample9 {})
+    for bin in bins {
+        for span in bin.bands[band].ranges {
+            let f=faces[span.face.to_u64()]
+            let a=xy[f.a.to_u64()]
+            let b=xy[f.b.to_u64()]
+            let d=xy[f.c.to_u64()]
+            let ux=(b.x-a.x)*r
+            let uy=(b.y-a.y)*r
+            let vx=(d.x-a.x)*r
+            let vy=(d.y-a.y)*r
+            let det=ux*vy-uy*vx
+            if absf(det)<1.0e-10 {continue}
+            let inv=1.0/det
+            let lens=f.kind==1 && c.t>=377
+            let scale_z=q[15]/q[4]
+            let z=if lens {vec(1.0/(1.0+scale_z*(a.z-q[8])),1.0/(1.0+scale_z*(b.z-q[8])),1.0/(1.0+scale_z*(d.z-q[8])))} else {V {}}
+            let top=if span.y0.to_u64()<start {start} else {span.y0.to_u64()}
+            let bottom=if span.y1.to_u64()>last {last} else {span.y1.to_u64()}
+            for y in top..bottom {
+                let ty=y.to_f32()+0.5-a.y*r
+                for x in span.x0.to_u64()..span.x1.to_u64() {
+                    let tx=x.to_f32()+0.5-a.x*r
+                    let u=(tx*vy-ty*vx)*inv
+                    let v=(ux*ty-uy*tx)*inv
+                    if u< -0.000005 || v< -0.000005 || u+v>1.000005 {continue}
+                    if lens {
+                        let k=1.0/((1.0-u-v)*z.x+u*z.y+v*z.z)
+                        u*=z.y*k
+                        v*=z.z*k
+                    }
+                    let depth=a.z+u*(b.z-a.z)+v*(d.z-a.z)
+                    let k=(y-start)*width+x-left
+                    if depth<layer[k].z {layer[k]=Sample9 {face:span.face,z:depth,u,v}}
+                }
+            }
+        }
+    }
+    move layer
+}
+@derive(Copy)
+struct Covered9 {index:u64,color:V,v:V,z:f32,g:u8,count:u8}
+fn velocity9(f:Face,s:Sample9,xy:[V],old:[V]) -> V {
+    if old.len()!=xy.len() {return V {}}
+    let a=f.a.to_u64()
+    let b=f.b.to_u64()
+    let d=f.c.to_u64()
+    let v=split9(sub(xy[a],old[a]),sub(xy[b],old[b]),sub(xy[d],old[d]),s)
+    vec(v.x,v.y,0.0)
+}
+fn cover9(c:Lens9,q:[f32],faces:[Face],points:[Vertex],surface:[Surface9],xy:[V],old:[V],bins:[Bin8],band:u64,l:Lamp9) -> Vec<Covered9> {
+    let left=c.w*c.r
+    let right=0u64
+    for bin in bins {
+        if bin.bands[band].x0<left {left=bin.bands[band].x0}
+        if bin.bands[band].x1>right {right=bin.bands[band].x1}
+    }
+    if right<=left {return []}
+    let x0=left/c.r
+    let x1=(right+c.r-1)/c.r
+    let width=(x1-x0)*c.r
+    let hits=hits9(c,q,faces,xy,bins,band,x0*c.r,width)
+    let out:Vec<Covered9> = Vec.with_capacity(ROWS8*(x1-x0))
+    for j in 0u64..ROWS8 {
+        if band*ROWS8+j>=c.h {break}
+        for x in x0..x1 {
+            let start=j*c.r*width+(x-x0)*c.r
+            let depth=1.0e8f32
+            let g=5u8
+            let sum=V {}
+            let n=0u8
+            let hit=hits[start+(c.r/2)*(width+1)]
+            for v in 0u64..c.r {
+                for u in 0u64..c.r {
+                    let h=hits[start+v*width+u]
+                    if h.z>=1.0e8 {continue}
+                    let f=faces[h.face.to_u64()]
+                    sum=add(sum,sample9(h,f,points,surface,q,l))
+                    if h.z<depth {g=f.kind.to_u8();depth=h.z}
+                    if hit.z>=1.0e8 {hit=h}
+                    n+=1
+                }
+            }
+            if n==0 {continue}
+            let vel=velocity9(faces[hit.face.to_u64()],hit,xy,old)
+            out.push(Covered9 {index:(band*ROWS8+j)*c.w+x,color:sum,v:vel,z:depth,g,count:n})
+        }
+    }
+    move out
+}
+fn foreground9(mut film:Film9,c:Lens9,s:Flight9,points:[Vertex],xy:[V],old:[V],day:f32) needs {std.tasks.Tasks} {
+    let q=cue9(s,c.t)
+    let lamp=lamp9(points,q)
+    lamp.day=day
+    let surface=surface9(s,c.t,points)
+    let bins=std.tasks.for_n_bounded((s.faces.len()+4095)/4096,18,{ k => bins9(c,s.faces,q,xy,k*4096) })
+    let strips=std.tasks.for_n_bounded((c.h+ROWS8-1)/ROWS8,18,{ j =>
+        cover9(c,q,s.faces,points,surface,xy,old,bins,j,lamp)
+    })
+    let samples=(c.r*c.r).to_f32()
+    for strip in strips {
+        for p in strip {
+            let i=p.index
+            film.depth[i]=p.z
+            film.group[i]=p.g
+            film.velocity[i]=p.v
+            film.rgb[i]=over(add(p.color,scale(film.rgb[i],samples-p.count.to_f32())),samples)
+        }
+    }
+}

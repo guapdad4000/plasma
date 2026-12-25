@@ -1,0 +1,177 @@
+namespace plasma
+
+// Flight interchange. Each patch has its own unprojected deformation
+// modes. The two fabric grids never contain any baked motion.
+const MOVIE9:u64=804
+const STRIDE9:u64=84
+@derive(Copy)
+struct Settings9 {
+    cloth:bool=true,wind:f32=1.0,stiffness:f32=1.0,tie:bool=true,
+    exposure:f32=1.0,shutter:f32=0.54,fx:bool=true,bloom:f32=0.92,
+    dye:V=V {x:1.0,y:1.0,z:1.0},pan:V=V {z:1.0}
+}
+fn settings9(text:str) -> Settings9 fails {std.Malformed} {
+    let s=Settings9 {}
+    let seen=0u32
+    for row in std.text.lines(text) {
+        let line=std.text.trim(row)
+        if line=="" || std.text.starts_with(line,"#") {continue}
+        let f=std.text.split_whitespace(line)
+        let n=f.len()
+        if seen==0 && line=="PLASMAFLIGHT 1" {seen=1;continue}
+        if seen==0 || n<2 {fail std.Malformed {at:0}}
+        if f[0]=="cloth" && n==5 && (seen&2)==0 {
+            s.cloth=docflag4(f[1])?
+            s.wind=within(f[2],0.0,2.0)?
+            s.stiffness=within(f[3],0.25,3.0)?
+            s.tie=docflag4(f[4])?
+            seen=seen|2
+        } else if f[0]=="film" && n==5 && (seen&4)==0 {
+            s.exposure=within(f[1],0.05,4.0)?
+            s.shutter=within(f[2],0.0,1.0)?
+            s.fx=docflag4(f[3])?
+            s.bloom=within(f[4],0.0,3.0)?
+            seen=seen|4
+        } else if f[0]=="silk" && n==4 && (seen&8)==0 {
+            s.dye=docvec4(f,1,0.0,4.0)?
+            seen=seen|8
+        } else if f[0]=="camera" && n==4 && (seen&16)==0 {
+            s.pan=vec(within(f[1],-1.0,1.0)?,within(f[2],-1.0,1.0)?,within(f[3],0.5,4.0)?)
+            seen=seen|16
+        } else {fail std.Malformed {at:0}}
+    }
+    if seen==0 {fail std.Malformed {at:0}}
+    s
+}
+@derive(Copy)
+struct Modes9 {rank:u32,weights:u32,keys:u32}
+@derive(Copy)
+struct Patch9 {base:u64,cols:u64,count:u64,flags:u32,kind:u32,group:u32,xyz:Modes9,rgb:Modes9}
+@derive(Copy)
+struct Rest9 {p:V,c:V,uv:V,seated:V,aloft:V}
+struct Flight9 {
+    prefs:Settings9,starts:[u64;6]=[0;6],patches:Vec<Patch9> = [],rest:Vec<Rest9> = [],
+    patch:Vec<u32> = [],weights:Vec<f32> = [],keys:Vec<V> = [],track:Vec<f32> = [],
+    faces:Vec<Face> = [],drape:Vec<V> = []
+}
+fn word9(bytes:[u8],mut i:u64) -> u32 fails {std.Malformed} {
+    if i>bytes.len() || bytes.len()-i<4 {fail std.Malformed {at:i}}
+    let a=std.bytes.load_u32_le(bytes,i)
+    i+=4
+    a
+}
+fn number9(bytes:[u8],mut i:u64) -> f32 fails {std.Malformed} {
+    let v=std.f32.from_bits(word9(bytes,mut i)?)
+    if !v.is_finite() || absf(v)>10000000.0 {fail std.Malformed {at:i}}
+    v
+}
+fn point9(bytes:[u8],mut i:u64) -> V fails {std.Malformed} {
+    let x=number9(bytes,mut i)?
+    let y=number9(bytes,mut i)?
+    let z=number9(bytes,mut i)?
+    vec(x,y,z)
+}
+fn modes9(mut weights:Vec<f32>,d:[u8],mut i:u64,mut offset:u64,n:u64) -> Modes9 fails {std.Malformed} {
+    let rank=word9(d,mut i)?.to_u64()
+    if rank>640 || rank>n || n*rank>(d.len()-i)/4 || offset+MOVIE9*rank>12000000 {fail std.Malformed {at:i}}
+    let mode=Modes9 {rank:rank.to_u32(),weights:weights.len().to_u32(),keys:offset.to_u32()}
+    offset+=rank*MOVIE9
+    for k in 0u64..(n*rank) {weights.push(number9(d,mut i)?)}
+    mode
+}
+fn grid9(mut faces:Vec<Face>,p:Patch9) {
+    let width=p.cols.to_u32()
+    let rows=p.count/p.cols
+    for j in 0u64..(rows-1) {
+        for k in 0u64..(p.cols-1) {
+            let a=(p.base+j*p.cols+k).to_u32()
+            let b=if (p.flags&2)==0 {a+1} else {a+width}
+            let c=a+width+1
+            let d=if (p.flags&2)==0 {a+width} else {a+1}
+            faces.push(Face {a,b,c,kind:p.group})
+            faces.push(Face {a:c,b:d,c:a,kind:p.group})
+        }
+    }
+}
+fn stage9(mut scene:Flight9,d:[u8]) -> u64 fails {std.Malformed} {
+    let i=0u64
+    if word9(d,mut i)?!=0x39414c50 || word9(d,mut i)?.to_u64()!=MOVIE9 {fail std.Malformed {at:i}}
+    let count=word9(d,mut i)?.to_u64()
+    if count!=986 {fail std.Malformed {at:i}}
+    let sizes:[u64;6]=[0,321848,340450,424290,508731,512843]
+    for x in sizes {if word9(d,mut i)?.to_u64()!=x {fail std.Malformed {at:i}}}
+    scene.starts=sizes
+    scene.rest.reserve(sizes[5])
+    scene.faces.reserve(sizes[5]*2)
+    scene.patch.reserve(sizes[5])
+    scene.drape.reserve(sizes[3]-sizes[2])
+    scene.weights.reserve(d.len()/4-sizes[5]*15)
+    let offset=0u64
+    for j in 0u64..count {
+        let cols=word9(d,mut i)?.to_u64()+1
+        let rows=word9(d,mut i)?.to_u64()+1
+        let kind=word9(d,mut i)?
+        let flags=word9(d,mut i)?
+        let group=word9(d,mut i)?
+        if cols<2 || rows<2 || cols>4096 || rows>4096 || group>=5 || flags>3 || kind>18 {fail std.Malformed {at:i}}
+        let n=cols*rows
+        let base=scene.rest.len()
+        let g=group.to_u64()
+        if base<sizes[g] || base+n>sizes[g+1] {fail std.Malformed {at:i}}
+        if g==2 && !((base==340450 && cols==267 && rows==145) || (base==379165 && cols==361 && rows==125)) {fail std.Malformed {at:i}}
+        for k in 0u64..n {
+            let p=point9(d,mut i)?
+            let c=point9(d,mut i)?
+            let uv=point9(d,mut i)?
+            let seated=point9(d,mut i)?
+            let aloft=point9(d,mut i)?
+            scene.rest.push(Rest9 {p,c,uv:V {x:uv.x,y:uv.y,z:kind.to_f32()},seated,aloft})
+            scene.patch.push(j.to_u32())
+            if g==2 {scene.drape.push(p)}
+        }
+        let xyz=modes9(mut scene.weights,d,mut i,mut offset,n)?
+        let rgb=modes9(mut scene.weights,d,mut i,mut offset,n)?
+        if (g==0 || g==3)!=(xyz.rank!=0) || (g!=3 && rgb.rank!=0) {fail std.Malformed {at:i}}
+        let patch=Patch9 {base,cols,count:n,flags,kind,group,xyz,rgb}
+        scene.patches.push(patch)
+        grid9(mut scene.faces,patch)
+    }
+    if scene.patches[575].base!=261256 || scene.patches[575].cols!=37 || scene.patches[575].count!=296 || scene.rest.len()!=sizes[5] || i!=d.len() {fail std.Malformed {at:i}}
+    offset
+}
+fn camera9(bytes:[u8],pan:V) -> Vec<f32> fails {std.Malformed} {
+    if bytes.len()!=MOVIE9*STRIDE9*4 {fail std.Malformed {at:0}}
+    let track:Vec<f32> = Vec.with_capacity(bytes.len()/4)
+    let pos=0u64
+    for t in 0u64..MOVIE9 {
+        let k=track.len()
+        for v in 0u64..STRIDE9 {track.push(number9(bytes,mut pos)?)}
+        let span=track[k+4]
+        if span<1.0 || track[k+15]<=0.0 {fail std.Malformed {at:pos}}
+        track[k+1]+=pan.x*span
+        track[k+3]+=pan.y*span*0.5625
+        track[k+4]=span/pan.z
+    }
+    track
+}
+fn open_flight9(path:str) -> Flight9 needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    let prefs=settings9(read4(path,8192)?)?
+    let scene=Flight9 {prefs}
+    let root=folder4(path)
+    let size=0u64
+    {
+        let file=std.sys.Fs.read_regular_bounded(std.path.join(root,"stage.p9"),150000000)?
+        if file.len()<512843*60 {fail std.Malformed {at:0}}
+        size=stage9(mut scene,file.view_of())?
+    }
+    {
+        let file=std.sys.Fs.read_regular_bounded(std.path.join(root,"motion.p9"),size*12)?
+        if file.len()!=size*12 {fail std.Malformed {at:0}}
+        let pos=0u64
+        scene.keys.reserve(size)
+        for k in 0u64..size {scene.keys.push(point9(file.view_of(),mut pos)?)}
+    }
+    let tracks=std.sys.Fs.read_regular_bounded(std.path.join(root,"camera.p9"),MOVIE9*STRIDE9*4)?
+    scene.track=camera9(tracks.view_of(),prefs.pan)?
+    scene
+}

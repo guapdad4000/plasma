@@ -1,0 +1,142 @@
+namespace plasma
+
+fn coin_point(u:f64,t:f64,i:u32,angle:f64) -> DPoint {
+    let s=t*2.0-1.0
+    let q=s.abs()
+    let f= -dmin(0.0,(0.65-q)/0.35)*D_PI*0.5
+    let r=if q<0.65 {0.343+0.002*(s/0.65*D_PI).cos()} else {0.341*f.cos()+0.0001}
+    let z=0.045*dmin(q/0.55,1.0)+0.014*dmin(1.0,-dmin(0.0,(0.55-q)/0.1))+0.024*f.sin()
+    let p=dp(r*u.cos(),r*u.sin(),if s<0.0 {-z} else {z})
+    let tilt:f64=if i==1 {1.04} else {0.96}
+    let offset=i.to_f64()-1.0
+    dadd(drotz(drotx(p,tilt),angle),dp(offset*0.021,-offset*0.689,0.0))
+}
+fn coins_mesh() -> Mesh {
+    let m=mesh_new()
+    let angles:[f64;3]=[-0.85,0.82,-0.76]
+    let h:f64=0.00012
+    for i in 0u32..3u32 {
+        let angle=angles[i.to_u64()]
+        let base=m.points.len().to_u32()
+        for j in 0u32..49u32 {
+            let t=j.to_f64()/48.0
+            for k in 0u32..128u32 {
+                let u=k.to_f64()*D_TAU/128.0
+                let p=down(coin_point(u,t,i,angle))
+                let a=dsub(coin_point(u+h,t,i,angle),coin_point(u-h,t,i,angle))
+                let b=dsub(coin_point(u,dmin(1.0,t+h),i,angle),coin_point(u,-dmin(0.0,h-t),i,angle))
+                let n=down(dunit(dcross(a,b)))
+                put(mut m,Vertex {p,n,local:p,attr:n})
+            }
+        }
+        for j in 0u32..48u32 {
+            for k in 0u32..128u32 {
+                let a=base+j*128+k
+                let b=base+j*128+(k+1)%128
+                mesh_face(mut m,a,b,a+128,CRYSTAL)
+                mesh_face(mut m,a+128,b,b+128,CRYSTAL)
+            }
+        }
+        let end=base+48*128
+        for k in 1u32..127u32 {
+            mesh_face(mut m,base,base+k+1,base+k,CRYSTAL)
+            mesh_face(mut m,end,end+k,end+k+1,CRYSTAL)
+        }
+    }
+    m
+}
+
+struct CoinScene {mesh:Mesh,lights:Studio,strip:bool,crown:bool,ior:V,absorption:V,span:f32}
+fn coin_panel(mut s:Studio,p:V,w:f32,h:f32,power:f32) fails {std.Malformed} {
+    let .Some(panel)=softbox(p,V {},splat(1.0),w,h,power,1.0,0.0) else {fail std.Malformed {at:1}}
+    s.lights.push(move panel)
+}
+fn coin_environment(scene:CoinScene,p:V,d:V,c:u64) -> f32 {
+    let sum=0.00035f32+0.004*sq(d.y)*(c+1).to_f32()
+    if scene.strip && d.z< -0.01 {
+        let q=add(p,scale(d,(-0.64-p.z)/d.z))
+        let x=q.x+0.015*q.y
+        let window=ease(0.014,0.082,x)*ease(0.41,0.19,x)
+        sum+=(1.12-0.06*c.to_f32())*window*ease(2.4,1.3,absf(q.y))
+    }
+    for box in scene.lights.lights {sum+=silk(box,p,d,0.032)}
+    sum
+}
+
+// Trace one wavelength through closed glass. Reflect totally at the critical
+// angle. The transmitted branch is attenuated over its actual path length.
+fn spectrum(m:Mesh,ray:Ray,first:Hit,index:f32,loss:f32,env:(V,V) -> f32) -> f32 {
+    let path=ray
+    let h=first
+    let energy:f32=1.0
+    let sum:f32=0.0
+    let inside=false
+    for _i in 0u64..8u64 {
+        if energy<=0.0005 || h.id<0 {break}
+        let p=ray_at(path,h.t)
+        let n=normal(m,h)
+        if dot(n,path.d)>0.0 {n=neg(n)}
+        if inside {energy*=(-loss*h.t).exp()}
+        let reflected=reflect(path.d,n)
+        let transmitted=refract(path.d,n,if inside {index} else {1.0/index})
+        if dot(transmitted,transmitted)<0.5 {
+            path.d=reflected
+        } else {
+            let r0=sq((1.0-index)/(1.0+index))
+            let cosine=if inside {-dot(transmitted,n)} else {-dot(path.d,n)}
+            let fresnel=r0+(1.0-r0)*p5(1.0-sat(cosine))
+            if !inside {sum+=energy*fresnel*env(p,reflected)}
+            energy*=1.0-fresnel
+            path.d=unit(transmitted)
+            inside= !inside
+        }
+        path.o=add(p,scale(path.d,EPS*2.0))
+        h=trace(m,path,VISIBLE,1.0e15,false)
+        if h.id<0 {
+            if !inside {sum+=energy*env(p,path.d)}
+            break
+        }
+    }
+    sum
+}
+impl Shader for CoinScene {
+    fn shade(scene:CoinScene,i:u64,j:u64,size:u64,s:Samples) -> V {
+        let pitch=scene.span/size.to_f32()
+        let half=size.to_f32()*0.5
+        let x=(i.to_f32()+at(s,0)-half)*pitch
+        let y=(half-j.to_f32()-at(s,1))*pitch
+        let ray=Ray {o:vec(x,y,5.0),d:V {z: -1.0}}
+        let h=trace(scene.mesh,ray,VISIBLE,1.0e15,false)
+        if h.id<0 {return splat(0.001)}
+        if scene.crown {return crown_light(scene,ray,h)}
+        let a=scene.ior
+        let b=scene.absorption
+        vec(spectrum(scene.mesh,ray,h,a.x,b.x,{ p,d => coin_environment(scene,p,d,0)}),
+            spectrum(scene.mesh,ray,h,a.y,b.y,{ p,d => coin_environment(scene,p,d,1)}),
+            spectrum(scene.mesh,ray,h,a.z,b.z,{ p,d => coin_environment(scene,p,d,2)}))
+    }
+}
+fn coins_frame(name:str,opt:RenderOptions,ctl:Controls) -> Encoded needs {std.tasks.Tasks} fails {std.Malformed} {
+    render_coins(coins_mesh(),name,opt,ctl)?
+}
+fn render_coins(move mesh:Mesh,name:str,opt:RenderOptions,ctl:Controls) -> Encoded needs {std.tasks.Tasks} fails {std.Malformed} {
+    spin_mesh(mut mesh,ctl.yaw)
+    if !build(mut mesh) {fail std.Malformed {at:0}}
+    let lights=studio_new()
+    let strip=name=="strip"
+    if strip {
+        coin_panel(mut lights,vec(-2.1,3.2,2.1),0.92,4.8,31.0)?
+        coin_panel(mut lights,vec(3.0,1.0,1.0),0.16,3.8,5.0)?
+        coin_panel(mut lights,vec(-2.0,-2.0,-2.0),3.0,0.28,0.44)?
+    } else {
+        coin_panel(mut lights,vec(-2.0,3.0,2.0),0.6,4.0,24.0)?
+        coin_panel(mut lights,vec(3.0,1.0,1.0),0.25,4.0,15.0)?
+        coin_panel(mut lights,vec(0.85,0.0,-3.0),1.1,5.0,1.5)?
+        coin_panel(mut lights,vec(-2.0,-2.0,-2.0),3.0,0.38,0.76)?
+    }
+    rotate_panels(mut lights,ctl.light)
+    let ior=if name=="clear" {splat(1.52)} else {vec(1.486,1.52,1.57)}
+    let scene=CoinScene {mesh:move mesh,lights:move lights,strip,ior,crown:name=="crown",
+        absorption:scale(vec(0.14,0.08,0.045),ctl.density),span:2.24/ctl.scale}
+    integrate_ppm(scene,opt)?
+}

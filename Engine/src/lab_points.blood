@@ -1,0 +1,28 @@
+namespace plasma
+
+// Native, Y-up world coordinates in stable simulation order. Camera and
+// illumination settings never enter a point cache. A water frame uses
+// the same 120 Hz quantization as the renderer.
+fn lab_points(name:str,ctl:Controls) -> Vec<V> fails {std.Malformed} {
+    if !ctl.time.is_finite() || !(ctl.density>=0.0 && ctl.density<=4.0) {
+        fail std.Malformed {at:0}
+    }
+    if name=="water" {
+        let state=LabWater {}
+        lab_seek(mut state,ctl.time)?
+        return std.mem.replace(mut state.fluid.pos,[])
+    }
+    if name!="mist" && name!="flow" {fail std.Malformed {at:0}}
+    let count=(85000.0*ctl.density).round().to_u64()
+    lab_cloud(name=="mist",count,ctl.time)
+}
+
+fn lab_ply(name:str,ctl:Controls) -> std.bytes.Bytes fails {std.Malformed} {
+    let points=lab_points(name,ctl)?
+    let count=points.len()
+    let data=std.bytes.Bytes.with_capacity(12*count+160)
+    data.push_str("ply\nformat binary_little_endian 1.0\nelement vertex $count\n")
+    data.push_str("property float x\nproperty float y\nproperty float z\nend_header\n")
+    for p in points {put_vector(mut data,p)}
+    data
+}

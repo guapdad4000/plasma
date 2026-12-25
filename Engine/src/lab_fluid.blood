@@ -1,0 +1,210 @@
+namespace plasma
+
+// Prisma lab01 fluid.hpp, unilateral Position Based Fluids (Macklin & Müller).
+// Equal mass particles. A grid cell spans one smoothing radius. One spare
+// cell on every side lets a 3×3×3 search include particles on tank walls.
+@derive(Copy)
+struct LabLink { id:u32, weight:f32, grad:V }
+@derive(Copy)
+struct LabPeaks { before:f32, after:f32 }
+
+struct LabFluid {
+    pos:Vec<V> = [], vel:Vec<V> = [],
+    predicted:Vec<V> = [], delta:Vec<V> = [], pressure:Vec<f32> = [],
+    h:f32=0.0, rest:f32=0.0, side:u64=0,
+    head:Vec<i32> = [], next:Vec<i32> = [],
+    links:Vec<LabLink> = [], offsets:Vec<u64> = []
+}
+struct LabWater { fluid:LabFluid=LabFluid {}, step:u32=0 }
+
+fn lab_weight(q2:f32) -> f32 {
+    let s=hi(0.0,1.0-q2)
+    s*s*s
+}
+fn lab_clamp_tank(p:V) -> V { vmin(vmax(p,splat(-1.05)),splat(1.05)) }
+
+fn lab_fluid(move pos:Vec<V>,move vel:Vec<V>,spacing:f32) -> LabFluid fails {std.Malformed} {
+    let n=pos.len()
+    if n==0 || n!=vel.len() || n>100000 || !(spacing>=0.018 && spacing<=0.3) {
+        fail std.Malformed {at:0}
+    }
+    let h=1.85*spacing
+    let side=(2.1/h).to_u64()+4
+    let rest:f32=0.0
+    for i in -1i32..2i32 {
+        for j in -1i32..2i32 {
+            for k in -1i32..2i32 {
+                rest+=lab_weight((i*i+j*j+k*k).to_f32()*sq(spacing/h))
+            }
+        }
+    }
+    LabFluid {pos:move pos,vel:move vel,h,rest,side,head:Vec.filled(side*side*side,-1),
+              next:Vec.filled(n,-1),predicted:Vec.filled(n,V {}),delta:Vec.filled(n,V {}),
+              pressure:Vec.filled(n,0.0),links:Vec.with_capacity(40*n),offsets:Vec.with_capacity(n+1)}
+}
+
+// Two spinning drops, identical to the .04 spacing benchmark. Particle
+// order also controls the sequence of rounded floating point reductions.
+fn lab_impact() -> LabFluid fails {std.Malformed} {
+    let pos:Vec<V> = Vec.with_capacity(8000)
+    let vel:Vec<V> = Vec.with_capacity(8000)
+    let seed=Stream {state:8147}
+    for side in 0u32..2u32 {
+        let sign=if side==0 {-1.0f32} else {1.0f32}
+        let center=vec(0.485*sign,0.073*sign,0.0)
+        let impulse=vec(-sign*1.34,0.08*sign,0.024*sign)
+        for i in -10i32..11i32 {
+            for j in -10i32..11i32 {
+                for k in -10i32..11i32 {
+                    let q=scale(vec(i.to_f32(),j.to_f32(),k.to_f32()),0.04)
+                    if length(q)>0.395 {continue}
+                    pos.push(add(add(q,center),scale(sub(seed.rnd(),splat(0.5)),0.0025)))
+                    vel.push(add(impulse,cross(vec(0.32,0.57,0.06),q)))
+                }
+            }
+        }
+    }
+    lab_fluid(move pos,move vel,0.04)?
+}
+
+fn lab_cell(p:V,h:f32,side:u64) -> u64 {
+    let x=((p.x+1.05)/h).to_u64()+1
+    let y=((p.y+1.05)/h).to_u64()+1
+    let z=((p.z+1.05)/h).to_u64()+1
+    x+side*(y+side*z)
+}
+
+fn lab_rebuild(mut f:LabFluid) {
+    for k in 0u64..f.head.len() {f.head.items.set(k,-1)}
+    for i in 0u64..f.predicted.len() {
+        let k=lab_cell(f.predicted[i],f.h,f.side)
+        f.next.items.set(i,f.head[k])
+        f.head.items.set(k,i.to_i32())
+    }
+}
+
+// Append neighbors in grid and then linked-list order. The cache is
+// invalidated after every positional correction, even within a timestep.
+fn lab_neighbors(f:LabFluid,i:u64,mut out:Vec<LabLink>) {
+    let p=f.predicted[i]
+    let side=f.side
+    let first=lab_cell(p,f.h,side)-1-side-side*side
+    for z in 0u64..3u64 {
+        for y in 0u64..3u64 {
+            for x in 0u64..3u64 {
+                let id=f.head[first+x+side*(y+side*z)]
+                while id>=0 {
+                    let j=id.to_u64()
+                    let d=over(sub(p,f.predicted[j]),f.h)
+                    let q2=dot(d,d)
+                    if q2<1.0 {
+                        out.push(LabLink {id:j.to_u32(),weight:lab_weight(q2),
+                                          grad:scale(d,-6.0*sq(1.0-q2)/f.rest)})
+                    }
+                    id=f.next[j]
+                }
+            }
+        }
+    }
+}
+
+fn lab_jacobi(f:LabFluid,i:u64,neighbors:[LabLink],apply:bool) -> V {
+    let sum=V {}
+    if apply {
+        for edge in neighbors {
+            sum=add(sum,scale(edge.grad,f.pressure[i]+f.pressure[edge.id.to_u64()]))
+        }
+        return scale(sum,f.h*0.72)
+    }
+    // XSPH smoothing is evaluated only at the final corrected positions.
+    for edge in neighbors {
+        sum=add(sum,scale(sub(f.vel[edge.id.to_u64()],f.vel[i]),edge.weight))
+    }
+    scale(sum,0.07/f.rest)
+}
+
+priv fn lab_solve(mut f:LabFluid,apply:bool,viscosity:bool) -> f32 {
+    lab_rebuild(mut f)
+    let peak:f32=0.0
+    let n=f.pos.len()
+    let local:Vec<LabLink> = Vec.with_capacity(64)
+    f.links.clear()
+    f.offsets.clear()
+    f.offsets.push(0)
+    for i in 0u64..n {
+        local.clear()
+        lab_neighbors(f,i,mut local)
+        let density:f32=0.0
+        let norm:f32=0.0
+        let grad=V {}
+        for edge in local {
+            density+=edge.weight
+            grad=add(grad,edge.grad)
+            norm+=dot(edge.grad,edge.grad)
+        }
+        let excess=hi(0.0,density/f.rest-1.0)
+        peak=hi(peak,excess)
+        f.pressure.items.set(i,-excess/(dot(grad,grad)+norm+0.025))
+        // Every query includes self. An empty span records an overflow.
+        if local.len()<=40 {f.links.append_copy(local)}
+        f.offsets.push(f.links.len())
+    }
+    if apply || viscosity {
+        for i in 0u64..n {
+            let start=f.offsets[i]
+            let end=f.offsets[i+1]
+            let correction=if start==end {
+                local.clear()
+                lab_neighbors(f,i,mut local)
+                lab_jacobi(f,i,local,apply)
+            } else { lab_jacobi(f,i,f.links[start..end],apply) }
+            f.delta.items.set(i,correction)
+        }
+        for i in 0u64..n {
+            if apply {
+                let p=lab_clamp_tank(add(f.predicted[i],f.delta[i]))
+                f.predicted.items.set(i,p)
+            } else {
+                let v=add(f.vel[i],f.delta[i])
+                f.vel.items.set(i,v)
+            }
+        }
+    }
+    peak
+}
+
+fn lab_step(mut f:LabFluid,dt:f32,iterations:u32,gravity:V) -> LabPeaks fails {std.Malformed} {
+    let n=f.pos.len()
+    if n==0 || f.vel.len()!=n || f.predicted.len()!=n || iterations>12 || !(dt>=0.00001 && dt<=0.05) {
+        fail std.Malformed {at:0}
+    }
+    for i in 0u64..n {
+        let q=add(f.pos[i],scale(add(f.vel[i],scale(gravity,dt)),dt))
+        if !(q.x+q.y+q.z).is_finite() {fail std.Malformed {at:i}}
+        f.predicted.items.set(i,lab_clamp_tank(q))
+    }
+    let before=lab_solve(mut f,iterations>0,false)
+    for _ in 1u32..iterations {let _=lab_solve(mut f,true,false)}
+    for i in 0u64..n {
+        let v=over(sub(f.predicted[i],f.pos[i]),dt)
+        f.vel.items.set(i,v)
+    }
+    let after=if iterations>0 {lab_solve(mut f,false,true)} else {before}
+    std.mem.swap(mut f.pos,mut f.predicted)
+    LabPeaks {before,after}
+}
+
+// Five 1/120 second steps per frame at 24 fps. Seeking back re-seeds
+// exactly, seeking forward keeps the grid and neighbor allocations.
+fn lab_seek(mut state:LabWater,frame:f32) fails {std.Malformed} {
+    if !frame.is_finite() {fail std.Malformed {at:0}}
+    let target=lo(96.0,hi(0.0,frame)*5.0).round().to_u32()
+    if state.fluid.pos.len()==0 || target<state.step {
+        state.fluid=lab_impact()?
+        state.step=0
+    }
+    while state.step<target {
+        let _=lab_step(mut state.fluid,1.0/120.0,3,V {})?
+        state.step+=1
+    }
+}

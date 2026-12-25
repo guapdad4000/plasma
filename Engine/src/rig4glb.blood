@@ -1,0 +1,250 @@
+namespace plasma
+
+// glTF stores parent-relative quaternions. Use the largest diagonal
+// component near half turns, then choose the quaternion hemisphere that
+// keeps the previous and current keys adjacent.
+fn rig4_quaternion(parent:Basis,r:Basis,previous:[f32;4]) -> [f32;4] fails {std.Malformed} {
+    let x=glb_yup(glb_inverse(parent,r.x))
+    let y=glb_yup(glb_inverse(parent,r.z))
+    let z=glb_yup(glb_inverse(parent,neg(r.y)))
+    let trace_sum=x.x+y.y+z.z
+    let q=if trace_sum>0.0 {[y.z-z.y,z.x-x.z,x.y-y.x,1.0+trace_sum]}
+          else if x.x>y.y && x.x>z.z {[1.0+x.x-y.y-z.z,x.y+y.x,z.x+x.z,y.z-z.y]}
+          else if y.y>z.z {[x.y+y.x,1.0+y.y-x.x-z.z,y.z+z.y,z.x-x.z]}
+          else {[z.x+x.z,y.z+z.y,1.0+z.z-x.x-y.y,x.y-y.x]}
+    let norm=sq(q[0])+sq(q[1])+sq(q[2])+sq(q[3])
+    if !norm.is_finite() || norm<1.0e-10 {fail std.Malformed {at:0}}
+    let alignment=q[0]*previous[0]+q[1]*previous[1]+q[2]*previous[2]+q[3]*previous[3]
+    let k=if alignment<0.0 {-1.0/norm.sqrt()} else {1.0/norm.sqrt()}
+    for i in 0u64..4u64 {q[i]*=k}
+    q
+}
+
+fn rig4_glb_skin(mut g:GlbFile,rig:Rig4) -> str fails {std.Malformed} {
+    let start=g.bin.len()
+    let joints=GlbList {}
+    let count=rig.rest.len()
+    for i in 0u64..count {
+        let _=glb_item(mut joints,"$i")
+        let bone=rig.rest[i]
+        let parent=bone.parent.to_u64()
+        let name=rig.names[i]
+        if !rig4_name(name) || !valid_v(bone.origin) ||
+           (i==0 && parent!=255) || (i>0 && parent>=i) {fail std.Malformed {at:i}}
+        let delta=if parent==255 {bone.origin} else {sub(bone.origin,rig.rest[parent].origin)}
+        let translation=glb_xyz(glb_yup(delta))
+        let children=GlbList {}
+        for k in (i+1)..count {
+            if rig.rest[k].parent==i.to_u32() {let _=glb_item(mut children,"$k")}
+        }
+        let parts=children.items
+        let extra=if children.count>0 {",\"children\":[$parts]"} else {""}
+        let _=glb_item(mut g.nodes,"{\"name\":\"$name\",\"translation\":$translation$extra}")
+        let t=glb_yup(neg(bone.origin))
+        let inverse:[f32;16]=[1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, t.x,t.y,t.z,1.0]
+        for f in inverse {g.bin.push_u32_le(f.to_bits())}
+    }
+    let view=glb_view(mut g,start,"")
+    let inv=glb_attr(mut g,view,count,"MAT4",5126,0,"")
+    let list=joints.items
+    "{\"name\":\"Plasma Rig\",\"skeleton\":0,\"joints\":[$list],\"inverseBindMatrices\":$inv}"
+}
+fn rig4_glb_track(mut g:GlbFile,start:u64,time:u64,i:u64,path:str,kind:str,n:u64) {
+    let view=glb_view(mut g,start,"")
+    let output=glb_attr(mut g,view,n,kind,5126,0,"")
+    let sampler=glb_item(mut g.samplers,"{\"input\":$time,\"output\":$output,\"interpolation\":\"LINEAR\"}")
+    let _=glb_item(mut g.channels,"{\"sampler\":$sampler,\"target\":{\"node\":$i,\"path\":\"$path\"}}")
+}
+
+fn sample_seconds5(k:u64,hz:u64) -> f32 {
+    if hz==60 {lo(k.to_f32()/60.0,1.28)} else {k.to_f32()/25.0}
+}
+fn rig4_glb_motion(mut g:GlbFile,rig:Rig4,frames:[Vec<Joint>],hz:u64) fails {std.Malformed} {
+    let n=frames.len()
+    let start=g.bin.len()
+    for k in 0u64..n {
+        if frames[k].len()!=rig.rest.len() {fail std.Malformed {at:k}}
+        g.bin.push_u32_le(sample_seconds5(k,hz).to_bits())
+    }
+    let duration=""
+    std.text.push_f32_shortest(mut duration,sample_seconds5(n-1,hz))
+    let view=glb_view(mut g,start,"")
+    let time=glb_attr(mut g,view,n,"SCALAR",5126,0,",\"min\":[0],\"max\":[$duration]")
+    for i in 0u64..rig.rest.len() {
+        let parent=rig.rest[i].parent.to_u64()
+        let rotations=g.bin.len()
+        let previous:[f32;4]=[0.0,0.0,0.0,1.0]
+        for pose in frames {
+            let pr=if parent==255 {Basis {}} else {pose[parent].rotation}
+            let q=rig4_quaternion(pr,pose[i].rotation,previous)?
+            for v in q {g.bin.push_u32_le(v.to_bits())}
+            previous=q
+        }
+        rig4_glb_track(mut g,rotations,time,i,"rotation","VEC4",n)
+        let translations=g.bin.len()
+        for pose in frames {
+            let p=pose[i].pos
+            let d=if parent==255 {p} else {glb_inverse(pose[parent].rotation,sub(p,pose[parent].pos))}
+            if !valid_v(d) {fail std.Malformed {at:i}}
+            glb_vec(mut g.bin,glb_yup(d))
+        }
+        rig4_glb_track(mut g,translations,time,i,"translation","VEC3",n)
+    }
+}
+
+fn rig4_glb_vertex(mut b:std.bytes.Bytes,v:Vertex,mat:u32,weights:Bind,n:u64,tint:V) fails {std.Malformed} {
+    let gain=if mat==MAT_STRIPE {1.57f32} else if mat==MAT_EYE {1.39f32} else {1.0f32}
+    let c=scale(mul(v.local,tint),gain)
+    if !valid_v(v.p) || !valid_v(c) || !valid_v(v.n) {fail std.Malformed {at:b.len()}}
+    glb_vec(mut b,glb_yup(v.p))
+    glb_vec(mut b,if length(v.n)>0.00001 {unit(glb_yup(v.n))} else {V {y:1.0}})
+    b.push_u16_le(glb_unorm(c.x))
+    b.push_u16_le(glb_unorm(c.y))
+    b.push_u16_le(glb_unorm(c.z))
+    b.push_u16_le(65535)
+    // Quantize cumulative weights so four integers always sum to 65535.
+    let w:[u16;4]=[0;4]
+    let sum:f32=0.0
+    let prior:u16=0
+    for k in 0u64..4u64 {
+        let influence=weights.weights[k]
+        let id=weights.ids[k]
+        if !(influence>=0.0 && influence<=1.000001) || id.to_u64()>=n {fail std.Malformed {at:k}}
+        sum+=influence
+        let now=if k==3 {65535u16} else {glb_unorm(sum)}
+        w[k]=now-prior
+        b.push_byte(if w[k]>0 {id} else {0})
+        prior=now
+    }
+    if absf(sum-1.0)>0.000001 {fail std.Malformed {at:b.len()}}
+    for weight in w {b.push_u16_le(weight)}
+    if mat==MAT_STRIPE {
+        if !valid_v(v.attr) {fail std.Malformed {at:b.len()}}
+        b.push_u32_le(v.attr.x.to_bits())
+        b.push_u32_le(v.attr.y.to_bits())
+    }
+}
+
+// Convert the indexed editor triangle stream to one glTF primitive per
+// material. Only vertices shared by two materials need to be duplicated.
+fn rig4_glb_group(mut g:GlbFile,m:Mesh,rig:Rig4,mat:u32,pin:bool,tint:V,look:Look6) fails {std.Malformed} {
+    let section=if pin && rig.kind==2 {part_id6(mat)} else {0u64}
+    let coat=if section<8 {look.parts[section]} else {Coat6 {}}
+    let start=g.bin.len()
+    let count:u32=0
+    let bounds3=box_empty()
+    let ids:Vec<u32> = []
+    let indices=Vec.filled(m.points.len(),0xffffffffu32)
+    for f in m.faces {
+        if pin && m.points[f.a.to_u64()].attr.z!=mat.to_f32() {continue}
+        let tri=[f.a,f.b,f.c]
+        for id in tri {
+            let i=id.to_u64()
+            if indices[i]==0xffffffff {
+                let v=m.points[i]
+                if !pin {v.local=splat(0.72)}
+                if coat.amount>0.0 {v.local=dye6(v.local,coat,if rig.kind==2 {section} else {8})}
+                if rig.kind==2 && mat==MAT_HAIR && look.cut==2 {
+                    v.local=fade_tint6(v.local,v.attr.x,look.parts[4])
+                }
+                let flat=dot(v.n,v.n)<1.0e-10
+                if flat {
+                    let a=m.points[f.a.to_u64()].p
+                    v.n=unit(cross(sub(m.points[f.b.to_u64()].p,a),sub(m.points[f.c.to_u64()].p,a)))
+                }
+                bounds3=box_point(bounds3,glb_yup(v.p))
+                rig4_glb_vertex(mut g.bin,v,mat,rig.weights[i],rig.rest.len(),tint)?
+                if !flat {indices.items.set(i,count)}
+                ids.push(count)
+                count+=1
+                continue
+            }
+            ids.push(indices[i])
+        }
+    }
+    if count==0 {return}
+    let stride=if mat==MAT_STRIPE {52u32} else {44u32}
+    let view=glb_view(mut g,start,",\"target\":34962,\"byteStride\":$stride")
+    let minpos=glb_xyz(bounds3.lo)
+    let maxpos=glb_xyz(bounds3.hi)
+    let normalized=",\"normalized\":true"
+    let n=count.to_u64()
+    let p=glb_attr(mut g,view,n,"VEC3",5126,0,",\"min\":$minpos,\"max\":$maxpos")
+    let normal_id=glb_attr(mut g,view,n,"VEC3",5126,12,"")
+    let c=glb_attr(mut g,view,n,"VEC4",5123,24,normalized)
+    let joints=glb_attr(mut g,view,n,"VEC4",5121,32,"")
+    let weights=glb_attr(mut g,view,n,"VEC4",5123,36,normalized)
+    let attrs="\"POSITION\":$p,\"NORMAL\":$normal_id,\"COLOR_0\":$c,\"JOINTS_0\":$joints,\"WEIGHTS_0\":$weights"
+    if mat==MAT_STRIPE {
+        let uv=glb_attr(mut g,view,n,"VEC2",5126,44,"")
+        std.text.push(mut attrs,",\"TEXCOORD_0\":$uv")
+    }
+    let index_start=g.bin.len()
+    if count<=65535 {
+        for i in ids {g.bin.push_u16_le(i.to_u16())}
+    } else {
+        for i in ids {g.bin.push_u32_le(i)}
+    }
+    let stream=glb_view(mut g,index_start,",\"target\":34963")
+    let fmt=if count<=65535 {5123u32} else {5125u32}
+    let ix=glb_attr(mut g,stream,ids.len(),"SCALAR",fmt,0,"")
+    let material=material_glb6(mut g,mat,coat)
+    let _=glb_item(mut g.primitives,"{\"material\":$material,\"indices\":$ix,\"attributes\":{$attrs}}")
+}
+
+// Editor takes store absolute poses. Both rates include the endpoint.
+fn skin_file6(m:Mesh,rig:Rig4,frames:[Vec<Joint>],pin:bool,tint:V,hz:u64,look:Look6) -> std.bytes.Bytes fails {std.Malformed} {
+    for coat in look.parts {
+        if coat.kind>5 || !(coat.amount>=0.0 && coat.amount<=1.0) || !(coat.rough>=0.0 && coat.rough<=1.0) {fail std.Malformed {at:0}}
+    }
+    if hz!=25 && (hz!=60 || frames.len()!=78) {fail std.Malformed {at:0}}
+    let npoints=m.points.len()
+    if npoints==0 || npoints>6000000 || m.faces.len()==0 || rig.weights.len()!=npoints ||
+       rig.rest.len()==0 || rig.rest.len()>128 || rig.names.len()!=rig.rest.len() ||
+       frames.len()==0 || frames.len()>4097 {fail std.Malformed {at:0}}
+    let used:[bool;19]=[false;19]
+    for f in m.faces {
+        let a=f.a.to_u64()
+        if a>=npoints || f.b.to_u64()>=npoints || f.c.to_u64()>=npoints {fail std.Malformed {at:a}}
+        let id=if pin {m.points[a].attr.z} else {MAT_SATIN.to_f32()}
+        if !(id>=0.0 && id<19.0) || id!=id.floor() {fail std.Malformed {at:a}}
+        used[id.to_u64()]=true
+    }
+    let g=GlbFile{bin:std.bytes.Bytes.with_capacity(npoints*64+65536)}
+    for mat in 0u32..19u32 {
+        if used[mat.to_u64()] {rig4_glb_group(mut g,m,rig,mat,pin,tint,look)?}
+    }
+    let skin=rig4_glb_skin(mut g,rig)?
+    let root=glb_item(mut g.nodes,"{\"name\":\"Surface\",\"mesh\":0,\"skin\":0}")
+    rig4_glb_motion(mut g,rig,frames,hz)?
+    let textured=used[MAT_STRIPE.to_u64()]
+    let texture=if textured {glb_pinstripe(mut g)} else {""}
+    let n=g.bin.len()
+    let nodes=g.nodes.items
+    let primitives=g.primitives.items
+    let channels=g.channels.items
+    let samplers=g.samplers.items
+    let materials=g.materials.items
+    let accessors=g.accessors.items
+    let views=g.views.items
+    let ext=extensions_glb6(materials)
+    let json="{\"asset\":{\"version\":\"2.0\",\"generator\":\"Plasma 1.0 (Blood)\"},\"scene\":0,\"scenes\":[{\"name\":\"Plasma\",\"nodes\":[0,$root]}],"
+    std.text.push(mut json,ext)
+    std.text.push(mut json,"\"nodes\":[$nodes],\"skins\":[$skin],\"meshes\":[{\"name\":\"Plasma\",\"primitives\":[$primitives]}],")
+    std.text.push(mut json,"\"animations\":[{\"name\":\"Take\",\"channels\":[$channels],\"samplers\":[$samplers]}],")
+    std.text.push(mut json,"\"materials\":[$materials]$texture,\"accessors\":[$accessors],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":$n}]}")
+    while json.len()%4!=0 {std.text.push(mut json," ")}
+    let size=28+json.len()+n
+    if size>0xffffffff {fail std.Malformed{at:size}}
+    let data=std.bytes.Bytes.with_capacity(size)
+    data.push_u32_le(0x46546c67)
+    data.push_u32_le(2)
+    data.push_u32_le(size.to_u32())
+    data.push_u32_le(json.len().to_u32())
+    data.push_u32_le(0x4e4f534a)
+    data.push_str(json)
+    data.push_u32_le(n.to_u32())
+    data.push_u32_le(0x004e4942)
+    data.push_bytes(g.bin.view_of())
+    data
+}

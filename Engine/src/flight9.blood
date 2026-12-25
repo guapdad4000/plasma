@@ -1,0 +1,151 @@
+namespace plasma
+
+struct Take9 {cloth:Cloth9,points:Vec<Vertex>,silk:Vec<V>,blade:Vec<V>,old:Vec<V> = [],next:u64=0}
+fn take9(s:Flight9) -> Take9 {
+    let cloth=Cloth9 {wind:s.prefs.wind,stiffness:s.prefs.stiffness,enabled:s.prefs.cloth}
+    Take9 {cloth:move cloth,points:Vec.filled(s.rest.len(),Vertex {}),silk:Vec.filled(s.drape.len(),V {}),blade:neck9(s)}
+}
+fn advance9(s:Flight9,mut take:Take9,t:u64) needs {std.tasks.Tasks} fails {std.Malformed} {
+    if t>=MOVIE9 {fail std.Malformed {at:t}}
+    if t<take.next {
+        take.cloth=Cloth9 {wind:s.prefs.wind,stiffness:s.prefs.stiffness,enabled:s.prefs.cloth}
+        take.next=0
+        take.old.clear()
+    }
+    if t>=216 || !s.prefs.cloth {take.next=t}
+    while take.next<=t {
+        let k=take.next
+        if k<t {preroll9(s,k,mut take.points)}
+        else {actors9(s,k,take.blade,mut take.points)}
+        if k<216 {
+            colliders9(mut take.cloth,take.points[0..321848],take.points[424290..508731])
+            cloth9(mut take.cloth,s.drape,mut take.silk,k.to_f32()/24.0)?
+            for j in 0u64..take.silk.len() {take.points[340450+j].p=take.silk[j]}
+        }
+        take.next+=1
+    }
+}
+fn audit9(s:Flight9,mut take:Take9) needs {std.tasks.Tasks,std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    let nf=s.faces.len()
+    let nv=s.rest.len()
+    let a=ClothStats9 {}
+    let strain=0.0f32
+    let max_s=0.0f32
+    let peak=0.0f32
+    let pins=0.0f32
+    let high=0.0f32
+    let low=1.0e8f32
+    let blade=0.0f32
+    for p in take.blade {blade=hi(blade,length(p))}
+    for t in 0u64..216 {
+        advance9(s,mut take,t)?
+        a=cloth_stats9(take.cloth)
+        strain+=a.mean_strain
+        max_s=hi(max_s,a.max_strain)
+        pins=hi(pins,a.pin_error)
+        peak=hi(peak,a.max_offset)
+        high=hi(high,a.rms)
+        low=lo(low,a.rms)
+        for p in take.silk {if !valid_v(p) {fail std.Malformed {at:t}}}
+    }
+    let n=a.particles
+    let m=a.links
+    let count=a.pins
+    let contacts=a.contacts
+    let steps=a.steps
+    strain/=216.0
+    std.sys.Stdio.write_out("{\"frames\":804,\"vertices\":$nv,\"triangles\":$nf,\"panels_frames\":216,\"particles\":$n,\"constraints\":$m,\"pins\":$count,\"steps\":$steps,\"contact_corrections\":$contacts,\"pin_drift_m\":$pins,\"mean_strain\":$strain,\"max_strain\":$max_s,\"min_rms_m\":$low,\"max_rms_m\":$high,\"max_offset_m\":$peak,\"tie_m\":$blade}\n")?
+}
+fn export9(s:Flight9,mut take:Take9,t:u64,path:str) needs {std.tasks.Tasks,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if !std.text.ends_with(path,".obj") {fail std.Malformed {at:4}}
+    advance9(s,mut take,t)?
+    let surface=surface9(s,t,take.points)
+    let mesh=mesh_new()
+    let q=cue9(s,t)
+    mesh.points.reserve(take.points.len())
+    mesh.faces.reserve(s.faces.len())
+    let ids=Vec.filled(take.points.len(),0u32)
+    for i in 0u64..take.points.len() {
+        if gone9(s.patches[s.patch[i].to_u64()].group,t,q) {continue}
+        let v=take.points[i]
+        v.n=surface[i].n
+        ids[i]=mesh.points.len().to_u32()
+        mesh.points.push(v)
+    }
+    for f in s.faces {
+        if !gone9(f.kind,t,q) {
+            mesh.faces.push(Face {a:ids[f.a.to_u64()],b:ids[f.b.to_u64()],c:ids[f.c.to_u64()],kind:f.kind})
+        }
+    }
+    let text=obj(mesh)?
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(text))?
+}
+fn draw9(s:Flight9,vol:SkyData9,mut take:Take9,c:Lens9) -> Vec<u8>
+    needs {std.tasks.Tasks} fails {std.Malformed} {
+    let q=cue9(s,c.t)
+    advance9(s,mut take,c.t)?
+    let xy=project9(take.points,q,c.w,c.h)
+    let deep=Vec.filled(c.w*c.h,1.0e8f32)
+    let sky=sky_world_depth9(c.w,c.h,c.t,q,vol,mut deep)
+    if sky.len()!=c.w*c.h {fail std.Malformed {at:c.t}}
+    let film=Film9 {rgb:move sky,depth:move deep,group:Vec.filled(c.w*c.h,5u8),velocity:Vec.filled(c.w*c.h,V {})}
+    foreground9(mut film,c,s,take.points,xy,take.old,sky_key9(c.t,q,vol))
+    sky_merge9(mut film.rgb,film.depth,film.group,c.w,c.h,c.t,q,vol)
+    // Optical passes use the scene's projected geometry.
+    if take.old.len()>0 && s.prefs.shutter>0.0 {shutter9(mut film,c,s.track,s.prefs.shutter)}
+    if s.prefs.fx {effects9(mut film.rgb,film.depth,film.group,c.w,c.h,c.t,s.track,xy)}
+    if s.prefs.bloom>0.0 {bloom9(mut film.rgb,c,q[0],s.prefs.bloom)}
+    take.old=move xy
+    print9(film.rgb,c,s.prefs)
+}
+fn flight_command9(args:[str]) needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if args.len()<3 || !std.text.ends_with(args[1],".pflight") {fail std.Malformed {at:1}}
+    let s=open_flight9(args[1])?
+    let take=take9(s)
+    let op=args[2]
+    let n=args.len()
+    if op=="audit" && n==3 {audit9(s,mut take)?;return}
+    if op=="mesh" && n==5 {export9(s,mut take,std.num.parse_u64(args[3])?,args[4])?;return}
+    let still=op=="still"
+    let sample=op=="sample"
+    let first=0u64
+    let count=MOVIE9
+    let w=1920u64
+    let r=3u64
+    if still && (n==5 || n==7) {
+        first=std.num.parse_u64(args[3])?
+        if !std.text.ends_with(args[4],".png") {fail std.Malformed {at:4}}
+        count=1
+        if n==7 {w=std.num.parse_u64(args[5])?;r=std.num.parse_u64(args[6])?}
+    } else if (op=="movie" && (n==5 || n==7)) || (sample && n==5) {
+        w=std.num.parse_u64(args[3])?
+        r=std.num.parse_u64(args[4])?
+        if n==7 {first=std.num.parse_u64(args[5])?;count=std.num.parse_u64(args[6])?}
+        if sample {count=10}
+    } else {fail std.Malformed {at:2}}
+    if w<160 || w>3840 || w%16!=0 || r<1 || r>3 || first>=MOVIE9 || count==0 || count>MOVIE9-first {fail std.Malformed {at:3}}
+    let h=w*9/16
+    let vol=load_sky9(folder4(args[1]))?
+    if !sample && first>0 && s.prefs.shutter>0.0 {
+        advance9(s,mut take,first-1)?
+        take.old=project9(take.points,cue9(s,first-1),w,h)
+    }
+    let pairs=[11u64,12,141,142,269,270,453,454,713,714]
+    for k in 0u64..count {
+        let t=if sample {pairs[k]} else {first+k}
+        if sample && k%2==0 {take.old.clear()}
+        let start=std.sys.Clock.now()
+        let bytes=draw9(s,vol,mut take,Lens9 {w,h,r,t})?
+        let ns=std.sys.Clock.now()-start
+        if still {
+            let png=png_header(w,h,1)
+            let body=png_frame(bytes,w,h,0,1,1)?
+            png.push_bytes(body.view_of())
+            std.sys.Fs.write_atomic(args[4],png.view_of())?
+        } else {
+            std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        }
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("$t $ns\n"))?
+    }
+}

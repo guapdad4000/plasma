@@ -1,0 +1,117 @@
+namespace plasma
+
+fn nx_signed(d:[u8],at:u64) -> i32 {
+    let n=std.bytes.load_u16_le(d,at).to_i32()
+    if n>=32768 {n-65536} else {n}
+}
+fn nx_bound(n:u64,min:u64,max:u64) -> u64 {if n<min {min} else if n>max {max} else {n}}
+
+// Expose and WM_DELETE_WINDOW are handled by the backend and never sent
+// as synthetic input to the scene editor.
+fn nx_input(d:[u8],x:NxWindow,keys:[u32]) -> Input fails {std.Malformed} {
+    if d.len()<32 || keys.len()!=256 {fail std.Malformed {at:0}}
+    let code=d[0]&127
+    if code==0 {fail std.Malformed {at:d[1].to_u64()}}
+    if code>=2 && code<=6 {
+        let px=nx_signed(d,24)
+        let py=nx_signed(d,26)
+        let mods=std.bytes.load_u16_le(d,28).to_u32()
+        if code<=3 {
+            return Input {kind:code.to_u32()+2,x:px,y:py,mods,key:keys[d[1].to_u64()]}
+        }
+        if code==6 {return Input {kind:1,x:px,y:py,mods}}
+        return Input {kind:code.to_u32()-2,x:px,y:py,mods,button:d[1].to_u32()}
+    }
+    if code==10 {return Input {kind:7}}
+    if code==12 || code==19 {return Input {kind:8}}
+    if code==22 {
+        let w=nx_bound(std.bytes.load_u16_le(d,20).to_u64(),NX_MIN_W,NX_MAX_W)
+        let h=nx_bound(std.bytes.load_u16_le(d,22).to_u64(),NX_MIN_H,NX_MAX_H)
+        return Input {kind:6,x:w.to_i32(),y:h.to_i32()}
+    }
+    if code==17 || (code==33 && d[1]==32 && std.bytes.load_u32_le(d,4)==x.win &&
+        std.bytes.load_u32_le(d,8)==x.protocols && std.bytes.load_u32_le(d,12)==x.close_atom) {
+        return Input {kind:9}
+    }
+    Input {kind:0}
+}
+
+fn nx_dispatch(mut app:Editor,d:[u8],x:NxWindow,keys:[u32]) -> u64
+    needs {std.sys.Clock,std.sys.Fs,std.tasks.Tasks,Driver8,std.Unsafe} fails {std.Malformed} {
+    let at:u64=0
+    while at+32<=d.len() {
+        let code=d[at]&127
+        let event=nx_input(d[at..at+32],x,keys)?
+        at+=32
+        // Avoid redrawing/interacting with stale intermediate resize or
+        // drag positions when the renderer was busy for a frame.
+        if (code==22 || code==6) && at+32<=d.len() && (d[at]&127)==code {continue}
+        if code==17 {app.quit=true;break}
+        if event.kind==8 {app.dirty=true;continue}
+        if event.kind==0 {continue}
+        if event.kind==6 && event.x.to_u64()==app.width && event.y.to_u64()==app.height {continue}
+        editor_event(mut app,event)
+        if app.capture8!=0 {pending_export8(mut app)}
+        if app.quit {break}
+    }
+    at
+}
+
+fn native_loop(mut app:Editor)
+    needs {std.sys.Env,std.sys.Net,std.sys.Unix,std.sys.Poll,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks,Driver8,std.Unsafe}
+    fails {std.sys.IoError,std.Malformed} {
+    defer shutdown8(mut app.gpu)
+    let .Some(display)=std.sys.Env.var_non_empty("DISPLAY") else {
+        std.sys.Stdio.write_err_bytes(b"Plasma needs a local X11 or XWayland display for the interactive editor.\n")?
+        fail std.Malformed {at:0}
+    }
+    let num=nx_display_number(display)?
+    let fd=std.sys.Unix.connect("/tmp/.X11-unix/X$num")?
+    defer std.sys.Net.close_quiet(move fd)
+    let x=nx_negotiate(fd,num)?
+    let keys=nx_keyboard(fd,x)?
+    let width=nx_bound(app.width,NX_MIN_W,if x.screen_w>NX_MIN_W {x.screen_w} else {NX_MIN_W})
+    let height=nx_bound(app.height,NX_MIN_H,if x.screen_h>NX_MIN_H {x.screen_h} else {NX_MIN_H})
+    if app.width!=width || app.height!=height {
+        editor_event(mut app,Input {kind:6,x:width.to_i32(),y:height.to_i32()})
+    }
+    nx_window(fd,mut x,app.width,app.height)?
+    if app.trial!=0 {window_trial5(mut app,fd,x,keys)?;return}
+    let poll=std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token {raw:1},std.sys.Interest.of(.Readable))?
+    let events:Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let incoming=std.bytes.Bytes.with_capacity(65536+32)
+    let staging=present5(x)
+    let w:u64=0
+    let h:u64=0
+    let next:u64=0
+    app.dirty=true
+    while !app.quit {
+        let now=std.sys.Clock.now()
+        if app.ui.notice!="" && now>=app.ui.expires {app.dirty=true}
+        if (app.dirty || app.playing || moving5(app)) && now>=next {
+            device_frame8(mut app,now)?
+            if app.quit {break}
+            if w!=app.width || h!=app.height {
+                nx_pixmap(fd,x,app.width,app.height,w!=0)?
+                w=app.width
+                h=app.height
+            }
+            nx_present5(fd,x,w,h,app.pixels,mut staging)?
+            // Pace playback to distinct timeline frames. Avoid spending
+            // CPU on duplicate poses when rasterization beats the clock.
+            next=if app.playing {app.start+due5(app.slot+1,app.ui.rate)}
+                else {due5(slot5(now,60)+1,60)}
+        }
+        let start=std.sys.Clock.now()
+        let wait:Option<u64> = if app.dirty || app.playing || moving5(app) {.Some(if start<next {next-start} else {0})} else if app.ui.notice!="" {.Some(if start<app.ui.expires {app.ui.expires-start} else {0})} else {.None}
+        events.clear()
+        if std.sys.Poll.wait(mut poll,mut events,wait)?==0 {continue}
+        if events[0].hangup || events[0].error {break}
+        if !events[0].readable {continue}
+        if std.sys.Net.recv_upto(fd,mut incoming,65536)?==0 {break}
+        let consumed=nx_dispatch(mut app,incoming.view_of(),x,keys)?
+        incoming.consume(consumed)
+    }
+}

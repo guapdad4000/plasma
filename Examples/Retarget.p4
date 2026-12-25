@@ -1,0 +1,28 @@
+PLASMA4 1
+view 0.0 0.0 0.93 -22.0 7.0 1.0 -15.0 1 1 0
+item obj
+asset Model.obj
+bone Root - 0 -0.011500001 0
+bone Hips Root 0 -0.011500001 0.942491
+bone Spine Hips 0 -0.011500001 1.0573399
+bone Chest Spine 0 -0.011500001 1.288861
+bone Neck Chest 0 -0.011500001 1.540435
+bone Head Neck 0 -0.037022002 1.644346
+bone Thigh.R Hips -0.098442 -0.011500001 0.942491
+bone Shin.R Thigh.R -0.130221 -0.035199 0.52137804
+bone Foot.R Shin.R -0.16199999 -0.011500001 0.103911
+bone Toe.R Foot.R -0.17476098 -0.153694 0.045575
+bone Clavicle.R Chest 0 -0.011500001 1.4693379
+bone UpperArm.R Clavicle.R -0.196884 -0.011500001 1.4784529
+bone Forearm.R UpperArm.R -0.39981487 0.010375999 1.2106898
+bone Hand.R Forearm.R -0.5947876 -0.024261001 0.953427
+bone Thigh.L Hips 0.098442 -0.011500001 0.942491
+bone Shin.L Thigh.L 0.130221 -0.035199 0.52137804
+bone Foot.L Shin.L 0.16199999 -0.011500001 0.103911
+bone Toe.L Foot.L 0.17476098 -0.153694 0.045575
+bone Clavicle.L Chest 0 -0.011500001 1.4693379
+bone UpperArm.L Clavicle.L 0.196884 -0.011500001 1.4784529
+bone Forearm.L UpperArm.L 0.39981487 0.010375999 1.2106898
+bone Hand.L Forearm.L 0.5947876 -0.024261001 0.953427
+transform -0.0 0.03450356 -0.0 0.0 0.0 0.0 1.0148108 1.0 1.0 1.0 1 1
+select 0 5 4

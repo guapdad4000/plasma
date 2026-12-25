@@ -1,0 +1,17 @@
+namespace plasma
+
+// Directional facial controls are dimensionless, signed and actor-local.
+// Sparse targets use the active bind stream and never modify its positions.
+@derive(Copy)
+struct Expression8 {smile:f32=0.0,brow:f32=0.0,gaze:f32=0.0,blink:bool=false,alive:bool=false}
+fn expressive8(f:Expression8) -> bool {
+    f.blink || f.alive || f.smile!=0.0 || f.brow!=0.0 || f.gaze!=0.0
+}
+@derive(Copy)
+struct Flex8 {id:u32,motion:V,tilt:V}
+@derive(Copy)
+struct Orbit8 {id:u32,shift:V,bow:f32,seal:f32}
+struct FaceCache8 {
+    mouth:Vec<Flex8> = [],brows:Vec<Flex8> = [],lids:Vec<Flex8> = [],eyes:Vec<Orbit8> = [],
+    count:u64=0,head:f32=0.0
+}

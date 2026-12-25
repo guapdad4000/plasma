@@ -1,0 +1,338 @@
+namespace plasma
+
+fn modal4(mut app:Editor,prompt:u32) needs {std.sys.Fs} {
+    app.ui.menu=0
+    app.ui.prompt=prompt
+    app.ui.input=""
+    app.playing=false
+    app.ui.notice=""
+    picker_start4(mut app.ui)
+}
+fn enter_mode4(mut app:Editor,pose:bool) {
+    app.ui.aim=false
+    app.ui.lens=false
+    app.ui.facePanel=false
+    app.ui.mode=if pose {1} else {0}
+    app.world.bones=pose
+    app.ui.tool=0
+    app.ui.over= -1
+    let j=app.world.joint
+    choose_joint4(mut app,j)
+}
+fn add_item4(mut app:Editor,move a:Actor4) fails {std.Malformed} {
+    let state=document4(app.world)
+    let dir=if app.world.objects.len()%2==1 {1.0f32} else {-1.0f32}
+    let n=(app.world.objects.len()+1)/2
+    a.position.x+=0.88*dir*n.to_f32()
+    world_add4(mut app.world,move a)?
+    keep4(mut app,move state)
+    let i=app.world.selected
+    choose_actor4(mut app,i)
+    enter_mode4(mut app,false)
+    app.world.zoom=lo(app.world.zoom,0.82/n.to_f32())
+    if i==1 {app.world.center.x=0.44}
+}
+fn save_ui4(mut app:Editor,path:str) needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    save4(app.world,path)?
+    app.ui.path=path.clone()
+    app.ui.modified=false
+    let name=short4(leaf4(path),31)
+    tell4(mut app,"Saved $name")
+}
+fn confirm4(mut app:Editor) needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError,std.Overflow} {
+    let path=picker_path4(app.ui)
+    let i=app.world.selected
+    if app.ui.prompt==4 {
+        if !std.text.ends_with(path,".p4") {tell4(mut app,"Choose a .p4 file");return}
+        let w=open4(path)?
+        load_scene4(mut app,move w,path)
+        return
+    }
+    if app.ui.prompt==1 {
+        if std.text.contains(path,"\n") || std.text.contains(path,"\r") {fail std.Malformed {at:0}}
+        if !std.text.ends_with(path,".obj") {tell4(mut app,"Enter an OBJ path ending in .obj");return}
+        let a=actor4("obj",std.sys.Fs.resolve(path)?)?
+        add_item4(mut app,move a)?
+        tell4(mut app,"Mesh imported")
+    } else if app.ui.prompt==2 {
+        if !std.text.ends_with(path,".p4") {tell4(mut app,"Use a .p4 filename");return}
+        if path!=app.ui.path && std.sys.Fs.exists(path)? {tell4(mut app,"Name taken. Choose a new file.");return}
+        save_ui4(mut app,path)?
+    } else if app.ui.prompt==3 {
+        let text=read4(path,32768)?
+        if std.text.trim(text)=="" {fail std.Malformed {at:0}}
+        let state=document4(app.world)
+        actor_bind4(mut app.world.objects[i],text)?
+        keep4(mut app,move state)
+        choose_actor4(mut app,i)
+        enter_mode4(mut app,true)
+        tell4(mut app,"Skeleton loaded")
+    }
+    app.ui.prompt=0
+}
+fn text_key4(mut app:Editor,key:u32,shift:bool) {
+    let s=app.ui.input
+    if key==0xff08 && s.len()>0 {
+        let b=std.bytes.of_str(s)
+        app.ui.input=std.text.from_utf8_lossy(b[0..s.len()-1])
+    } else if key>=32 && key<127 && s.len()<2048 {
+        let c=key.to_u8()
+        if shift {
+            if c>=97 && c<=122 {c-=32}
+            else {
+                let raw="1234567890-=[]\\;',./"
+                let alt="!@#$%^&*()_+{}|:\"<>?"
+                for k in 0u64..raw.len() {if std.text.byte(raw,k)==c {c=std.text.byte(alt,k);break}}
+            }
+        }
+        if c<128 {std.text.push_byte(mut app.ui.input,c)}
+    }
+}
+fn ui_export4(mut app:Editor,mode:u32) needs {std.sys.Fs,std.tasks.Tasks}
+    fails {std.Malformed,std.sys.IoError} {
+    let cmd=export_names4()[mode.to_u64()]
+    let suffix:[str;9]=["view.png","loop60.png","studio.png","glb","obj","rig4","orbit60.png","sweep60.png","cinema.png"]
+    let ending=suffix[mode.to_u64()]
+    let name=app.ui.path
+    let path="$name.$ending"
+    let i=app.world.selected
+    if (mode==3 || mode==5) && app.world.objects[i].rig.rest.len()==0 {
+        tell4(mut app,"Select a rigged mesh to export");return
+    }
+    app.playing=false
+    app.ui.tool=0
+    if mode<2 && (app.world.live8 || app.world.auto8 || app.world.shadow8!=0) {
+        app.capture8=mode+1
+        return
+    }
+    output4(mut app,cmd,path,false,RenderOptions {size:1024,spp:16,workers:12,tolerance:0.26})?
+    let leaf=short4(leaf4(path),38)
+    tell4(mut app,"Exported $leaf")
+}
+fn action4(mut app:Editor,id:u32,e:Input) needs {std.sys.Fs,std.tasks.Tasks}
+    fails {std.Malformed,std.sys.IoError,std.Overflow} {
+    let i=app.world.selected
+    let t=app.world.frame
+    let j=app.world.joint
+    let n=app.world.objects[i].angles.len()
+    let visible=app.world.objects[i].visible
+    let count=app.world.objects.len()
+    let prompt=app.ui.prompt
+    let menu=app.ui.menu
+    app.ui.menu=0
+    if id==98 {app.ui.prompt=0;app.ui.pending=0;return}
+    if id>=500 && id<900 && prompt!=0 {
+        if picker_click4(mut app.ui,id)? {confirm4(mut app)?}
+        return
+    }
+    if id==999 {app.ui.menu=menu;return}
+    if id==99 {if prompt!=0 {confirm4(mut app)?};return}
+    if prompt!=0 {return}
+    if menu==4 && id!=46 && id!=47 {app.ui.menu=4;return}
+    if id==1092 {film_preview7(mut app)?;return}
+    if id>=1000 {studio_action6(mut app,id,e)?;return}
+    if id==110 {app.ui.menu=6;return}
+    if id>=111 && id<=116 {camera_preset5(mut app,id-110);return}
+    if id==117 {turntable5(mut app);return}
+    if id==118 {app.camera.smooth=!app.camera.smooth;return}
+    if id==119 {remember4(mut app);app.world.hdr=!app.world.hdr;return}
+    if id==121 {sweep5(mut app);return}
+    if id==120 {
+        app.ui.rate=if app.ui.rate==60 {25} else {60}
+        if app.playing {app.playing=false;play4(mut app)}
+        return
+    }
+    if id==1 || id==2 {enter_mode4(mut app,id==2)}
+    else if id==3 {app.ui.menu=3}
+    else if id==43 {app.ui.menu=5}
+    else if id==48 {modal4(mut app,2)}
+    else if id==70 {app.ui.menu=7}
+    else if id==44 || id==45 || id==49 || (id>=901 && id<=996) {
+        app.ui.pending=id
+        app.playing=false
+        if app.ui.modified {app.ui.menu=4}
+        else {proceed4(mut app)?}
+    } else if (id==46 || id==47) && menu==4 {
+        if id==47 {
+            let path=app.ui.path.clone()
+            save_ui4(mut app,path)?
+        }
+        proceed4(mut app)?
+    }
+    else if id==4 {
+        if (e.mods&1)!=0 {modal4(mut app,2)} else {
+            let path=app.ui.path.clone()
+            save_ui4(mut app,path)?
+        }
+    } else if id==5 {app.ui.menu=if menu==2 {0} else {2}}
+    else if id==6 {app.ui.menu=if menu==1 {0} else {1}}
+    else if (id==7 || id==8) && n>0 {
+        choose_joint4(mut app,if id==7 {(j+n-1)%n} else {(j+1)%n})
+    } else if id==9 {modal4(mut app,1)}
+    else if id==10 {
+        if count<2 {tell4(mut app,"Keep one object in the scene");return}
+        remember4(mut app)
+        try {
+            let _=app.world.objects.remove(i)?
+        } catch {std.NotFound {} => {fail std.Malformed {at:i}}}
+        choose_actor4(mut app,if i==0 {0} else {i-1})
+    } else if id==11 {
+        remember4(mut app)
+        if app.ui.mode==1 {
+            if j<n {actor_angle4(mut app.world.objects[i],j,t,V {})}
+        } else {
+            let a=actor4(app.world.objects[i].source,app.world.objects[i].path)?
+            app.world.objects[i].position=a.position
+            app.world.objects[i].rotation=V {}
+            app.world.objects[i].size=a.size
+            app.world.objects[i].tint=splat(1.0)
+            app.world.light= -15.0
+        }
+    } else if id==12 || id==13 {
+        if app.world.objects[i].path=="" {tell4(mut app,"Import an OBJ to fit a new rig");return}
+        if id==13 {modal4(mut app,3);return}
+        let state=document4(app.world)
+        actor_bind4(mut app.world.objects[i],"")?
+        keep4(mut app,move state)
+        choose_actor4(mut app,i)
+        enter_mode4(mut app,true)
+        tell4(mut app,"Biped fitted")
+    } else if id==14 && app.ui.mode==4 {
+        studio_action6(mut app,1050,e)?
+    } else if id==14 {
+        if app.ui.tool==3 {tell4(mut app,"Leave Bind to animate");return}
+        toggle_key4(mut app)
+    } else if id==15 || id==16 || id==18 {
+        if n==0 {return}
+        if id==18 && app.world.objects[i].source=="pinstripe" {
+            tell4(mut app,"Pinstripe uses an authored bind");return
+        }
+        app.ui.tool=if id==15 {0} else if id==16 {2} else {3}
+        if id==18 {app.playing=false}
+        app.world.bones=true
+    } else if id==17 && app.world.objects[i].rig.kind!=0 {
+        remember4(mut app)
+        let walk=app.world.objects[i].walk
+        app.world.objects[i].walk=!walk
+        app.world.objects[i].cache= -2
+        app.ui.tool=0
+    } else if id>=20 && id<=30 {
+        if app.ui.tool==3 {app.ui.tool=0}
+        app.drag=id
+        if id==27 {app.camera.sweep=false;if app.ui.mode==4 {app.playing=false}}
+        if id>=28 {app.playing=false}
+    } else if id==31 || id==32 {app.ui.tool=if id==32 {1} else {0}}
+    else if id==33 {app.world.grid=!app.world.grid}
+    else if id==34 {app.world.bones=!app.world.bones;app.ui.tool=0}
+    else if id==35 {app.world.wire=!app.world.wire}
+    else if id==36 {play4(mut app)}
+    else if id==37 {app.drag=37;scrub4(mut app,e.x)}
+    else if id==40 && n==0 && app.world.objects[i].path!="" {
+        remember4(mut app)
+        rig_root4(mut app.world.objects[i])?
+        enter_mode4(mut app,true)
+        app.ui.tool=3
+        app.playing=false
+    } else if id==41 && app.ui.tool==3 {
+        remember4(mut app)
+        rig_extend4(mut app.world.objects[i],j)?
+        choose_joint4(mut app,n)
+    } else if id==42 && app.ui.tool==3 {
+        if !rig_leaf4(app.world.objects[i],j) {tell4(mut app,"Select an extra joint without children");return}
+        remember4(mut app)
+        let parent=rig_prune4(mut app.world.objects[i],j)?
+        choose_joint4(mut app,parent)
+    }
+    else if id>=50 && id<57 {remember4(mut app);app.world.objects[i].tint=dye4(id-50)}
+    else if id>=60 && id<70 {
+        let a=if id==60 {stage_pin6()} else {actor4(add_names4()[(id-60).to_u64()],"")?}
+        if id==60 {a.stage=true;a.phase=(count*11)%32}
+        add_item4(mut app,move a)?
+    } else if id>=80 && id<89 {ui_export4(mut app,id-80)?}
+    else if id>=200 && id<296 {choose_actor4(mut app,(id-200).to_u64())}
+    else if id>=430 && id<526 {
+        let k=(id-430).to_u64()
+        if k<count {
+            remember4(mut app)
+            let prev=app.world.objects[k].visible
+            app.world.objects[k].visible=!prev
+        }
+    } else if id>=300 && id<428 {choose_joint4(mut app,(id-300).to_u64())}
+    else if id==0 {
+        if app.ui.mode==4 && app.ui.lens && app.ui.aim && e.button==1 {film_pick7(mut app,e);return}
+        if app.ui.mode==4 {app.playing=false}
+        if e.button==2 || e.button==3 {app.drag=102;return}
+        let bone=pick4(app,e.x,e.y)
+        if bone>=0 && visible && app.ui.tool!=1 {
+            app.camera.spin=false
+            app.playing=false
+            app.ui.mode=1
+            choose_joint4(mut app,bone.to_u64())
+            app.drag=if app.ui.tool==3 {106} else if app.ui.tool==2 {105} else {104}
+            return
+        }
+        let x=e.x
+        let y=e.y
+        if x>=0 && y>=0 && x<app.pad.w && y<app.pad.h {
+            let at=y.to_u64()*app.pad.w.to_u64()+x.to_u64()
+            if at<app.ids.len() {
+                let hit=app.ids[at].to_u64()
+                if hit>0 && hit<=count && hit-1!=i {choose_actor4(mut app,hit-1)}
+                if hit>0 && hit<=count && app.ui.mode==2 {
+                    let part=surface_lod8(app,hit-1,x,y)
+                    if part<8 {app.ui.part=part}
+                }
+            }
+        }
+        if app.ui.tool==1 {app.drag=103}
+        else {app.drag=101}
+    }
+}
+
+fn untitled4() -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let name="Untitled.p4"
+    let suffix:u64=1
+    while std.sys.Fs.exists(name)? {
+        name="Untitled-$suffix.p4"
+        suffix+=1
+    }
+    name
+}
+fn load_scene4(mut app:Editor,move w:World4,path:str) {
+    app.lod=Lod8 {}
+    for buffer in mut app.gpu.indices {buffer.key=0}
+    app.world=move w
+    app.ui=Deck4 {path:path.clone()}
+    app.camera=Camera5 {}
+    app.subtick=0
+    if app.world.bones {app.ui.mode=1}
+    let j=app.world.joint
+    choose_joint4(mut app,j)
+    app.prev.clear()
+    app.next.clear()
+    app.drag=0
+    app.playing=false
+    app.dirty=true
+}
+fn proceed4(mut app:Editor) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let id=app.ui.pending
+    app.ui.pending=0
+    if id==49 {app.quit=true}
+    else if id==45 {modal4(mut app,4)}
+    else if id>=901 && id<=996 {
+        let name=untitled4()?
+        let w=cast7((id-900).to_u64(),2)?
+        w.live8=true
+        w.auto8=true
+        w.shadow8=1
+        load_scene4(mut app,move w,name)
+        app.ui.modified=true
+        change_mode6(mut app,3)
+    }
+    else if id==44 {
+        let name=untitled4()?
+        let w=new_live8()?
+        load_scene4(mut app,move w,name)
+        app.ui.modified=true
+    }
+}

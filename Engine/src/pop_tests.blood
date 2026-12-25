@@ -1,0 +1,48 @@
+namespace plasma
+
+test "Berry Pop reconstructs all calibrated fruit surfaces including the inside shell" {
+    assert pop_cells().len()==54
+    assert berry_pits().len()==138
+    let r=raspberry_mesh()
+    assert r.points.len()==211427
+    assert r.faces.len()==401256
+    let s=strawberry_mesh()
+    assert s.points.len()==169407
+    assert s.faces.len()==324644
+}
+
+test "three rounded disks and wavelength transport conserve energy in a white room" {
+    let m=coins_mesh()
+    assert m.points.len()==18816 && m.faces.len()==37584
+    assert build(mut m)
+    let ray=Ray {o:V {z:5.0},d:V {z: -1.0}}
+    let h=trace(m,ray,VISIBLE,1.0e15,false)
+    assert h.id>=0
+    let value=spectrum(m,ray,h,1.52,0.0,{ _p,_d => 1.0 })
+    assert value>0.8 && value<=1.0
+    assert spectrum(m,ray,h,1.52,4.0,{ _p,_d => 1.0 })<value
+}
+
+test "Crown accounts for both transmitted and reflected branches including the weak tail" {
+    let m=coins_mesh()
+    assert build(mut m)
+    let ray=Ray {o:V {x:0.05,z:5.0},d:V {z: -1.0}}
+    let h=trace(m,ray,VISIBLE,1.0e15,false)
+    let audit=GlassAudit {}
+    let value=bk7(m,ray,h,1.5168,0.08,{ _p,_d => 1.0 },mut audit)
+    assert audit.leaks==0 && audit.truncated>0 && audit.absorbed>0.0
+    assert (value.to_f64()+audit.tail+audit.absorbed-1.0).abs()<0.00001
+}
+
+test "Crown reports the Prisma coin center seam instead of hiding missing energy" {
+    let m=coins_mesh()
+    assert build(mut m)
+    let ray=Ray {o:V {z:5.0},d:V {z: -1.0}}
+    let h=trace(m,ray,VISIBLE,1.0e15,false)
+    let audit=GlassAudit {}
+    let value=bk7(m,ray,h,1.5168,0.08,{ _p,_d => 1.0 },mut audit)
+    assert audit.leaks==1
+    assert (audit.leak-0.0980588).abs()<0.00001
+    assert absf(value-0.887263)<0.00001
+    assert (value.to_f64()+audit.leak+audit.absorbed-1.0).abs()<0.00001
+}

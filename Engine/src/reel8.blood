@@ -1,0 +1,76 @@
+namespace plasma
+
+// Use the editor's own frame path at deterministic ticks. Frame 76 ends
+// at tick 384, so the final hold is four ticks rather than five.
+priv fn viewport8(mut app:Editor,path:str,looping:bool,hud:bool)
+    needs {std.sys.Fs,std.tasks.Tasks,Driver8,std.Unsafe,std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    defer shutdown8(mut app.gpu)
+    write_view8(mut app,path,looping,hud)?
+    let count=if looping {77u64} else {1u64}
+    let name=app.gpu.renderer
+    let maps=app.gpu.maps
+    let changes=app.lod.switches
+    let final=app.lod.triangles
+    std.sys.Stdio.write_out("{\"frames\":$count,\"renderer\":\"$name\",\"maps\":$maps,\"lod_switches\":$changes,\"final_triangles\":$final}\n")?
+}
+priv fn write_view8(mut app:Editor,path:str,looping:bool,hud:bool)
+    needs {std.sys.Fs,std.tasks.Tasks,Driver8,std.Unsafe} fails {std.sys.IoError,std.Malformed} {
+    if !std.text.ends_with(path,".png") {fail std.Malformed {at:0}}
+    let count=if looping {77u64} else {1u64}
+    app.ui.fullscreen= !hud
+    app.camera.smooth=false
+    if looping {app.world.frame=0;app.now=0;play4(mut app)}
+    let out=std.sys.AtomicFile.create(path,420)?
+    {
+        errdefer std.sys.AtomicFile.abort(move out)
+        let header=png_header(app.width,app.height,count)
+        out.write_all(header.view_of())?
+        for i in 0u64..count {
+            device_frame8(mut app,due5(i,60))?
+            if i==0 {
+                for k in 0u64..96u64 {
+                    if !app.lod.pending {break}
+                    device_frame8(mut app,0)?
+                }
+            }
+            let rgb=rgb8(app.pixels)
+            let frame=png_frame(rgb.view_of(),app.width,app.height,i,count,if i==76 {75} else {60})?
+            out.write_all(frame.view_of())?
+        }
+    }
+    std.sys.AtomicFile.commit(move out)?
+}
+
+// Keep the window, undo history and input state alive during a clean
+// export. Borrow the authored scene and current GL context exclusively.
+// Always restore both, including after a failed atomic file write.
+fn live_export8(mut app:Editor,path:str,looping:bool)
+    needs {std.sys.Fs,std.tasks.Tasks,Driver8,std.Unsafe} fails {std.sys.IoError,std.Malformed} {
+    let temp=editor4(World4 {},"")?
+    temp.width=app.width
+    temp.height=app.height
+    let saved=capture6(app.world)
+    defer restore6(mut app.world,saved)
+    defer app.world.frame=saved.at
+    std.mem.swap(mut app.world,mut temp.world)
+    defer std.mem.swap(mut app.world,mut temp.world)
+    std.mem.swap(mut app.gpu,mut temp.gpu)
+    defer std.mem.swap(mut app.gpu,mut temp.gpu)
+    write_view8(mut temp,path,looping,false)?
+}
+fn pending_export8(mut app:Editor) needs {std.sys.Clock,std.sys.Fs,std.tasks.Tasks,Driver8,std.Unsafe} {
+    let looping=app.capture8==2
+    app.capture8=0
+    let name=app.ui.path
+    let path=if looping {"$name.loop60.png"} else {"$name.view.png"}
+    let msg=try {
+        live_export8(mut app,path,looping)?
+        let leaf=short4(leaf4(path),38)
+        "Exported $leaf"
+    } catch {
+        std.Malformed {..} => "Cannot render this scene",
+        std.sys.IoError {..} => "Could not write the file"
+    }
+    app.now=std.sys.Clock.now()
+    tell4(mut app,msg)
+}

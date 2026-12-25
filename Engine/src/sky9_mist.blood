@@ -1,0 +1,117 @@
+namespace plasma
+
+// The orthographic opening shares Flight's rolling bank motion. Follow
+// the slowly varying drift on a coarse grid along each ray and integrate
+// the higher frequency turbulence at samples with nonzero density.
+fn sky_drift9(x:f32,y:f32,z:f32,phase:f32) -> V {
+    let fore=ease(-125.0,-365.0,y)
+    let dist=ease(225.0,725.0,y)
+    let eddy=phase-0.00285*x+0.0021*z+0.0013*y
+    let h=phase+0.0019*y-0.00054*z
+    vec((14.0+23.0*fore+45.0*dist)*h.sin()+9.0*(eddy*2.0).sin(),
+        (10.0+10.0*dist)*h.cos()+5.0*eddy.sin(),
+        (6.0+5.0*fore+15.0*dist)*eddy.cos()+4.6*(2.0*eddy-0.3).sin())
+}
+fn sky_mist9(v:SkyView9,s:SkyData9,screen:V,bg:V,stop:f32,jitter:f32) -> V {
+    if stop< -816.0 || v.vanish>=0.993 || s.realm.len()==0 {return bg}
+    let p=screen
+    let axis9=sub(p,vec(520.0,0.0,148.0))
+    let dist=length(axis9)
+    let shelf=ease(593.0,132.0,length(sub(p,vec(1448.0,0.0,460.0))))*ease(9.39,8.53,v.t)
+    let wave=bell((dist-v.radius)/115.0)*v.burst*(1.0-shelf)
+    let wake=ease(v.radius+190.0,v.radius-65.0,dist)*v.pressure*(1.0-shelf)
+    if wake>0.0 || wave>0.0 {
+        p=sub(p,scale(unit(axis9),wake*103.0*ease(5.0,620.0,dist)+wave*91.0))
+        p.z+=wake*(80.0+62.0*noise(add(scale(p,0.004),splat(v.t*0.41))))
+    }
+    if v.breakup>0.0 {
+        let n=noise(add(scale(p,0.0027),splat(0.32*v.t)))
+        p.x-=v.breakup*(437.0+104.0*n+115.0*(0.004*p.z+v.phase).sin())
+        p.z+=v.breakup*(183.0+81.0*(p.x*0.0048+v.phase).cos()+84.0*n)
+    }
+    if v.clear>0.0 {
+        p.z+=v.clear*ease(525.0,192.0,length(mul(sub(p,vec(1350.0,0.0,463.0)),vec(1.0,1.0,0.46))))*118.0
+    }
+    let origin=vec(-1886.5,-896.5,-842.5)
+    let x=(p.x-origin.x)/14.0
+    let z=(p.z-origin.z)/14.0
+    if x<1.0 || z<1.0 || x>=404.0 || z>=269.0 {return bg}
+    let extent=x.to_u64()+z.to_u64()*405
+    let start=s.near[extent]
+    let end=lo(s.far[extent],stop)
+    if start>=end {return bg}
+    let fade=ease(1.0,15.5,lo(x,404.0-x))*ease(1.0,12.0,270.0-z)*(1.0-v.vanish)
+    let golden=v.charge*0.58*bell((v.lamp.x-screen.x)/418.0)*bell((v.lamp.z-screen.z)/427.0)
+    let delta=12.0f32
+    let gap=delta*0.072*(1.0-ease(0.0,1.0,v.vanish))
+    let y0=(start/117.0).floor()*117.0
+    let drift0=sky_drift9(p.x,y0,p.z,v.phase)
+    let drift1=sky_drift9(p.x,y0+117.0,p.z,v.phase)
+    let y=((start/delta).floor()+jitter)*delta
+    let through=1.0f32
+    let sum=V {}
+    while y<end && through>0.003 {
+        if y>y0+117.0 {
+            y0+=117.0
+            drift0=drift1
+            drift1=sky_drift9(p.x,y0+117.0,p.z,v.phase)
+        }
+        let point=sub(vec(p.x,y,p.z),mix(drift0,drift1,(y-y0)/117.0))
+        y+=delta
+        let r=over(sub(point,origin),14.0)
+        if r.x<0.0 || r.y<0.0 || r.z<0.0 || r.x>=404.0 || r.y>=172.0 || r.z>=269.0 {continue}
+        let idx=(r.x+0.5).to_u64()+405*((r.y+0.5).to_u64()+173*(r.z+0.5).to_u64())
+        if (s.realm[idx]&255)==0 {continue}
+        let da=sky_tex9(s.realm,405,70065,r)
+        let curl=add(scale(point,0.035),v.eddies)
+        let fuzz=noise(curl)+0.5*noise(add(scale(curl,2.21),vec(7.0,9.0,12.0)))+0.22*noise(sub(scale(curl,4.41),vec(5.0,8.0,12.0)))
+        let erosion=wake*1.074+1.23*v.vanish
+        if erosion>0.0 {erosion*=0.67+0.39*noise(add(scale(point,0.0092),splat(0.07*v.t)))+0.13*fuzz}
+        let sigma=fade*sat(da.x*(1.0+0.54*fuzz)+0.061*fuzz-erosion)*ease(0.0,0.28,da.x)
+        if sigma<0.001 {continue}
+        let alpha=1.0-(-sigma*gap).exp()
+        let l=sat(da.y+0.111*fuzz+0.083*noise(scale(point,0.018))-0.026)
+        let ink=mix(vec(0.132,0.121,0.18),vec(0.534,0.385,0.32),ease(0.04,0.702,l))
+        let pearl=mix(ink,vec(1.23,0.991,0.756),ease(0.544,1.008,l))
+        pearl=add(pearl,scale(vec(0.11,0.135,0.157),ease(150.0,1060.0,point.y)))
+        pearl=add(pearl,scale(vec(0.05,0.035,0.02),ease(510.0,140.0,point.z)))
+        if golden>0.0 || wave>0.0 {
+            pearl=add(pearl,scale(vec(1.0,0.57,0.026),golden*bell((v.lamp.y-point.y)/610.0)+wave*1.7))
+        }
+        pearl=add(pearl,scale(vec(0.148,0.035,0.004),l*v.pressure))
+        sum=add(sum,scale(pearl,alpha*through))
+        through*=1.0-alpha
+    }
+    add(sum,scale(bg,through))
+}
+
+// The low half-shelf is a separate pocket of disturbed vapor. Its
+// optical integral stops at the closest surface, including the shoes.
+fn sky_step9(v:SkyView9,p:V,bg:V,stop:f32,jitter:f32,shoes:V) -> V {
+    let x=(p.x-1347.0)/326.0
+    if absf(x)>1.24 || p.z>500.0 || p.z<215.0 || stop< -235.0 {return bg}
+    let dissolve=smooth(11.01,11.75,v.clock)
+    let on=smooth(7.9,8.36,v.clock)*(1.0-dissolve)
+    let mask=on*ease(1.24,0.7,absf(x))*ease(215.0,320.0,p.z)
+    if mask<0.002 {return bg}
+    let shadow=(bell((p.x-shoes.x)/48.0)+bell((p.x-shoes.y)/48.0))*bell((shoes.z-439.0)/34.0)*bell((p.z-439.0)/16.0)
+    let through=1.0f32
+    let sum=V {}
+    let y= -185.0+10.0*jitter
+    let end=lo(186.0,stop)
+    while y<end && through>0.01 {
+        let point=vec(p.x-23.0*v.clock,y,p.z+140.0*dissolve)
+        y+=10.0
+        let n=noise(add(scale(point,0.023),vec(0.36*v.clock,0.12*v.clock,0.0)))
+        let m=noise(add(scale(point,0.047),splat(1.12*n)))
+        let f=noise(add(scale(point,0.105),splat(1.68*m)))
+        let edge=445.0-30.0*sq(x)-0.0039*sq(point.y-33.0)-point.z
+        let alpha=0.54*ease(-13.0,22.0,edge+11.0*n+7.0*m+4.0*f)
+        if alpha<=0.0 {continue}
+        let lit=sat(0.74+0.27*n+0.23*m+0.15*f-0.0061*edge-0.44*shadow)
+        let color=mix(vec(0.169,0.141,0.218),vec(1.94,1.37,0.87),sq(lit))
+        sum=add(sum,scale(color,through*alpha))
+        through*=1.0-alpha
+    }
+    mix(bg,add(sum,scale(bg,through)),mask)
+}

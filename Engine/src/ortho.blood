@@ -1,0 +1,32 @@
+namespace plasma
+
+// Geometry stays immutable across both passes. A user-provided material
+// can carry its palette and finish parameters in the scene.
+trait StudioMaterial {
+    fn finish(shader: Self, point: Vertex, kind: u32) -> Finish
+}
+struct StudioShot<T> {
+    mesh: Mesh,
+    studio: Studio,
+    material: T,
+    background: V,
+    span: f32
+}
+impl<T: StudioMaterial> Shader for StudioShot<T> {
+    fn shade(scene: StudioShot<T>, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let pitch = scene.span/size.to_f32()
+        let half = size.to_f32()*0.5
+        let x = (i.to_f32()+at(s,0)-half)*pitch
+        let y = (half-j.to_f32()-at(s,1))*pitch
+        let ray = Ray { o: vec(x,y,5.0), d: V { z: -1.0 } }
+        let hit = trace(scene.mesh,ray,VISIBLE,1.0e15,false)
+        studio_trace(scene.mesh,scene.studio,ray,hit,s,scene.background,
+                     { v,k => scene.material.finish(v,k) })
+    }
+}
+
+fn render_studio<T: StudioMaterial + std.Shareable>(scene: StudioShot<T>, opt: RenderOptions) -> Frame
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    if !(scene.span > 0.0 && scene.span.is_finite()) { fail std.Malformed { at:0 } }
+    integrate(scene,opt)?
+}

@@ -1,0 +1,326 @@
+namespace plasma
+
+const GEL: u32 = 0
+const CRYSTAL: u32 = 1
+const AIR: u32 = 2
+const SOLID: u32 = 3
+const ACCENT: u32 = 4
+const VISIBLE: u32 = 0xfffffffb
+const SOLID_MASK: u32 = 0xfffffff9
+
+@derive(Copy)
+@repr(C)
+struct Vertex { p: V = V {}, n: V = V {}, local: V = V {}, attr: V = V {} }
+@derive(Copy)
+struct Face { a: u32, b: u32, c: u32, kind: u32 }
+@derive(Copy)
+struct Box { lo: V, hi: V }
+@derive(Copy)
+struct Hit { t: f32 = 1.0e15, u: f32 = 0.0, v: f32 = 0.0, id: i64 = -1 }
+@derive(Copy)
+struct Node { box: Box, first: u32, count: u32, mask: u32 }
+@derive(Copy)
+struct Tri { a: V, ab: V, ac: V, mask: u32 }
+struct Mesh { points: Vec<Vertex>, faces: Vec<Face>, nodes: Vec<Node>, tri: Vec<Tri> }
+fn mesh_new() -> Mesh { Mesh { points: [], faces: [], nodes: [], tri: [] } }
+
+@derive(Copy)
+struct Primitive { box: Box, center: V, face: Face }
+
+fn box_empty() -> Box { Box { lo: splat(1.0e20), hi: splat(-1.0e20) } }
+fn box_point(b: Box, p: V) -> Box { Box { lo: vmin(b.lo,p), hi: vmax(b.hi,p) } }
+fn box_merge(a: Box, b: Box) -> Box { Box { lo: vmin(a.lo,b.lo), hi: vmax(a.hi,b.hi) } }
+fn box_area(b: Box) -> f32 {
+    let d = vmax(sub(b.hi,b.lo),V {})
+    d.x*d.y+d.x*d.z+d.z*d.y
+}
+@inline(always)
+fn box_near(box: Box, origin: V, inv: V, stop: f32) -> f32 {
+    let a = mul(sub(box.lo,origin),inv)
+    let b = mul(sub(box.hi,origin),inv)
+    let l = vmin(a,b)
+    let u = vmax(a,b)
+    let enter = hi(hi(l.x,l.y),hi(l.z,0.0))
+    if enter <= lo(lo(u.x,u.y),lo(u.z,stop)) { enter } else { 1.0e20 }
+}
+
+fn put(mut m: Mesh, v: Vertex) -> u32 {
+    let id = m.points.len().to_u32()
+    m.points.push(v)
+    id
+}
+fn mesh_face(mut m: Mesh, a: u32, b: u32, c: u32, kind: u32) {
+    let p = m.points[a.to_u64()].p
+    let e = cross(sub(m.points[b.to_u64()].p,p),sub(m.points[c.to_u64()].p,p))
+    if dot(e,e) > 1.0e-22 { m.faces.push(Face { a, b, c, kind }) }
+}
+fn quad(mut m: Mesh, a: u32, b: u32, c: u32, d: u32, kind: u32) {
+    mesh_face(mut m,a,b,c,kind)
+    mesh_face(mut m,c,d,a,kind)
+}
+
+// Each ring winds from +X toward +Z. Derive outward normals from the two
+// tangent directions and close the end faces in opposite winding orders.
+fn rings(mut m: Mesh, start: u32, width: u32, rows: u32, kind: u32) {
+    if width < 3 || rows == 0 { return }
+    for j in 0u32..rows {
+        for i in 0u32..width {
+            let a = start+j*width+i
+            let b = start+j*width+(i+1)%width
+            let prev = start+j*width+(i+width-1)%width
+            let next_row = if j+1 < rows { a+width } else { a }
+            let last_row = if j > 0 { a-width } else { a }
+            let du = sub(m.points[b.to_u64()].p,m.points[prev.to_u64()].p)
+            let dv = sub(m.points[next_row.to_u64()].p,m.points[last_row.to_u64()].p)
+            let v = m.points[a.to_u64()]
+            v.n = unit(cross(dv,du))
+            m.points.items.set(a.to_u64(),v)
+            if j+1 < rows { quad(mut m,a,a+width,b+width,b,kind) }
+        }
+    }
+    let last = start+(rows-1)*width
+    for i in 1u32..(width-1) {
+        mesh_face(mut m,start,start+i,start+i+1,kind)
+        mesh_face(mut m,last,last+i+1,last+i,kind)
+    }
+}
+
+// Partition in place from both ends. Keep the order of swaps compatible
+// with the C++ bidirectional partition, including ties at the pivot.
+fn mesh_partition(mut data: Vec<Primitive>, begin: u64, end: u64, k: u64,
+                  base: f32, factor: f32, cut: f32) -> u64 {
+    let left = begin
+    let right = end
+    while left < right {
+        while left < right && (axis(data[left].center,k)-base)*factor < cut { left += 1 }
+        while left < right && (axis(data[right-1].center,k)-base)*factor >= cut { right -= 1 }
+        if left < right {
+            right -= 1
+            data.swap(left,right)
+            left += 1
+        }
+    }
+    left
+}
+
+// Twelve bins per axis, with surface-area weighted split cost. Store each
+// child pair consecutively and cap the tree depth to bound the ray stack.
+fn mesh_split(mut nodes: Vec<Node>, mut data: Vec<Primitive>, node: u64,
+              begin: u64, end: u64, depth: u32) {
+    let bound = box_empty()
+    let centers = box_empty()
+    let mask: u32 = 0
+    for i in begin..end {
+        bound = box_merge(bound,data[i].box)
+        centers = box_point(centers,data[i].center)
+        mask |= 1u32 << data[i].face.kind
+    }
+    let span = end-begin
+    let leaf = Node { box: bound, first: begin.to_u32(), count: span.to_u32(), mask }
+    nodes.items.set(node,leaf)
+    if span <= 5 || depth >= 48 { return }
+    let area = box_area(bound)
+    let cost = span.to_f32() * area
+    let factor: f32 = 0.0
+    let chosen: u64 = 3
+    let pivot: u64 = 0
+    // Read each primitive once to fill all three axes, retaining SAH tie order.
+    let sizes=sub(centers.hi,centers.lo)
+    let scales=divv(splat(12.0),vmax(sizes,splat(1.0e-7)))
+    let boxes:[Box;36]=[box_empty();36]
+    let counts:[u32;36]=[0;36]
+    for i in begin..end {
+        let d=mul(sub(data[i].center,centers.lo),scales)
+        let a=lo(11.0,d.x).to_u64()
+        let b=lo(11.0,d.y).to_u64()+12
+        let c=lo(11.0,d.z).to_u64()+24
+        let block_box=data[i].box
+        boxes[a]=box_merge(boxes[a],block_box)
+        boxes[b]=box_merge(boxes[b],block_box)
+        boxes[c]=box_merge(boxes[c],block_box)
+        counts[a]+=1
+        counts[b]+=1
+        counts[c]+=1
+    }
+    for k in 0u64..3u64 {
+        if axis(sizes,k)<1.0e-7 {continue}
+        let off=k*12
+        let s=axis(scales,k)
+        let prefix:[f32;12]=[0.0;12]
+        let left = box_empty()
+        let n: u32 = 0
+        for j in 0u64..12u64 {
+            left = box_merge(left,boxes[off+j])
+            n += counts[off+j]
+            prefix[j] = n.to_f32()*box_area(left)
+        }
+        let right = box_empty()
+        n = 0
+        let j: u64 = 11
+        while j > 0 {
+            right = box_merge(right,boxes[off+j])
+            n += counts[off+j]
+            let trial = prefix[j-1]+n.to_f32()*box_area(right)+area*0.6
+            if trial < cost {
+                cost = trial
+                chosen = k
+                pivot = j
+                factor = s
+            }
+            j -= 1
+        }
+    }
+    if chosen == 3 { return }
+    let mid = mesh_partition(mut data,begin,end,chosen,axis(centers.lo,chosen),factor,pivot.to_f32())
+    if mid == begin || mid == end { return }
+    let next = nodes.len()
+    nodes.items.set(node,Node { box: bound, first: next.to_u32(), count: 0, mask })
+    nodes.push(leaf)
+    nodes.push(leaf)
+    mesh_split(mut nodes,mut data,next,begin,mid,depth+1)
+    mesh_split(mut nodes,mut data,next+1,mid,end,depth+1)
+}
+
+fn partition_faces(mut m:Mesh,mut data:Vec<Primitive>) -> bool {
+    m.nodes.clear()
+    m.tri.clear()
+    let n = m.faces.len()
+    if n == 0 || n > 2147483647 { return false }
+    for v in m.points {
+        if !v.p.x.is_finite() || !v.p.y.is_finite() || !v.p.z.is_finite() { return false }
+    }
+    data.clear()
+    data.reserve(n)
+    let size = m.points.len()
+    for f in m.faces {
+        if f.kind >= 32 || f.a.to_u64() >= size || f.b.to_u64() >= size || f.c.to_u64() >= size {
+            return false
+        }
+        let box = box_point(box_empty(),m.points[f.a.to_u64()].p)
+        box = box_point(box,m.points[f.b.to_u64()].p)
+        box = box_point(box,m.points[f.c.to_u64()].p)
+        let center = scale(add(box.lo,box.hi),0.5)
+        data.push(Primitive { box, center, face: f })
+    }
+    // Reserve enough for ordinary five-primitive leaves without a realloc spike.
+    m.nodes.reserve(n*2/3+1)
+    m.nodes.push(Node { box: box_empty(), first: 0, count: 0, mask: 0 })
+    mesh_split(mut m.nodes,mut data,0,0,n,0)
+    for i in 0u64..n { m.faces.items.set(i,data[i].face) }
+    true
+}
+
+// Single renders release the partition scratch before allocating triangles.
+// A sequence can instead keep the same scratch arena across poses.
+fn build_nodes(mut m: Mesh) -> bool {
+    let data:Vec<Primitive> = []
+    partition_faces(mut m,mut data)
+}
+fn build(mut m: Mesh) -> bool {
+    if !build_nodes(mut m) {return false}
+    cache_triangles(mut m)
+    true
+}
+fn cache_triangles(mut m:Mesh) {
+    m.tri.reserve(m.faces.len())
+    for f in m.faces {
+        let a = m.points[f.a.to_u64()].p
+        let ab = sub(m.points[f.b.to_u64()].p,a)
+        let ac = sub(m.points[f.c.to_u64()].p,a)
+        m.tri.push(Tri { a, ab, ac, mask: 1u32 << f.kind })
+    }
+}
+fn bounds(m: Mesh) -> Box { m.nodes[0].box }
+
+@derive(Copy)
+struct MeshEntry { index: u32, near: f32 }
+
+fn mesh_inverse(x: f32) -> f32 {
+    if absf(x) > 1.0e-18 { 1.0 / x } else { 1.0e18f32.copysign(x) }
+}
+
+// Trace the nearer child directly. Only a deferred sibling needs stack
+// space. There is at most one such sibling per level of the depth-48 BVH.
+fn trace(m: Mesh, ray: Ray, select: u32, tmax: f32, any_hit: bool) -> Hit
+    requires m.nodes.len() > 0 && m.tri.len() == m.faces.len() {
+    let hit = Hit { t: tmax }
+    let inv = vec(mesh_inverse(ray.d.x),mesh_inverse(ray.d.y),mesh_inverse(ray.d.z))
+    if box_near(bounds(m),ray.o,inv,tmax) >= hit.t { return hit }
+    let stack: [MeshEntry; 48] = [MeshEntry { index: 0, near: 0.0 }; 48]
+    let top: u64 = 0
+    let current: u32 = 0
+    while true {
+        let node = m.nodes[current.to_u64()]
+        let a = node.first
+        if (node.mask & select) != 0 {
+            if node.count == 0 {
+                let b = a+1
+                let l = box_near(m.nodes[a.to_u64()].box,ray.o,inv,hit.t)
+                let r = box_near(m.nodes[b.to_u64()].box,ray.o,inv,hit.t)
+                if l <= r {
+                    if l < hit.t {
+                        if r < hit.t {
+                            stack[top] = MeshEntry { index: b, near: r }
+                            top += 1
+                        }
+                        current = a
+                        continue
+                    }
+                } else if r < hit.t {
+                    if l < hit.t {
+                        stack[top] = MeshEntry { index: a, near: l }
+                        top += 1
+                    }
+                    current = b
+                    continue
+                }
+            } else {
+                for j in a..(a+node.count) {
+                    let t = m.tri[j.to_u64()]
+                    if (t.mask & select) == 0 { continue }
+                    let p = cross(ray.d,t.ac)
+                    let s = sub(ray.o,t.a)
+                    let det = dot(t.ab,p)
+                    if absf(det) < 1.0e-16 { continue }
+                    let d = 1.0f32 / det
+                    let u = dot(s,p)*d
+                    if u < 0.0 || u > 1.0 { continue }
+                    let q = cross(s,t.ab)
+                    let v = dot(ray.d,q)*d
+                    if v < 0.0 || u+v > 1.0 { continue }
+                    let dist = dot(t.ac,q)*d
+                    if dist <= EPS || dist >= hit.t { continue }
+                    hit = Hit { t: dist, u, v, id: j.to_i64() }
+                    if any_hit { return hit }
+                }
+            }
+        }
+        while top > 0 && stack[top-1].near >= hit.t { top -= 1 }
+        if top == 0 { break }
+        top -= 1
+        current = stack[top].index
+    }
+    hit
+}
+
+fn geometric_normal(m: Mesh, h: Hit) -> V {
+    let t = m.tri[h.id.to_u64()]
+    unit(cross(t.ab,t.ac))
+}
+fn mesh_interpolate(h: Hit, a: V, b: V, c: V) -> V {
+    add(add(scale(a,1.0-h.u-h.v),scale(b,h.u)),scale(c,h.v))
+}
+fn normal(m: Mesh, h: Hit) -> V {
+    let f = m.faces[h.id.to_u64()]
+    let n = mesh_interpolate(h,m.points[f.a.to_u64()].n,m.points[f.b.to_u64()].n,m.points[f.c.to_u64()].n)
+    if dot(n,n) < 1.0e-8 { geometric_normal(m,h) } else { unit(n) }
+}
+fn sample(m: Mesh, h: Hit) -> Vertex {
+    let f = m.faces[h.id.to_u64()]
+    let a = m.points[f.a.to_u64()]
+    let b = m.points[f.b.to_u64()]
+    let c = m.points[f.c.to_u64()]
+    Vertex { p: mesh_interpolate(h,a.p,b.p,c.p), n: normal(m,h),
+             local: mesh_interpolate(h,a.local,b.local,c.local),
+             attr: mesh_interpolate(h,a.attr,b.attr,c.attr) }
+}

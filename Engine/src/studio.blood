@@ -1,0 +1,194 @@
+namespace plasma
+
+@derive(Copy)
+struct Finish {
+    base: V = V {}, bump: V = V {}, tint: V = V { x: 1.0, y: 1.0, z: 1.0 },
+    rough: f32 = 0.4, gloss: f32 = 1.0, wrap: f32 = 0.0,
+    gel: f32 = 0.0, diffuse_back: f32 = 0.0
+}
+
+struct Softbox {
+    p: V, axis: V, up: V, normal: V, rgb: V,
+    window: bool = false,
+    width: f32, height: f32, power: f32, reflection: f32
+}
+
+fn softbox(center: V, target: V, color: V, w: f32, h: f32,
+           flux: f32, spec: f32, tilt: f32) -> Option<Softbox> {
+    let normal_dir = unit(sub(target,center))
+    if !(dot(normal_dir,normal_dir) > 0.99 && w > 0.0 && h > 0.0) { return .None }
+    // A panel directly above the subject needs a nonparallel reference.
+    let reference = if absf(normal_dir.y) > 0.999999 { V { z: 1.0 } } else { V { y: 1.0 } }
+    let x = unit(cross(normal_dir,reference))
+    let y = cross(x,normal_dir)
+    let across = add(scale(x,tilt.cos()),scale(y,tilt.sin()))
+    let up = sub(scale(y,tilt.cos()),scale(x,tilt.sin()))
+    .Some(Softbox { p: center, axis: across, up, normal: normal_dir, rgb: color,
+                    width: w, height: h, power: flux, reflection: spec })
+}
+
+fn panel_sample(box: Softbox, u: f32, v: f32) -> V {
+    add(add(box.p,scale(box.axis,(u-0.5)*box.width)),scale(box.up,(v-0.5)*box.height))
+}
+
+fn silk_edge(x: f32, size: f32, blur: f32) -> f32 {
+    let d = absf(x)-size*0.5
+    ease(blur,-blur,d)*ease(-size*0.5-blur,-size*0.5+blur,absf(x))
+}
+
+// Analytic soft reflection of a finite panel in light space.
+fn silk(box: Softbox, origin: V, reflected: V, rough: f32) -> f32 {
+    let facing = -dot(box.normal,reflected)
+    if facing <= 0.0001 { return 0.0 }
+    let distance = dot(box.normal,sub(origin,box.p))/facing
+    if distance <= 0.0 { return 0.0 }
+    let delta = sub(add(origin,scale(reflected,distance)),box.p)
+    let blur = distance*(0.022+rough*rough*1.93)
+    let x = dot(delta,box.axis)
+    let y = dot(delta,box.up)
+    let frame: f32 = 1.0
+    if box.window {
+        let strip = absf(fract((x+0.11*y*y)/2.1+0.5)-0.5)*2.1
+        frame = (1.0-0.89*bell(strip/0.198))*(1.0-0.22*bell((y-0.99)/0.15))
+    }
+    let shape = frame*silk_edge(x,box.width,blur)*silk_edge(y,box.height,blur)
+    let veil = bell(x/(0.48*box.width+blur))*bell(y/(0.48*box.height+blur))
+    let energy = box.width*box.height/((box.width+0.37*blur)*(box.height+0.37*blur))
+    (0.77*shape+0.23*veil)*energy*box.reflection*PI*box.power/(box.width*box.height)
+}
+
+struct Studio { lights: Vec<Softbox>, ambient: V = V {} }
+fn studio_new() -> Studio { Studio { lights: [] } }
+
+// Bounded transmission through tinted gel with air bubbles and a rear diffuser.
+fn jelly(m: Mesh, studio: Studio, v: Vertex, d: V, n: V, cone: V) -> V {
+    let path = refract(d,unit(add(n,scale(cone,0.065))),1.0/1.455)
+    if dot(path,path) < 0.5 { return V {} }
+    let transmission = splat(1.0)
+    let radiance = V {}
+    let start = add(v.p,scale(path,0.00028))
+    let extinction = vec(2.58,10.1,11.7)
+    for step in 0..4 {
+        let internal = Ray { o: start, d: path }
+        let back = trace(m,internal,SOLID_MASK,1.0e15,false)
+        if back.id < 0 { break }
+        let bubble = trace(m,internal,1u32 << AIR,back.t,false)
+        if bubble.id >= 0 {
+            let bubble_n = normal(m,bubble)
+            let glow = sat(dot(reflect(path,bubble_n),unit(vec(-0.8,0.5,-0.2)))).pow(16.0)
+            let edge = 1.0-absf(dot(bubble_n,path))
+            let tint = sub(scale(vec(1.0,0.29,0.46),0.55*edge+2.45*glow),vec(0.21,0.005,0.03))
+            let k = mul(transmission,vexp(scale(neg(extinction),bubble.t)))
+            radiance = add(radiance,mul(k,tint))
+            transmission = scale(transmission,0.78)
+        }
+        let exit_p = ray_at(internal,back.t)
+        let bn = normal(m,back)
+        if dot(bn,path) < 0.0 { bn = neg(bn) }
+        let attenuation = vexp(scale(neg(extinction),back.t))
+        let absorbed = mul(transmission,sub(splat(1.0),attenuation))
+        radiance = add(radiance,mul(absorbed,vec(0.215,0.0001,0.0002)))
+        transmission = mul(transmission,attenuation)
+        let through = refract(path,neg(unit(add(bn,scale(cone,0.048)))),1.455)
+        if dot(through,through) > 0.5 {
+            let hot = bell((through.x-0.10)/0.56)*bell((through.y-0.42)/0.62)
+            let grad = 0.37+0.63*ease(0.70,-0.6,v.local.x)
+            let backlight = add(vec(0.31,0.004,0.018),scale(scale(vec(1.96,0.095,0.16),hot),grad))
+            for box in studio.lights {
+                let light = scale(box.rgb,silk(box,exit_p,through,0.16))
+                backlight = add(backlight,scale(light,0.042))
+            }
+            radiance = add(radiance,mul(transmission,backlight))
+            break
+        }
+        path = reflect(path,bn)
+        start = add(exit_p,scale(path,0.00032))
+    }
+    vmax(radiance,V {})
+}
+
+fn illuminate(m: Mesh, studio: Studio, v: Vertex, kind: u32, ray: Ray, s: Samples, mat: Finish) -> V {
+    let eye = neg(ray.d)
+    let ng = if dot(v.n,eye) < 0.0 { neg(v.n) } else { v.n }
+    let n = unit(sub(add(ng,mat.bump),scale(ng,dot(mat.bump,ng))))
+    let origin = add(v.p,scale(ng,0.00030))
+    let spec = V {}
+    let direct = V {}
+    let through = V {}
+    let fresnel = 0.041+0.68*p5(1.0-sat(dot(n,eye)))
+    let refl = reflect(ray.d,n)
+    let r = at(s,4).sqrt()
+    let phi = TAU*at(s,5)
+    let basis = perp(ng)
+    let tangent = add(scale(basis,phi.cos()),scale(cross(ng,basis),phi.sin()))
+    let hemi = add(scale(ng,(1.0-r*r).sqrt()),scale(tangent,r))
+    let ao = trace(m,Ray { o: origin, d: hemi },VISIBLE,1.2,false)
+    let occlusion: f32 = if ao.id < 0 { 0.0 } else { 1.0/(1.0+ao.t*6.0) }
+    if ao.id >= 0 && m.faces[ao.id.to_u64()].kind == CRYSTAL { occlusion *= 0.29 }
+    let bounce = scale(studio.ambient,1.0-0.80*occlusion)
+    if ao.id >= 0 {
+        let blocker = m.faces[ao.id.to_u64()].kind
+        let color = if blocker == GEL { mat.base } else { vec(0.17,0.059,0.023) }
+        bounce = add(bounce,scale(color,0.078*occlusion))
+    }
+    let cone = sub(hemi,scale(ng,dot(ng,hemi)))
+    let self_mask: f32 = 1.0
+    if mat.rough < 0.52 && dot(refl,ng) > 0.003 {
+        let direction = unit(add(refl,scale(cone,0.05+sq(mat.rough)*2.0)))
+        let cover = trace(m,Ray { o: origin, d: direction },SOLID_MASK,11.0,false)
+        if cover.id >= 0 { self_mask = 0.16+0.52*mat.rough }
+    }
+    let dim: u32 = 6
+    for box in studio.lights {
+        let delta = sub(panel_sample(box,at(s,dim),at(s,dim+1)),origin)
+        dim += 2
+        let dist = length(delta)
+        let l = over(delta,dist)
+        let ln = dot(n,l)
+        let gn = dot(ng,l)
+        let flux = box.power*sat(-dot(l,box.normal))/sq(dist)
+        let cosine = sat((ln+mat.wrap)/(1.0+mat.wrap))
+        let mask: f32 = 1.0
+        if gn > 0.0 && (cosine > 0.0 || mat.gloss > 0.0) {
+            let shadow = trace(m,Ray { o: origin, d: l },VISIBLE,dist,false)
+            if shadow.id >= 0 {
+                let crystal = m.faces[shadow.id.to_u64()].kind == CRYSTAL
+                mask = if crystal { 0.72 } else { 0.035+mat.wrap*0.24 }
+            }
+        } else if gn <= 0.0 { mask = mat.wrap*0.55 }
+        direct = add(direct,scale(box.rgb,cosine*flux*mask))
+        if gn < 0.0 && mat.diffuse_back > 0.0 {
+            let far = trace(m,Ray { o: sub(v.p,scale(ng,0.00035)), d: l },SOLID_MASK,dist,false)
+            let depth = if far.id >= 0 { far.t } else { 1.0 }
+            let gain: f32 = if mat.wrap > 0.32 { 4.5 } else { 2.05 }
+            let scatter = (-depth*gain).exp()
+            through = add(through,scale(box.rgb,flux*(-gn)*scatter*mat.diffuse_back*2.3))
+        }
+        let highlight = silk(box,origin,refl,mat.rough)
+        if kind == GEL {
+            highlight = 0.86*highlight+0.56*silk(box,origin,refl,0.46)
+        }
+        if highlight > 1.0e-6 && dot(ng,refl) > 0.0 {
+            let intensity = highlight*mat.gloss*fresnel*self_mask*ease(0.0,0.10,dot(ng,refl))
+            spec = add(spec,scale(box.rgb,intensity))
+        }
+    }
+    let color = mul(add(add(bounce,direct),through),mat.base)
+    if mat.gel > 0.0 {
+        let rim = (1.0-sat(dot(ng,eye))).pow(1.8)
+        let inner = jelly(m,studio,v,ray.d,ng,cone)
+        let ruby = add(scale(color,0.53),scale(inner,0.56))
+        let rim_color = add(ruby,scale(vec(0.31,0.004,0.006),rim))
+        color = mix(color,rim_color,mat.gel)
+    }
+    add(color,mul(spec,mat.tint))
+}
+
+// Pass the shader at the call site so it may capture a scene's parameters.
+fn studio_trace(m: Mesh, studio: Studio, ray: Ray, hit: Hit, s: Samples,
+                background: V, material: (Vertex,u32) -> Finish) -> V {
+    if hit.id < 0 { return background }
+    let vertex = sample(m,hit)
+    let kind = m.faces[hit.id.to_u64()].kind
+    illuminate(m,studio,vertex,kind,ray,s,material(vertex,kind))
+}

@@ -1,0 +1,148 @@
+namespace plasma
+
+test "Pinstripe has 59 connected joints and both feet reach their walking targets" {
+    let anchors = [V {};36]
+    let rest = walk_pose(anchors,-1.0)
+    assert !rest.active
+    assert rest.joints.len()==59
+    assert bone_at(rest,ROOT).parent==255
+    assert bone_at(rest,CASE).parent==HAND_R
+    for k in 0u64..12u64 {
+        assert bone_at(rest,plait(k,0)).parent==HEAD
+        assert bone_at(rest,plait(k,1)).parent==plait(k,0)
+        assert bone_at(rest,plait(k,2)).parent==plait(k,1)
+    }
+    for frame in 0u64..32u64 {
+        let pose = walk_pose(anchors,frame.to_f32())
+        assert pose.active
+        for i in 1u64..59u64 {
+            let joint = pose.joints[i]
+            assert joint.parent.to_u64() < i
+            assert joint.parent==rest.joints[i].parent
+            assert valid_v(joint.pos)
+            let b = joint.rotation
+            assert length(sub(cross(b.x,b.y),b.z)) < 0.00001
+        }
+        for side in 0u64..2u64 {
+            let t = ((frame+16*(1-side))%32).to_f32()
+            let target = contact(t,2.0*side.to_f32()-1.0)
+            let ankle = bone_at(pose,FOOT_R+side.to_u32()*8)
+            assert length(sub(ankle.pos,target.ankle)) < 0.00001
+        }
+    }
+}
+
+// Use one model for the full walk. Only skin the soles, case and braid
+// endpoints for the intermediate frames. Check the wrap on every vertex.
+test "Pinstripe geometry, contact, grip, braid follow-through and walk continuity" {
+    let m = pinstripe()
+    assert m.parts.len()==944
+    assert m.points.len()==335855
+    assert m.binds.len()==m.points.len()
+    let soles:Vec<u64> = []
+    let luggage:Vec<u64> = []
+    let roots = [0u64;12]
+    let tips = [0u64;12]
+    let braids:u64 = 0
+    let offset:u64 = 0
+    let shell_count:u64 = 0
+    let bridge_count:u64 = 0
+    let grip_count:u64 = 0
+    for a in m.parts {
+        assert a.start==offset
+        offset += (a.nu+1)*(a.nv+1)
+        assert offset<=m.points.len()
+        // The compact part table stores a material and grid dimensions.
+        if a.mat==MAT_HAIR && a.nu==20 && a.looped {
+            assert braids<12
+            roots[braids]=a.start
+            tips[braids]=offset-a.nu-1
+            braids+=1
+        }
+        if a.mat==MAT_RUBBER && a.nu==10 {
+            for i in a.start..offset { soles.push(i) }
+        }
+        let shell = a.mat==MAT_CASE && a.nu==28 && a.nv==23
+        let bridge = a.mat==MAT_METAL && a.nu==32 && a.nv==31
+        let grip = a.mat==MAT_LEATHER && a.nu==28 && a.nv==1
+        if shell {shell_count+=1}
+        if bridge {bridge_count+=1}
+        if grip {grip_count+=1}
+        if shell || bridge || grip {
+            for i in a.start..offset { luggage.push(i) }
+        }
+    }
+    assert offset==m.points.len()
+    assert braids==12
+    assert soles.len()==770
+    assert shell_count==2 && bridge_count==1 && grip_count==1
+
+    let travel = [0.0f32;12]
+    let first = [V {};12]
+    let lift = [0.0f32;2]
+    for frame in 0u64..32u64 {
+        let pose = walk_pose(m.anchors,frame.to_f32())
+        let floor = [1.0f32;2]
+        for i in soles {
+            let p = m.points[i].p
+            let foot = if p.x<0.0 {0u64} else {1u64}
+            let z = skin_point(pose,p,m.binds[i]).z
+            assert z.is_finite()
+            floor[foot]=lo(floor[foot],z)
+        }
+        assert absf(lo(floor[0],floor[1])) < 0.0005
+        for side in 0u64..2u64 {
+            assert floor[side]<1.0
+            lift[side]=hi(lift[side],floor[side])
+        }
+        let hand = bone_at(pose,HAND_R)
+        for i in luggage {
+            let p = m.points[i].p
+            let actual = skin_point(pose,p,m.binds[i])
+            assert length(sub(actual,place(hand,p))) < 0.00001
+        }
+        let skull = bone_at(pose,HEAD)
+        let r = skull.rotation
+        for k in 0u64..12u64 {
+            let i = roots[k]
+            let j = tips[k]
+            let p = m.points[i].p
+            assert length(sub(skin_point(pose,p,m.binds[i]),place(skull,p))) < 0.00001
+            // Remove head rotation and translation from each tip's travel.
+            let d = sub(skin_point(pose,m.points[j].p,m.binds[j]),skull.pos)
+            let tip = vec(dot(d,r.x),dot(d,r.y),dot(d,r.z))
+            if frame==0 { first[k]=tip }
+            travel[k]=hi(travel[k],length(sub(tip,first[k])))
+        }
+    }
+    assert lift[0]>0.04 && lift[1]>0.04
+    for distance in travel { assert distance>0.006 && distance<0.014 }
+
+    let initial = walk_pose(m.anchors,0.0)
+    let final_pose = walk_pose(m.anchors,32.0)
+    // The immediately preceding f32 value catches a jump just before F00.
+    let incoming = walk_pose(m.anchors,std.f32.from_bits(0x41ffffff))
+    for i in 0u64..m.points.len() {
+        let p = m.points[i].p
+        let b = m.binds[i]
+        let weight:f32 = 0.0
+        for k in 0u64..4u64 {
+            assert b.ids[k]<59 && b.weights[k]>=0.0
+            weight+=b.weights[k]
+        }
+        assert absf(weight-1.0)<0.000001
+        let start = skin_point(initial,p,b)
+        assert length(sub(start,skin_point(final_pose,p,b))) < 0.000001
+        assert length(sub(start,skin_point(incoming,p,b))) < 0.00005
+    }
+    let mesh = pose_mesh(move m,initial)
+    // C++ frame zero. Near-zero-area triangles are culled after skinning, so
+    // other walking poses need not have this exact number of triangles.
+    assert mesh.points.len()==335855 && mesh.faces.len()==613147
+    for v in mesh.points {
+        assert valid_v(v.p) && valid_v(v.n) && valid_v(v.local) && valid_v(v.attr)
+    }
+    for f in mesh.faces {
+        assert f.a<335855 && f.b<335855 && f.c<335855 && f.kind==SOLID
+    }
+}

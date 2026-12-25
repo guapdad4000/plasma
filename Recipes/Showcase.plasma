@@ -1,0 +1,7 @@
+# Native, lossless stills
+still marine GUAP.DAD.png --label GUAP.DAD --yaw -21 --size 1080 --spp 48
+still perfume PLASMA.png --label PLASMA --yaw 19 --size 1080 --spp 48
+still pinstripe Pinstripe.png --pose -1 --lens bust --yaw -27 --size 1080 --spp 24
+still water Impact.png --time 10 --size 960 --spp 8
+still velvet Velvet.png --size 960 --spp 16
+still nectar Nectar.png --size 1080 --spp 24

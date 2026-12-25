@@ -1,0 +1,181 @@
+namespace plasma
+
+// All colors on disk and in the inspector are 24-bit sRGB. The shader
+// interpolates in linear light, preserving local texture and drawn details.
+@derive(Copy)
+struct Coat6 {kind:u32=0,rgb:u32=0xffffff,amount:f32=0.0,rough:f32=0.35}
+struct Look6 {
+    parts:[Coat6;8]=[Coat6 {};8],
+    build:f32=1.0,head:f32=1.0,braids:f32=1.0,stripes:f32=1.0,
+    cut:u32=0,case_on:bool=true,tie_on:bool=true
+}
+
+fn copy_look6(l:Look6) -> Look6 {
+    Look6 {cut:l.cut,parts:l.parts,build:l.build,head:l.head,braids:l.braids,stripes:l.stripes,
+           case_on:l.case_on,tie_on:l.tie_on}
+}
+
+// Part order matches the inspector. Slot 8 is reserved for fine details
+// such as eyes, mouth, ink and tattoos. Imported meshes use one slot.
+fn part_id6(k:u32) -> u64 {
+    if k==MAT_STRIPE || k==MAT_SATIN || k==MAT_CLOTH {0}
+    else if k==MAT_SHIRT {1}
+    else if k==MAT_TIE {2}
+    else if k==MAT_LEATHER || k==MAT_RUBBER {3}
+    else if k==MAT_SKIN {4}
+    else if k==MAT_HAIR {5}
+    else if k==MAT_CASE {6}
+    else if k==MAT_METAL || k==MAT_BRASS || k==MAT_BUTTON {7}
+    else {8}
+}
+fn part6(a:Vertex) -> u64 {
+    if a.attr.z>=0.0 && a.attr.z<19.0 {part_id6(a.attr.z.to_u32())} else {8}
+}
+fn has_shape6(l:Look6) -> bool {
+    l.cut!=0 || l.build!=1.0 || l.head!=1.0 || l.braids!=1.0 || l.stripes!=1.0 || !l.case_on || !l.tie_on
+}
+fn look_text6(l:Look6) -> str {
+    let s=""
+    if has_shape6(l) {
+        let body=fmt4(l.build)
+        let head=fmt4(l.head)
+        let hair=fmt4(l.braids)
+        let cloth=fmt4(l.stripes)
+        let bag=flag4(l.case_on)
+        let tie=flag4(l.tie_on)
+        let cut=l.cut
+        let suffix=if cut>0 {" $cut"} else {""}
+        std.text.push(mut s,"tailor $body $head $hair $cloth $bag $tie$suffix\n")
+    }
+    for i in 0u64..8u64 {
+        let c=l.parts[i]
+        if c.kind==0 && c.rgb==0xffffff && c.amount==0.0 && c.rough==0.35 {continue}
+        let kind=c.kind
+        let rgb=c.rgb
+        let amount=fmt4(c.amount)
+        let rough=fmt4(c.rough)
+        std.text.push(mut s,"coat $i $kind $rgb $amount $rough\n")
+    }
+    s
+}
+fn parse_look6(mut l:Look6,words:[str]) fails {std.Malformed,std.Overflow} {
+    if (words.len()==7 || words.len()==8) && words[0]=="tailor" {
+        let shape=copy_look6(l)
+        shape.build=within(words[1],0.8,1.24)?
+        shape.head=within(words[2],0.86,1.16)?
+        shape.braids=within(words[3],0.0,1.6)?
+        shape.stripes=within(words[4],0.0,3.0)?
+        shape.case_on=docflag4(words[5])?
+        shape.tie_on=docflag4(words[6])?
+        shape.cut=if words.len()==8 {whole(words[7],0,2)?.to_u32()} else {0}
+        l=move shape
+    } else if words.len()==6 && words[0]=="coat" {
+        let index=whole(words[1],0,7)?
+        let kind=whole(words[2],0,5)?.to_u32()
+        let rgb=whole(words[3],0,16777215)?.to_u32()
+        let amount=within(words[4],0.0,1.0)?
+        let rough=within(words[5],0.0,1.0)?
+        l.parts[index]=Coat6 {kind,rgb,amount,rough}
+    } else {fail std.Malformed {at:0}}
+}
+
+// The scalp and face share one pivot. The free braids stretch below
+// the top hinge. Their three bind origins use precisely the same map.
+fn head_point6(p:V,head:f32,braids:f32) -> V {
+    let pivot=vec(0.0,-0.042,1.623)
+    let out=p
+    if p.z<1.662 {out.z=1.662+(p.z-1.662)*braids}
+    add(pivot,scale(sub(out,pivot),head))
+}
+fn tailored6(v:Vertex,b:Bind,l:Look6) -> Vertex {
+    let j=b.ids[0].to_u32()
+    let out=v
+    if v.attr.z==8.0 {
+        if l.stripes==0.0 {out.attr.z=7.0}
+        else {out.attr.x*=l.stripes}
+    }
+    if j==HEAD || j>=23 {
+        // Separate the pendant braid weights from the eyebrows & beard.
+        let strand=j>=23 || b.ids[1]>=23
+        let stretch=if strand {hi(0.08,l.braids)} else {1.0}
+        if l.head==1.0 && stretch==1.0 {return out}
+        out.p=head_point6(v.p,l.head,stretch)
+        if stretch!=1.0 && v.p.z<1.662 {
+            out.n=unit(vec(v.n.x,v.n.y,v.n.z/stretch))
+        }
+    } else if j!=CASE && l.build!=1.0 && v.p.z>0.89 && v.p.z<1.55 {
+        // Ease into the original cuffs and neckline. The hand, handle,
+        // legs and shoe contacts stay registered to the authored rig.
+        let p=v.p
+        let w=ease(0.89,1.19,p.z)*ease(1.55,1.44,p.z)
+        let amount=(l.build-1.0)*w
+        let sx=1.0+amount*(1.0-0.42*ease(0.14,0.3,absf(p.x)))
+        let sy=1.0+amount*0.6
+        out.p=vec(p.x*sx,p.y*sy,p.z)
+        out.n=unit(vec(v.n.x/sx,v.n.y/sy,v.n.z))
+    }
+    out
+}
+// Called once per fresh character. Work from the procedural rest stream,
+// never from a displayed frame or an already scaled mesh.
+fn shape6(mut a:Actor4) {
+    let l=copy_look6(a.look)
+    if a.source!="pinstripe" || !has_shape6(l) || a.rig.rest.len()!=59 ||
+       a.rest.len()!=a.rig.weights.len() || a.rest.len()!=a.mesh.points.len() {return}
+    if l.cut!=0 {haircut6(mut a,l.cut)}
+    if !l.case_on || !l.tie_on || l.braids==0.0 {
+        let tie_end:u64=0
+        if !l.tie_on {
+            for i in 0u64..a.rest.len() {
+                if a.rest[i].attr.z==11.0 {tie_end=i+1}
+            }
+        }
+        let seam_end=tie_end
+        while seam_end<a.rest.len() && a.rest[seam_end].attr.z==7.0 {seam_end+=1}
+        let keep:u64=0
+        let count=a.mesh.faces.len()
+        for k in 0u64..count {
+            let face=a.mesh.faces[k]
+            let i=face.a.to_u64()
+            let id=a.rig.weights[i].ids[0].to_u32()
+            if !l.case_on && id==CASE {continue}
+            if !l.tie_on && (a.rest[i].attr.z==11.0 || i>=tie_end && i<seam_end) {continue}
+            if l.braids==0.0 && id>=23 {continue}
+            if k!=keep {a.mesh.faces.items.set(keep,face)}
+            keep+=1
+        }
+        a.mesh.faces.truncate(keep)
+    }
+    if l.head!=1.0 || l.braids!=1.0 {
+        for i in 0u64..36u64 {
+            let q=head_point6(a.rig.anchors[i],l.head,hi(0.08,l.braids))
+            a.rig.anchors[i]=q
+            let j=a.rig.rest[i+23]
+            j.origin=q
+            j.pos=q
+            a.rig.rest.items.set(i+23,j)
+        }
+    }
+    let b=box_empty()
+    for i in 0u64..a.rest.len() {
+        let v=tailored6(a.rest[i],a.rig.weights[i],l)
+        a.rest.items.set(i,v)
+        a.mesh.points.items.set(i,v)
+        b=box_point(b,v.p)
+    }
+    a.height=hi(0.02,b.hi.z-b.lo.z)
+    a.radius=lo(1.2,hi(0.16,(b.hi.x-b.lo.x+b.hi.y-b.lo.y)*0.27))
+    a.cache= -2
+}
+fn restyle6(mut a:Actor4,move fresh:Actor4) {
+    if a.source!="pinstripe" || fresh.source!="pinstripe" {return}
+    // Preserve the object, transforms, pose keys and playback options.
+    a.facial=FaceCache8 {}
+    std.mem.swap(mut a.mesh,mut fresh.mesh)
+    std.mem.swap(mut a.rest,mut fresh.rest)
+    std.mem.swap(mut a.rig,mut fresh.rig)
+    a.height=fresh.height
+    a.radius=fresh.radius
+    a.cache= -2
+    shape6(mut a)
+}

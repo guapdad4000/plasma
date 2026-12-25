@@ -1,0 +1,103 @@
+namespace plasma
+
+// The lead pair accelerate in world metres past the camera. Only the two
+// Hermite spans bracketing the four impact points are needed for these waves.
+fn fall_curve9(t:f32,x0:f32,y0:f32,v0:f32,x1:f32,y1:f32,v1:f32) -> f32 {
+    let u=(t-x0)/(x1-x0)
+    mixf(y0,y1,u*u*(3.0-2.0*u))+u*(1.0-u)*(x1-x0)*mixf(v0,-v1,u)
+}
+fn pass_center9(t:f32) -> V {
+    let s=t-25.5
+    let d=hi(0.0,t-31.28)
+    let y=222.166+17.0*s+0.55*(2.3*s).sin()+64.0*(d*d-sq(hi(0.0,d-0.48)))
+    vec(fall_curve9(t,30.83,3.34,0.27,31.67,3.69,0.12),y,fall_curve9(t,31.22,12.03,-0.18,31.64,12.29,0.36))
+}
+fn pressure9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],when:f32,side:f32,speed:f32,gain:f32,hue:V) {
+    let age=f.clock-when
+    if age<0.0 || age>1.56 {return}
+    let origin=lens9(f,q,add(pass_center9(when),vec(side*0.728,-0.48,0.132)))
+    if !airborne9(f,origin) {return}
+    let r=(0.19+age*speed)*930.0/(origin.z*q[15])
+    if r>0.937 {return}
+    let energy=ease(0.79,0.09,r)*gain*smooth(1.56,1.012,age)
+    let white=vec(1.0,0.919,0.765)
+    for k in 0u64..3 {
+        let band=k.to_f32()
+        let last=V {}
+        for j in 0u64..211 {
+            let a=TAU*j.to_f32()/210.0
+            let n=(8.0*a+age*15.0).sin()+0.57*(17.0*a+band+0.9).cos()+0.446*(31.0*a+3.0*band-age*17.0).sin()
+            let offset=1.0-0.056*band+0.014*n
+            let tip=add(origin,scale(vec(a.cos(),a.sin()*0.914,0.0),f.w*r*offset))
+            if j>0 {
+                let ink=scale(mix(hue,white,0.21),energy*(0.8+0.3*n)*(0.92-0.307*band))
+                let px=f.d*(1.1+5.4*r)
+                stroke9(mut ops,last,tip,px,ink)
+                if k==0 {stroke9(mut ops,last,tip,5.0*px,scale(ink,0.256))}
+            }
+            last=tip
+        }
+    }
+    dab9(mut ops,origin,f.w*r*0.83,f.w*r*0.83,scale(hue,0.225*energy),true)
+}
+fn finale9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],fly:f32,gather:f32) {
+    let t=f.clock
+    if t<30.73 {return}
+    let ice=vec(0.197,0.658,1.23)
+    let gold=vec(1.0,0.483,0.028)
+    let white=vec(1.0,0.919,0.765)
+    let lemon=vec(1.0,0.807,0.245)
+    pressure9(mut ops,f,q,31.293,-1.0,11.73,0.95,gold)
+    pressure9(mut ops,f,q,31.32,1.0,11.87,1.22,ice)
+    pressure9(mut ops,f,q,31.486,0.0,15.82,0.71,white)
+    pressure9(mut ops,f,q,31.578,0.0,9.94,0.97,white)
+    let center=lens9(f,q,add(pass_center9(31.22),vec(0.0,-23.0,0.23)))
+    let shock=bell((t-31.325)/0.064)
+    let tail=smooth(31.71,31.94,t)*smooth(33.147,32.28,t)
+    let hit=bell((t-31.728)/0.107)
+    let burn=0.79*fly+0.74*shock+1.44*hit
+    if burn>0.001 {
+        dab9(mut ops,center,0.342*f.w,0.144*f.w,scale(white,0.122*burn))
+        dab9(mut ops,center,0.366*f.w,4.11*f.d,scale(gold,0.183*burn))
+        for j in 0u64..2 {
+            let side=j.to_f32()*2.0-1.0
+            let p=add(center,vec(0.39*side*f.w,0.022*side*f.w,0.0))
+            let col=if j==0 {ice} else {gold}
+            dab9(mut ops,p,f.w*0.221,f.h*0.427,scale(col,hit*0.435))
+        }
+    }
+    let seed=Stream {state:31711}
+    for j in 0u64..493 {
+        let angle=seed.next()*TAU
+        let delay=seed.next()
+        let speed=seed.between(1.63,3.716)
+        let u=fract(delay+speed*(t-30.67))
+        let dir=vec(angle.cos(),angle.sin(),0.0)
+        let hue=mix(if dir.x<0.0 {ice} else {lemon},white,seed.next())
+        let radius=0.064+0.687*sq(u)
+        let strength=ease(0.125,0.345,radius)*(0.84*burn+0.138*gather)*sq(seed.next())
+        let size=0.051+0.157*seed.next()
+        let p=add(center,scale(dir,f.w*radius))
+        p.z=330.0
+        if strength>0.021 {
+            stroke9(mut ops,p,add(p,scale(dir,f.w*size*u)),f.d*(0.676+1.1*delay),scale(hue,strength))
+        }
+        if tail>0.0 {
+            let age=t-31.71
+            let r=(0.028+0.63*sq(delay))*(1.0-0.88*(-age*3.8).exp())
+            let tip=add(add(center,scale(dir,r*f.w)),V {y:age*f.w*0.037*delay})
+            let power=tail*sq(seed.next())*(0.42+0.48*(15.0*age+angle*5.0).cos())
+            if power>0.039 {
+                dab9(mut ops,tip,f.d*1.67,f.d*1.61,scale(hue,power))
+                if power>0.75 && j%3==0 {star9(mut ops,tip,scale(hue,power*0.5),1.98*f.d,angle)}
+            }
+        }
+    }
+    if t>31.73 {
+        let glow=bell((t-32.27)/0.347)
+        let end=lens9(f,q,add(pass_center9(31.22),vec(0.0,-54.0,0.92)))
+        star9(mut ops,end,scale(lemon,glow*1.68),f.d*(1.6+glow*10.0),-0.043)
+        dab9(mut ops,end,0.276*f.w,5.6*f.d,scale(white,glow*0.41))
+        dab9(mut ops,end,0.208*f.w,0.161*f.w,scale(vec(1.0,0.287,0.174),glow*0.34))
+    }
+}

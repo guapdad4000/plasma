@@ -1,0 +1,295 @@
+namespace plasma
+
+// Z up, camera looking along +Y at zero yaw. Pixel-space overlays share
+// this projection with the raster pass. Camera depth increases toward us.
+@derive(Copy)
+struct View4 {
+    width:u64,height:u64,center:V,zoom:f32=1.0,yaw:f32=0.0,pitch:f32=0.0,
+    ox:f32=0.0,oy:f32=0.0,stitch6:u64=0,upper7:u64=0
+}
+
+struct Paint4 {
+    look6:Look6=Look6 {},atelier6:bool=false,
+    id:u32,hdr:bool=false,pin:bool=false,wire:bool=false,tint:V=V {x:1.0,y:1.0,z:1.0},light:f32=0.0,
+    position:V=V {},angles:V=V {},size:f32=1.0,look:u32=0
+}
+fn raster_axes(c:View4) -> Basis {
+    let a=rad(c.yaw)
+    let b=rad(c.pitch)
+    let x=vec(a.cos(),a.sin(),0.0)
+    let z=vec(a.sin()*b.cos(),-a.cos()*b.cos(),b.sin())
+    Basis {x,y:cross(z,x),z}
+}
+fn raster_offset(c:View4) -> V {vec(c.width.to_f32()*0.5+c.ox,c.height.to_f32()*0.5+c.oy,0.0)}
+fn raster_scale(c:View4) -> f32 {hi(0.000001,c.zoom*c.height.to_f32()/2.35)}
+@inline(always)
+fn raster_dot(b:Basis,p:V) -> V {vec(dot(b.x,p),dot(b.y,p),dot(b.z,p))}
+fn screen4(cam:View4,p:V) -> V {
+    let t=raster_scale(cam)
+    let q=raster_dot(raster_axes(cam),sub(p,cam.center))
+    add(raster_offset(cam),vec(q.x*t,-q.y*t,q.z))
+}
+fn world4(cam:View4,p:V) -> V {
+    let q=sub(p,raster_offset(cam))
+    let t=raster_scale(cam)
+    add(cam.center,basis_mul(raster_axes(cam),vec(q.x/t,-q.y/t,q.z)))
+}
+
+struct RasterPass {
+    paint:Paint4, axes:Basis, key:V, half:V, projected:Basis, origin:V, live:bool, rig:Light8
+}
+fn raster_pass(cam:View4,paint:Paint4) -> RasterPass {
+    let b=raster_axes(cam)
+    let rotator=rot(paint.angles.x,paint.angles.y,paint.angles.z)
+    // Rotate the camera into the object space. The model's bind geometry
+    // and cloth coordinates stay untouched during orbit and translation.
+    let axes=Basis {x:raster_dot(rotator,b.x),y:raster_dot(rotator,b.y),z:raster_dot(rotator,b.z)}
+    let t=raster_scale(cam)*paint.size
+    let projected=Basis {x:scale(axes.x,t),y:scale(axes.y,-t),z:scale(axes.z,paint.size)}
+    let live=live_mode8(cam) && paint.atelier6 && paint.pin
+    let key=if live {key8(paint.light)} else {turn(unit(vec(-0.9,1.01,0.81)),rad(paint.light))}
+    let rig=if live {rig_light8(paint.light,t)} else {Light8 {}}
+    let copy=Paint4 {id:paint.id,look6:copy_look6(paint.look6),atelier6:paint.atelier6,hdr:paint.hdr,
+        pin:paint.pin,wire:paint.wire,tint:paint.tint,light:paint.light,position:paint.position,
+        angles:paint.angles,size:paint.size,look:paint.look}
+    RasterPass {paint:move copy,axes,live,rig,key,half:unit(add(key,V {z:1.0})),projected,origin:screen4(cam,paint.position)}
+}
+
+// Viewport transfer, close to linear-sRGB with a rational highlight shoulder.
+// The ray-traced engine keeps its exact filmic transfer for final output.
+@inline(always)
+fn raster_tone(c:f32) -> u32 {
+    let v=hi(0.0,c)
+    if v>0.56 {v=1.0-0.1936/(v-0.12)}
+    let a=v.sqrt()
+    let b=a.sqrt()
+    let y=lo(1.0,hi(0.0,0.742*a+0.31*b-0.052))
+    (y*255.0+0.5).to_u32()
+}
+@inline(always)
+fn raster_rgb(c:V) -> u32 {(raster_tone(c.x)<<16) | (raster_tone(c.y)<<8) | raster_tone(c.z)}
+@inline(always)
+fn raster_peak(x:f32) -> f32 {1.0/sq(1.0+0.65*x*x)}
+fn raster_metal(n:V,rgb:V) -> V {
+    let h=n.y*n.z*2.0
+    let a=n.x*n.z*2.0
+    let sky=0.064+0.44*ease(-0.35,0.67,h)
+    let strip=1.72*raster_peak((h-0.4)*7.2)+0.76*raster_peak((h+0.57)*6.0)
+    let glow=1.15*raster_peak((a+0.68)*8.0)+0.89*raster_peak((a-0.865)*10.8)
+    scale(add(scale(rgb,0.94),splat(0.06)),sky+strip+glow)
+}
+
+// The studio pass and the viewport share bind-space colors, markings and
+// surface finish. Neither infers the material from transformed coordinates.
+@derive(Copy)
+struct Finish4 {color:V,gloss:f32,wrap:f32,shine:f32,rim:f32,metal:bool,kind:u32=0,rough:f32=0.35}
+@inline(always)
+fn raster_finish4(style:Paint4,f:Face,a:Vertex,b:Vertex,c:Vertex,u:f32,v:f32) -> Finish4 {
+    let hit=Hit {u,v}
+    let color=vec(0.58,0.61,0.66)
+    let gloss:f32=0.075
+    let wrap:f32=0.1
+    let shine:f32=0.025
+    let rim:f32=0.23
+    let metal=false
+    let section=if style.atelier6 {part6(a)} else {0u64}
+    let coat=if section<8 {style.look6.parts[section]} else {Coat6 {}}
+    if style.pin {
+        let k=a.attr.z
+        color=mesh_interpolate(hit,a.local,b.local,c.local)
+        if coat.amount>0.0 {color=dye6(color,coat,if style.atelier6 {section} else {8})}
+        if style.atelier6 && style.look6.cut==2 && k==3.0 {
+            let exposed=a.attr.x*(1.0-u-v)+b.attr.x*u+c.attr.x*v
+            color=fade_tint6(color,exposed,style.look6.parts[4])
+        }
+        gloss=0.014
+        shine=0.016
+        rim=0.186
+        if k==0.0 || k==1.0 {
+            wrap=0.24
+            gloss=if k==0.0 {0.031} else {0.073}
+            shine=0.044
+            rim=0.38
+        } else if k==8.0 {
+            let t=a.attr.x*(1.0-u-v)+b.attr.x*u+c.attr.x*v
+            let stitch=fract(t+0.5)-0.5
+            color=add(color,scale(vec(0.057,0.052,0.048),raster_peak(stitch*10.2)))
+        } else if k==14.0 || k==15.0 {metal=true}
+        else if k==4.0 || k==5.0 || k==12.0 || k==17.0 {
+            gloss=0.19
+            shine=0.07
+        } else if k==9.0 || k==11.0 || k==16.0 {gloss=0.044}
+    } else if style.look==1 {
+        color=if f.kind==GEL {vec(0.76,0.006,0.009)} else if f.kind==ACCENT {vec(1.0,0.38,0.023)}
+              else {vec(0.041,0.28,0.011)}
+        gloss=0.44
+        rim=0.4
+        wrap=0.31
+    } else if style.look==2 || style.look==3 || style.look==5 {
+        let k=a.attr.x
+        metal=true
+        if k==7.0 {color=vec(0.93,0.46,0.28)}
+        else if k==6.0 {color=vec(0.022,0.024,0.035)}
+        else if k==8.0 || style.look==5 {color=vec(0.79,0.85,0.91)}
+        else {color=vec(0.94,0.57,0.19)}
+        if (style.look==3 || style.look==5) && k<3.0 {
+            let p=mesh_interpolate(hit,a.local,b.local,c.local)
+            if p.z>0.5599 && absf(p.x)<0.64 && absf(p.y-1.09)<0.46 {
+                color=at_label(p,Stamp {}).albedo
+                metal=false
+            } else {
+                color=if style.look==5 {vec(0.014,0.37,0.72)} else {vec(0.94,0.229,0.017)}
+                metal=false
+                gloss=0.8
+                shine=0.42
+            }
+        }
+    } else if style.look==4 {
+        let t=a.local.y*(1.0-u-v)+b.local.y*u+c.local.y*v
+        color=mix(vec(0.012,0.036,0.19),vec(0.02,0.52,0.62),ease(-2.4,2.5,t))
+        gloss=0.48
+    } else if style.look==6 {
+        color=mesh_interpolate(hit,a.local,b.local,c.local)
+    }
+    if !style.pin && coat.amount>0.0 {color=dye6(color,coat,8)}
+    Finish4 {color,gloss,wrap,shine,rim,metal,kind:coat.kind,rough:coat.rough}
+}
+
+fn raster_shader(pass:RasterPass,m:Mesh,f:Face,u:f32,v:f32,edge:f32,rest:[Vertex]) -> u32 {
+    let a=m.points[f.a.to_u64()]
+    let b=m.points[f.b.to_u64()]
+    let c=m.points[f.c.to_u64()]
+    let hit=Hit {u,v}
+    let n=mesh_interpolate(hit,a.n,b.n,c.n)
+    if dot(n,n)<0.000001 {n=cross(sub(b.p,a.p),sub(c.p,a.p))}
+    n=unit(raster_dot(pass.axes,n))
+    if n.z<0.0 {n=neg(n)}
+    let material=raster_finish4(pass.paint,f,a,b,c,u,v)
+    let color=material.color
+    let shaded=V {}
+    if pass.live && material.kind<=1 && !material.metal {
+        shaded=stage_light8(pass,material,n,f,a,b,c,hit,rest)
+    } else if material.kind>0 {
+        shaded=surface6(material,n,pass.key,pass.half,1.0)
+    } else if material.metal {
+        shaded=raster_metal(n,color)
+    } else {
+        let base=vec(0.222,0.193,0.21)
+        let fill=sat(0.57*n.x+0.71*n.y+0.42*n.z)
+        let ambient=add(base,scale(vec(0.216,0.244,0.31),fill))
+        let direct=sat((dot(n,pass.key)+material.wrap)/(1.0+material.wrap))
+        let key=scale(vec(1.18,1.08,1.03),direct)
+        let shine4=sq(sq(sat(dot(n,pass.half))))
+        let spec=material.gloss*sq(sq(sq(shine4)))
+        let hair=material.rim*sq(sq(sat(0.82*n.x+0.50*n.y-0.23*n.z)))
+        let reflectance=material.shine*sq(1.0-n.z)
+        let panels=add(scale(vec(1.0,0.94,0.86),spec),scale(vec(1.0,0.83,0.63),hair))
+        let fresnel=scale(vec(0.76,0.86,1.0),reflectance)
+        shaded=add(mul(color,add(ambient,key)),add(panels,fresnel))
+    }
+    if pass.paint.hdr && (!pass.live || material.metal || material.kind>1) {shaded=studio_light5(shaded,n,color)}
+    shaded=mul(shaded,pass.paint.tint)
+    if pass.paint.wire {
+        let wire=mix(vec(0.018,0.041,0.08),vec(0.07,0.77,0.94),sat(1.0-edge))
+        shaded=mix(shaded,wire,0.8*sat(1.25-edge))
+    }
+    let rgb=raster_rgb(shaded)
+    if material.kind<4 || pass.paint.wire {return rgb}
+    let transmission=window_transmission6(material.kind,material.rough,n)
+    rgb|((transmission*255.0).to_u32()<<24)
+}
+
+@derive(Copy)
+struct Fragment4 {face:u32=0,u:f32=0.0,v:f32=0.0,edge:f32=0.0}
+fn raster4(mut pixels:Vec<u32>,mut depth:Vec<f32>,mut ids:Vec<u32>,cam:View4,m:Mesh,style:Paint4) {
+    raster_actor8(mut pixels,mut depth,mut ids,cam,m,style,[])
+}
+fn raster_actor8(mut pixels:Vec<u32>,mut depth:Vec<f32>,mut ids:Vec<u32>,cam:View4,m:Mesh,style:Paint4,rest:[Vertex]) {
+    if cam.width==0 || cam.height==0 || cam.width>16384 || cam.height>16384 {return}
+    let count=cam.width*cam.height
+    if pixels.len()<count || depth.len()<count || ids.len()<count {return}
+    let pass=raster_pass(cam,style)
+    let points:Vec<V> = Vec.with_capacity(m.points.len())
+    let box=box_empty()
+    for p in m.points {
+        let q=add(raster_dot(pass.projected,p.p),pass.origin)
+        points.push(q)
+        box=box_point(box,q)
+    }
+    let right=cam.width.to_f32()-1.0
+    let bottom=cam.height.to_f32()-1.0
+    // Resolve depth before shading. On the detailed model many layers
+    // intersect the same sample. Only the nearest one needs lighting.
+    let x0=hi(0.0,box.lo.x-0.5).ceil()
+    let y0=hi(0.0,box.lo.y-0.5).ceil()
+    let x1=lo(right,box.hi.x-0.5)
+    let y1=lo(bottom,box.hi.y-0.5)
+    if x0>x1 || y0>y1 {return}
+    let xmin=x0.to_u64()
+    let ymin=y0.to_u64()
+    let width=x1.to_u64()+1-xmin
+    let height=y1.to_u64()+1-ymin
+    let layer=Vec.filled(width*height,Fragment4 {})
+    for k in 0u64..m.faces.len() {
+        let f=m.faces[k]
+        let a=points[f.a.to_u64()]
+        let b=points[f.b.to_u64()]
+        let c=points[f.c.to_u64()]
+        let left=hi(0.0,lo(a.x,lo(b.x,c.x))-0.5).ceil()
+        let end=lo(right,hi(a.x,hi(b.x,c.x))-0.5)
+        if left>end {continue}
+        let top=hi(0.0,lo(a.y,lo(b.y,c.y))-0.5).ceil()
+        let stop=lo(bottom,hi(a.y,hi(b.y,c.y))-0.5)
+        if top>stop {continue}
+        let dx=b.x-a.x
+        let dy=b.y-a.y
+        let ex=c.x-a.x
+        let ey=c.y-a.y
+        let area=dx*ey-ex*dy
+        if absf(area)<0.0000001 {continue}
+        let inv=1.0/area
+        let du=ey*inv
+        let dv= -dy*inv
+        let x=left+0.5-a.x
+        let begin=left.to_u64()
+        let stop_x=end.to_u64()+1
+        for j in top.to_u64()..(stop.to_u64()+1) {
+            let y=j.to_f32()+0.5-a.y
+            let u=(ey*x-ex*y)*inv
+            let v=(dx*y-dy*x)*inv
+            let row=j*cam.width
+            let out=(j-ymin)*width
+            for i in begin..stop_x {
+                if u>= -0.000002 && v>= -0.000002 && u+v<=1.000002 {
+                    let z=a.z+(b.z-a.z)*u+(c.z-a.z)*v
+                    let index=row+i
+                    if z>depth[index] {
+                        let edge:f32=2.0
+                        if style.wire {
+                            let q=lo(u,v)*absf(area)
+                            let r=(1.0-u-v)*absf(area)
+                            edge=lo(q/hi(0.01,hi(absf(dx)+absf(dy),absf(ex)+absf(ey))),
+                                    r/hi(0.01,absf(dx-ex)+absf(dy-ey)))
+                        }
+                        layer.items.set(out+(i-xmin),Fragment4 {face:k.to_u32()+1,u,v,edge})
+                        depth.items.set(index,z)
+                    }
+                }
+                u+=du
+                v+=dv
+            }
+        }
+    }
+    for j in 0u64..height {
+        let row=(j+ymin)*cam.width+xmin
+        for i in 0u64..width {
+            let frag=layer[j*width+i]
+            if frag.face!=0 {
+                let rgb=raster_shader(pass,m,m.faces[frag.face.to_u64()-1],frag.u,frag.v,frag.edge,rest)
+                let composited=over6(rgb,pixels[row+i])
+                pixels.items.set(row+i,composited)
+                ids.items.set(row+i,style.id)
+            }
+        }
+    }
+}

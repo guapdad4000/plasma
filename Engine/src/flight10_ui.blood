@@ -1,0 +1,899 @@
+namespace plasma
+
+// Living Vascular Plasma 1.0 Flight Studio HUD — 100% pure Blood.
+// Inspired by Blood Code's living graphics: floating rounded bento blood pills with
+// animated arterial blood transfer on click/hover, a right-side studio vascular spine
+// (Cloth Physics + Effects & Film), a live ECG telemetry capsule, 7 branching chapter
+// vessel nodes, and a pulsing liquid-glass Heart Play/Pause organ (~0.95 ms HUD!).
+
+const FLIGHT10_DURATION:f32=33.458333
+
+struct FlightUi10 {
+    path:str="",
+    fullscreen:bool=false,
+    panel:bool=true,
+    clouds:bool=true,
+    full_mesh:bool=false,
+    playing:bool=true,
+    fps:u64=0,
+    frame_ms:f32=0.0,
+    tris:u64=0,
+    fx_ops:u64=0,
+    cloth_rms:f32=0.0,
+    cloth_contacts:u64=0,
+    cloth_steps:u64=0,
+    hover:u32=0,
+    drag:u32=0,
+    mx:i32=0,
+    my:i32=0,
+    anim_sec:f32=0.0,
+    click_id:u32=11,
+    prev_click_id:u32=14,
+    click_sec:f32=-10.0,
+    notice:str="",
+    expires:u64=0,
+    modified:bool=false,
+    dye_idx:u32=0
+}
+
+fn flight_chapter_time10(idx:u64) -> f32 {
+    let times:[f32;7]=[12.0/24.0,142.0/24.0,181.0/24.0,269.0/24.0,476.0/24.0,713.0/24.0,756.0/24.0]
+    times[if idx<7 {idx} else {0}]
+}
+
+fn flight_dye_preset10(idx:u32) -> V {
+    if idx==0 {vec(1.0,1.0,1.0)}
+    else if idx==1 {vec(1.35,0.72,0.45)}
+    else if idx==2 {vec(0.28,0.68,1.55)}
+    else if idx==3 {vec(0.95,0.42,1.48)}
+    else if idx==4 {vec(0.18,0.16,0.22)}
+    else {vec(1.85,1.82,1.78)}
+}
+
+fn flight_dye_swatch10(idx:u32) -> u32 {
+    if idx==0 {0xd62436}
+    else if idx==1 {0xf0925c}
+    else if idx==2 {0x3888f0}
+    else if idx==3 {0xb054e8}
+    else if idx==4 {0x2b2533}
+    else {0xf4eff0}
+}
+
+// Fast SIMD horizontal alpha-blended rectangle.
+priv fn glass10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,c:u32,a:u32) {
+    let x0=if x<0 {0} else {x}
+    let y0=if y<0 {0} else {y}
+    let x1=if x+w>p.w {p.w} else {x+w}
+    let y1=if y+h>p.h {p.h} else {y+h}
+    if x0>=x1 || y0>=y1 {return}
+    let rb_c=(c&0xff00ff)*a
+    let g_c=(c&0xff00)*a
+    let u=256-a
+    let mask_rb=std.simd.u32x8.splat(0xff00ff)
+    let mask_g=std.simd.u32x8.splat(0xff00)
+    let u8v=std.simd.u32x8.splat(u)
+    let rbc8=std.simd.u32x8.splat(rb_c)
+    let gc8=std.simd.u32x8.splat(g_c)
+    let sh8=std.simd.u32x8.splat(8)
+    let solid=a>=255
+    let c8=std.simd.u32x8.splat(c)
+    let px=p.pixels.items.slice_mut(0,p.pixels.len())
+    for row in y0..y1 {
+        let base=(row*p.w).to_u64()
+        let i=base+x0.to_u64()
+        let end=base+x1.to_u64()
+        if solid {
+            while i+8<=end {
+                std.simd.u32x8.store_slice(c8,mut px,i)
+                i+=8
+            }
+            while i<end {px[i]=c;i+=1}
+        } else {
+            while i+8<=end {
+                let bg=std.simd.u32x8.load_slice(px,i)
+                let rb=(((bg&mask_rb)*u8v+rbc8)>>sh8)&mask_rb
+                let g=(((bg&mask_g)*u8v+gc8)>>sh8)&mask_g
+                std.simd.u32x8.store_slice(rb|g,mut px,i)
+                i+=8
+            }
+            while i<end {
+                px[i]=mix4(px[i],c,a)
+                i+=1
+            }
+        }
+    }
+}
+
+// Fast rounded Bento liquid-glass capsule/container!
+// Uses 8-wide AVX2 SIMD for the horizontal body bands and exact AA rounded corners
+// with glowing crimson Fresnel edge + glossy top specular lip.
+priv fn bento_box10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,rad:i32,bg:u32,bg_a:u32,bd:u32,bd_a:u32,glow_a:u32) {
+    let r=rad
+    if r*2>h {r=h/2}
+    if r*2>w {r=w/2}
+    if r<2 {r=2}
+    // Optional soft crimson outer halo for highlighted/blood-filled bento pills!
+    if glow_a>2 {
+        glass10(mut p,x+r/2,y-2,w-r,2,0xd8083e,glow_a/2)
+        glass10(mut p,x+r/2,y+h,w-r,2,0xd8083e,glow_a/2)
+        glass10(mut p,x-2,y+r/2,2,h-r,0xd8083e,glow_a/2)
+        glass10(mut p,x+w,y+r/2,2,h-r,0xd8083e,glow_a/2)
+    }
+    // 1. Fast SIMD center slab (between top & bottom corner bands)
+    if h>2*r {
+        glass10(mut p,x+1,y+r,w-2,h-2*r,bg,bg_a)
+        glass10(mut p,x,y+r,1,h-2*r,bd,bd_a)
+        glass10(mut p,x+w-1,y+r,1,h-2*r,bd,bd_a)
+    }
+    // 2. Fast SIMD top & bottom middle spans (between left & right corner radii)
+    if w>2*r {
+        glass10(mut p,x+r,y+1,w-2*r,r-1,bg,bg_a)
+        glass10(mut p,x+r,y+h-r,w-2*r,r-1,bg,bg_a)
+        glass10(mut p,x+r,y,w-2*r,1,bd,bd_a)
+        glass10(mut p,x+r,y+h-1,w-2*r,1,mix4(bd,0x2a0612,135),bd_a)
+        // Subtle glossy wet top meniscus highlight inside rounded bento pills!
+        if glow_a>4 {
+            glass10(mut p,x+r+2,y+1,w-2*r-4,1,0xffb4c6,hi(0.0,lo(135.0,glow_a.to_f32()*1.8)).to_u32())
+        }
+    }
+    // 3. Exact antialiased rounded corners (only 4 tiny r x r quadrants!)
+    let rf=r.to_f32()-0.5
+    let r_in=hi(0.5,rf-1.25)
+    let px=p.pixels.items.slice_mut(0,p.pixels.len())
+    let pw=p.w.to_u64()
+    for qy in 0i32..r {
+        let dy=rf-qy.to_f32()
+        let y_top=y+qy
+        let y_bot=y+h-1-qy
+        for qx in 0i32..r {
+            let dx=rf-qx.to_f32()
+            let d=(dx*dx+dy*dy).sqrt()
+            if d>rf+0.9 {continue}
+            let aa=sat(rf+0.7-d)
+            let is_rim=sat((d-r_in)*1.25)
+            let col=mix4(bg,bd,(is_rim*255.0).to_u32())
+            let a=(aa*mixf(bg_a.to_f32(),bd_a.to_f32(),is_rim)).to_u32()
+            if a<2 {continue}
+            let x_l=x+qx
+            let x_r=x+w-1-qx
+            if y_top>=0 && y_top<p.h {
+                let row=y_top.to_u64()*pw
+                if x_l>=0 && x_l<p.w {px[row+x_l.to_u64()]=mix4(px[row+x_l.to_u64()],col,a)}
+                if x_r>=0 && x_r<p.w && x_r!=x_l {px[row+x_r.to_u64()]=mix4(px[row+x_r.to_u64()],col,a)}
+            }
+            if y_bot>=0 && y_bot<p.h && y_bot!=y_top {
+                let bcol=mix4(bg,mix4(bd,0x2a0612,120),(is_rim*255.0).to_u32())
+                let row=y_bot.to_u64()*pw
+                if x_l>=0 && x_l<p.w {px[row+x_l.to_u64()]=mix4(px[row+x_l.to_u64()],bcol,a)}
+                if x_r>=0 && x_r<p.w && x_r!=x_l {px[row+x_r.to_u64()]=mix4(px[row+x_r.to_u64()],bcol,a)}
+            }
+        }
+    }
+}
+
+// Single-pass 3D liquid-glass blood-vessel capsule segment!
+// Uses tight per-scanline x-bounds (~4x faster than full AABB) + half-space joint clipping
+// so curved arterial splines render silky-smooth with zero segment-joint beading.
+priv fn vessel_seg10(mut p:Pad4,ax:f32,ay:f32,bx:f32,by:f32,r:f32,
+                     core_c:u32,rim_c:u32,body_a:f32,glow_a:f32,spec_a:f32,skip_start:bool) {
+    let halo=if glow_a>0.5 {hi(2.2,r*1.05)} else {0.65f32}
+    let reach=r+halo
+    let x_min=lo(ax,bx)-reach-0.5
+    let x_max=hi(ax,bx)+reach+0.5
+    let y0=lo(ay,by)-reach-0.5
+    let y1=hi(ay,by)+reach+0.5
+    let gx0=if x_min<0.0 {0} else {x_min.floor().to_i32()}
+    let gx1=if x_max>=p.w.to_f32() {p.w-1} else {x_max.ceil().to_i32()}
+    let iy0=if y0<0.0 {0} else {y0.floor().to_i32()}
+    let iy1=if y1>=p.h.to_f32() {p.h-1} else {y1.ceil().to_i32()}
+    if gx0>gx1 || iy0>iy1 {return}
+    let vx=bx-ax;let vy=by-ay
+    let l2=hi(0.0001,vx*vx+vy*vy)
+    let inv_l2=1.0/l2
+    let use_slope=absf(vy)>0.75
+    let slope_x=if use_slope {vx/vy} else {0.0f32}
+    let dx_span=if use_slope {reach*l2.sqrt()/absf(vy)+1.5} else {0.0f32}
+    let reach2=reach*reach
+    let r_out=r+0.65
+    let inv_r=1.0/hi(0.6,r)
+    let inv_h=1.0/hi(0.5,halo)
+    let px=p.pixels.items.slice_mut(0,p.pixels.len())
+    let pw=p.w.to_u64()
+    for y in iy0..(iy1+1) {
+        let yf=y.to_f32()+0.5
+        let py=yf-ay
+        let ix0=gx0;let ix1=gx1
+        if use_slope {
+            let xc=ax+py*slope_x
+            let rx0=(xc-dx_span).floor().to_i32()
+            let rx1=(xc+dx_span).ceil().to_i32()
+            if rx0>ix0 {ix0=rx0}
+            if rx1<ix1 {ix1=rx1}
+            if ix0>ix1 {continue}
+        }
+        let row=y.to_u64()*pw
+        for x in ix0..(ix1+1) {
+            let xf=x.to_f32()+0.5
+            let dx=xf-ax
+            let proj=dx*vx+py*vy
+            if skip_start && proj<=0.0 {continue}
+            let u=sat(proj*inv_l2)
+            let rx=dx-vx*u
+            let ry=py-vy*u
+            let d2=rx*rx+ry*ry
+            if d2>=reach2 {continue}
+            let d=d2.sqrt()
+            if d>=r_out {
+                if glow_a>0.5 {
+                    let h=sat(1.0-(d-r)*inv_h)
+                    let ga=(h*h*glow_a).to_u32()
+                    if ga>1 {
+                        let idx=row+x.to_u64()
+                        px[idx]=mix4(px[idx],0xd6063b,ga)
+                    }
+                }
+                continue
+            }
+            let rn=sat(d*inv_r)
+            let aa=sat((r_out-d)*1.45)
+            // Translucent glass tube: deep ruby center, bright Fresnel arterial wall!
+            let wall=rn*rn
+            let col=mix4(core_c,rim_c,(sat(0.24+0.76*wall)*255.0).to_u32())
+            if spec_a>1.0 && r>=1.45 {
+                let side=(rx*(-0.52)+ry*(-0.85))*inv_r
+                let sp=sq(sat(1.0-absf(side-0.46)*3.6))*sat(1.15-rn*0.6)
+                if sp>0.03 {col=mix4(col,0xffcad6,(sp*spec_a).to_u32())}
+            }
+            let a=(aa*body_a).to_u32()
+            if a>1 {
+                let idx=row+x.to_u64()
+                px[idx]=mix4(px[idx],col,a)
+            }
+        }
+    }
+}
+
+// Fast 3D liquid-glass blood vessel along a cubic Bezier spline!
+// Inflates with oxygenated crimson flow + traveling corpuscles when active/hovered;
+// deflates to a quiet dark resting vein when off/at rest.
+priv fn vessel10(mut p:Pad4,a:V,b:V,c:V,d:V,r0:f32,r1:f32,active:bool,hot:bool,phase:f32,segs:u64) {
+    let prev=a
+    let inv=1.0/segs.to_f32()
+    let glow_a=if hot {50.0f32} else if active {30.0f32} else {0.0f32}
+    let body_a=if hot {252.0f32} else if active {248.0f32} else {112.0f32}
+    let core_lo=if hot {0xa40a34} else if active {0x760422} else {0x2b0813}
+    let core_hi=if hot {0xe61c52} else if active {0xbe0a3a} else {0x3f0d1e}
+    let rim_lo=if hot {0xff4878} else if active {0xe61448} else {0x661630}
+    let rim_hi=if hot {0xff86a6} else if active {0xff4270} else {0x801e3c}
+    let spec_a=if hot {215.0f32} else if active {172.0f32} else {0.0f32}
+    for j in 1u64..(segs+1) {
+        let t=j.to_f32()*inv
+        let s=1.0-t
+        let s2=s*s;let t2=t*t
+        let v=add(add(scale(a,s2*s),scale(b,3.0*t*s2)),add(scale(c,3.0*s*t2),scale(d,t2*t)))
+        let df=absf(t-phase)
+        let pulse=if active || hot {sat(1.0-lo(df,1.0-df)*4.8)} else {0.0f32}
+        let rad=mixf(r0,r1,t)*(if active || hot {1.0+0.08*(t*10.0-phase*TAU).sin()+0.22*pulse*pulse} else {0.66})
+        let pu=(pulse*230.0).to_u32()
+        let cc=mix4(core_lo,core_hi,pu)
+        let rc=mix4(rim_lo,rim_hi,pu)
+        vessel_seg10(mut p,prev.x,prev.y,v.x,v.y,rad,cc,rc,body_a,glow_a,spec_a,j>1)
+        prev=v
+    }
+    // Traveling glowing blood corpuscles streaming along active/hovered arteries!
+    if active || hot {
+        let n_cells=if segs>=14 {3u64} else {2u64}
+        for ci in 0u64..n_cells {
+            let ct=fract(phase+ci.to_f32()/n_cells.to_f32())
+            let cs=1.0-ct;let cs2=cs*cs;let ct2=ct*ct
+            let pt=add(add(scale(a,cs2*cs),scale(b,3.0*ct*cs2)),add(scale(c,3.0*cs*ct2),scale(d,ct2*ct)))
+            let cr=hi(1.4,mixf(r0,r1,ct)*0.62)
+            disc4(mut p,pt.x,pt.y,cr+1.3,0xff285e,148)
+            disc4(mut p,pt.x-0.35,pt.y-0.45,cr*0.56,0xffdae4,225)
+        }
+    }
+}
+
+// Organic glossy liquid-glass circular node valve (hubs & playhead).
+priv fn valve_node10(mut p:Pad4,cx:f32,cy:f32,r:f32,active:bool,hot:bool,beat:f32) {
+    let rr=r+(if active {0.8*beat} else {0.0})+(if hot {1.2} else {0.0})
+    if active || hot {
+        disc4(mut p,cx,cy,rr+5.5,0xdc083e,if hot {66} else {38+(beat*30.0).to_u32()})
+    }
+    let n=rr.ceil().to_i32()+1
+    let ci=cx.round().to_i32()
+    let cj=cy.round().to_i32()
+    let inv_r=1.0/hi(1.0,rr)
+    let core_c=if hot {0x8e0d32} else if active {0x660622} else {0x280814}
+    let rim_c=if hot {0xff5480} else if active {0xf2184e} else {0x7c1b36}
+    for dy in (-n)..(n+1) {
+        let y=cj+dy
+        if y<0 || y>=p.h {continue}
+        let v=dy.to_f32()*inv_r
+        for dx in (-n)..(n+1) {
+            let x=ci+dx
+            if x<0 || x>=p.w {continue}
+            let u=dx.to_f32()*inv_r
+            let d2=u*u+v*v
+            if d2>1.0 {continue}
+            let rim=sq(d2)
+            let edge=sat((1.0-d2)*3.6)
+            let spec=sq(sat(1.0-sq(u+0.34)*6.2-sq(v+0.36)*6.2))
+            let col=mix4(core_c,rim_c,(sat(0.20+0.80*rim)*255.0).to_u32())
+            if spec>0.01 {col=mix4(col,0xffdce4,(spec*225.0).to_u32())}
+            dot4(mut p,x,y,col,(edge*248.0).to_u32())
+        }
+    }
+}
+
+// Sculpted glossy liquid-glass Heart Play/Pause Organ!
+// Beats with realistic lub-dub systolic pulse, rich ruby translucency, twin wet
+// specular highlights, 16 swirling internal plasma corpuscles, and centered Play/Pause glyph.
+priv fn heart_organ10(mut p:Pad4,cx:f32,cy:f32,r:f32,playing:bool,hot:bool,beat:f32,anim_sec:f32) {
+    let rr=r+(if playing {2.6*beat} else {0.9*beat})+(if hot {2.0} else {0.0})
+    let n=(rr*1.52).ceil().to_i32()+2
+    let ci=cx.round().to_i32()
+    let cj=cy.round().to_i32()
+    let inv_r=1.0/hi(8.0,rr)
+    let pulse_boost=if hot {0.36f32} else if playing {0.26*beat} else {0.04*beat}
+    let deep_c=if hot {0x780928} else if playing {0x52051a} else {0x300714}
+    let mid_c=if hot {0xe8144a} else if playing {0xc60a38} else {0x7e0e2c}
+    let rim_c=if hot {0xff5c88} else if playing {0xff3466} else {0xbd1e48}
+    let px=p.pixels.items.slice_mut(0,p.pixels.len())
+    let pw=p.w.to_u64()
+    for dy in (-n)..(n+1) {
+        let y=cj+dy
+        if y<0 || y>=p.h {continue}
+        let vn=dy.to_f32()*inv_r
+        let ay= -vn+0.13
+        let row=y.to_u64()*pw
+        for dx in (-n)..(n+1) {
+            let x=ci+dx
+            if x<0 || x>=p.w {continue}
+            let un=dx.to_f32()*inv_r
+            let ax=absf(un)
+            let lift=0.56*ax.sqrt()
+            let q=ax*ax+sq(ay-lift)-0.78
+            if q>0.52 {continue}
+            let idx=row+x.to_u64()
+            if q>0.0 {
+                let h=sq(sat(1.0-q*(1.0/0.52)))
+                let ha=(h*(if playing || hot {104.0+46.0*beat} else {48.0+16.0*beat})).to_u32()
+                if ha>1 {px[idx]=mix4(px[idx],0xe2083e,ha)}
+                continue
+            }
+            let depth=sat(-q*(1.0/0.78))
+            let z=depth.sqrt()
+            let rim=sq(1.0-z)
+            let aa=sat(depth*11.0)
+            let sss=sat(0.46+0.44*vn-0.24*un)+0.22*sat(vn+0.1)
+            let c0=mix4(deep_c,mid_c,(sat(sss*0.64+rim*0.48+pulse_boost)*255.0).to_u32())
+            let col=mix4(c0,rim_c,(sat(rim*rim*0.92+pulse_boost*0.42)*255.0).to_u32())
+            let sp_l=sq(sat(1.0-sq(un+0.40)*9.5-sq(vn+0.30)*7.5))
+            let sp_r=sq(sat(1.0-sq(un-0.37)*14.0-sq(vn+0.27)*12.0))
+            let meniscus=sat(1.0-sq(un+0.22)*4.6-sq(vn+0.46)*32.0)*0.52
+            let spec=sat(sp_l*0.92+sp_r*0.44+meniscus)
+            if spec>0.01 {col=mix4(col,0xffe0e8,(spec*232.0).to_u32())}
+            px[idx]=mix4(px[idx],col,(aa*240.0).to_u32())
+        }
+    }
+    let swirl_spd=if playing {1.95f32} else {0.46f32}
+    for k in 0u64..16u64 {
+        let kf=k.to_f32()
+        let ang=kf*2.39996+anim_sec*swirl_spd*(0.65+0.35*(kf*1.7).sin())
+        let rad_f=(0.16+0.54*(kf/16.0))*rr*(0.92+0.08*beat)
+        let bx=cx+ang.cos()*rad_f*0.88
+        let by=cy-rr*0.04+ang.sin()*rad_f*0.76
+        let br=0.95+0.55*(kf*1.3).cos()
+        disc4(mut p,bx,by,br+0.5,if playing {0xff285e} else {0xc41c48},158)
+        disc4(mut p,bx-0.25,by-0.3,br*0.50,0xffccd8,205)
+    }
+    let glyph_c=if hot {0xffffff} else {0xfff2f5}
+    let gx=cx.round().to_i32()
+    let gy=(cy-1.0).round().to_i32()
+    if playing {
+        glass10(mut p,gx-8,gy-9,6,18,0x360412,135)
+        glass10(mut p,gx+2,gy-9,6,18,0x360412,135)
+        glass10(mut p,gx-7,gy-8,4,16,glyph_c,245)
+        glass10(mut p,gx+3,gy-8,4,16,glyph_c,245)
+    } else {
+        for dy in -9i32..10i32 {
+            let span=((9-absi(dy))*15)/10
+            if span>0 {
+                glass10(mut p,gx-5,gy+dy,span+2,1,0x360412,120)
+                glass10(mut p,gx-4,gy+dy,span,1,glyph_c,248)
+            }
+        }
+    }
+}
+
+priv fn absi(v:i32) -> i32 {if v<0 {-v} else {v}}
+
+// Tiny live scrolling ECG heartbeat waveform inside the floating telemetry bento pill!
+priv fn ecg_wave10(mut p:Pad4,x:i32,cy:i32,w:i32,phase:f32,col:u32) {
+    let prev_y=cy
+    for i in 0i32..w {
+        let u=fract(phase-i.to_f32()*0.032)
+        let v=0.22*fast_bell((u-0.16)/0.045)-0.25*fast_bell((u-0.29)/0.018)+
+              1.00*fast_bell((u-0.33)/0.018)-0.38*fast_bell((u-0.37)/0.018)+
+              0.30*fast_bell((u-0.56)/0.060)
+        let y=cy-(v*8.0).round().to_i32()
+        let a=(90+((i*160)/w)).to_u32()
+        let y0=if prev_y<y {prev_y} else {y}
+        let y1=if prev_y>y {prev_y} else {y}
+        for yy in y0..(y1+1) {
+            dot4(mut p,x+i,yy,col,a)
+        }
+        prev_y=y
+    }
+}
+
+// Floating rounded Bento Blood Pill for the headerless top navigation!
+// Dynamically fills with glowing translucent crimson blood + liquid surge pulse when
+// active, clicked, or hovered!
+priv fn bento_pill10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,label:str,
+                     on:bool,is_focus:bool,fill_lvl:f32,beat:f32) {
+    hot4(mut p,x,y,w,h,id)
+    let hover=p.hover==id
+    let fl=sat(fill_lvl+(if hover {0.55} else {0.0}))
+    let bg_rest=0x16060c
+    let bg_blood=if hover {0xb40e3c} else if is_focus {0x8e082e} else {0x760726}
+    let bg=mix4(bg_rest,bg_blood,(fl*255.0).to_u32())
+    let bd_rest=0x5c1a30
+    let bd_blood=if hover {0xff5c88} else if is_focus {0xf02458} else {0xd01846}
+    let bd=mix4(bd_rest,bd_blood,(fl*255.0).to_u32())
+    let bg_a=(194.0+42.0*fl).to_u32()
+    let glow_a=if fl>0.12 {((fl*(54.0+24.0*beat))).to_u32()} else {0u32}
+    bento_box10(mut p,x,y,w,h,13,bg,bg_a,bd,225,glow_a)
+    // Internal suspended glowing corpuscle glint inside blood-filled focus pills!
+    if fl>0.45 {
+        let cx=(x+14).to_f32()
+        let cy=(y+h/2).to_f32()
+        disc4(mut p,cx,cy,3.8,0xff285e,(fl*95.0).to_u32())
+        disc4(mut p,cx,cy,2.1,0xffb4c8,(fl*235.0).to_u32())
+        center4(mut p,x+w/2+4,y+h/2+4,2,0xfff6f8,label)
+    } else {
+        center4(mut p,x+w/2,y+h/2+4,2,if on || hover {0xfff5f7} else {0xd4bec4},label)
+    }
+}
+
+// Vascular interactive slider: arterial blood-vessel track with flowing plasma cell!
+priv fn slider10(mut p:Pad4,x:i32,y:i32,w:i32,id:u32,name:str,val:f32,lo_v:f32,hi_v:f32,phase:f32,active:bool) {
+    hot4(mut p,x,y,w,30,id)
+    let hot=p.hover==id
+    label4(mut p,x,y+11,1,if hot {PAPER4} else if active {0xecd8de} else {DIM4},name)
+    let s=""
+    std.text.push_f32(mut s,val,2)
+    right4(mut p,x+w,y+11,7,if hot {0xffa4b8} else {PAPER4},s)
+    let ty=y+20
+    let u=sat((val-lo_v)/(hi_v-lo_v))
+    let fill=(u*w.to_f32()).round().to_i32()
+    glass10(mut p,x,ty,w,4,0x2a0b16,232)
+    glass10(mut p,x,ty+1,w,2,0x421324,210)
+    if fill>2 {
+        let ac=if hot {0xff3c6e} else if active {0xdc1044} else {0x6c1932}
+        glass10(mut p,x,ty-1,fill,6,0x860628,112)
+        glass10(mut p,x,ty,fill,4,ac,248)
+        glass10(mut p,x,ty,fill,1,0xffaac0,145)
+        if active && fill>18 {
+            let flow_x=x.to_f32()+fract(phase*(0.45+0.95*u))*fill.to_f32()
+            disc4(mut p,flow_x,(ty+2).to_f32(),2.2,0xffc4d2,205)
+        }
+    }
+    let tx=(x+fill).to_f32()
+    let tyf=(ty+2).to_f32()
+    if hot {disc4(mut p,tx,tyf,7.4,0xff2458,88)}
+    disc4(mut p,tx,tyf,if hot {4.9} else {4.1},if active {0xff3a6c} else {0x803048},255)
+    disc4(mut p,tx-0.8,tyf-0.9,1.7,0xffebf0,242)
+}
+
+// Compact rounded action button inside dock/panel.
+priv fn chip10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,label:str,on:bool) {
+    hot4(mut p,x,y,w,h,id)
+    let hover=p.hover==id
+    let bg=if on {if hover {0xb0103a} else {0x7e0828}} else if hover {0x421626} else {0x220c14}
+    let border=if on {if hover {0xff4c78} else {0xce1846}} else if hover {0x8c2a46} else {0x4e182a}
+    bento_box10(mut p,x,y,w,h,8,bg,224,border,210,if on || hover {28} else {0})
+    center4(mut p,x+w/2,y+h/2+4,2,if on || hover {0xfff5f7} else {DIM4},label)
+}
+
+// Compact rounded studio/chapter node pill with glowing arterial indicator dot.
+priv fn node_chip10(mut p:Pad4,x:i32,y:i32,w:i32,h:i32,id:u32,label:str,on:bool) {
+    hot4(mut p,x,y,w,h,id)
+    let hover=p.hover==id
+    let bg=if on {if hover {0xa60e38} else {0x6e0824}} else if hover {0x3b1322} else {0x1c0810}
+    let bd=if on {if hover {0xff4c78} else {0xc41644}} else if hover {0x802640} else {0x441424}
+    bento_box10(mut p,x,y,w,h,9,bg,226,bd,210,if on || hover {32} else {0})
+    let dx=(x+11).to_f32();let dy=(y+h/2).to_f32()
+    if on {
+        disc4(mut p,dx,dy,4.4,0xff265c,102)
+        disc4(mut p,dx,dy,2.5,0xff7496,255)
+    } else {
+        disc4(mut p,dx,dy,2.1,0x5a2034,205)
+    }
+    label4(mut p,x+20,y+h/2+4,1,if on || hover {0xfff4f7} else {DIM4},label)
+}
+
+fn fmt_clock10(sec:f32) -> str {
+    let total=hi(0.0,sec)
+    let whole=total.floor().to_u64()
+    let tenths=((total-whole.to_f32())*10.0).floor().to_u64()
+    let s=""
+    if whole<10 {std.text.push(mut s,"0")}
+    std.text.push_u64(mut s,whole)
+    std.text.push(mut s,".")
+    std.text.push_u64(mut s,tenths)
+    std.text.push(mut s,"s")
+    s
+}
+
+priv fn top_pill_idx10(id:u32) -> i32 {
+    if id>=10 && id<=14 {(id-10).to_i32()} else {1}
+}
+
+fn draw_flight_hud10(mut p:Pad4,ui:FlightUi10,prefs:Settings9,time_sec:f32) {
+    p.tools.clear()
+    p.hover=ui.hover
+    if ui.fullscreen {return}
+    let w=p.w
+    let h=p.h
+    let anim=if ui.anim_sec>0.0 {ui.anim_sec} else {time_sec}
+    // Realistic lub-dub systolic cardiac rhythm!
+    let bpm_hz=if ui.playing {1.30f32} else {0.42f32}
+    let bp=fract(anim*bpm_hz)
+    let beat=fast_bell((bp-0.12)/0.055)+0.62*fast_bell((bp-0.27)/0.065)
+    let flow=fract(anim*(if ui.playing {0.58} else {0.14}))
+
+    // Click-triggered arterial surge across the whole circulatory system!
+    let since_click=anim-ui.click_sec
+    let surging=since_click>=0.0 && since_click<0.60
+    let surge_u=if surging {ease(0.0,1.0,sat(since_click/0.55))} else {1.0f32}
+    let surge_boost=if surging {fast_bell((since_click-0.22)/0.24)} else {0.0f32}
+
+    let bh=92
+    let by=h-bh-10
+    let tx=122
+    let tw=w-150
+    let ty=by+64
+    let tyf=(ty+2).to_f32()
+    let u=sat(time_sec/FLIGHT10_DURATION)
+    let px_pos=(u*tw.to_f32()).round().to_i32()
+    let pw=252
+    let px=w-pw-14
+    let py=62
+    let ph=by-py-10
+    if ph>488 {ph=488}
+    let spine_x=(px+pw-20).to_f32()
+    let hub1_y=(py+24).to_f32()
+    let hub2_y=(py+222).to_f32()
+
+    // =========================================================================
+    // 1. HEADERLESS FLOATING ROUNDED BENTO BLOOD PILLS + CIRCULATORY TOP ARTERY
+    // =========================================================================
+    let nav_y=14
+    let nav_h=30
+    let nav_cy=(nav_y+nav_h/2).to_f32()
+
+    // Floating Top-Left Brand Bento Pill (NO full-width header background!)
+    let brand_w=if w>=1024 {218} else {196}
+    bento_box10(mut p,14,nav_y,brand_w,nav_h,14,0x14060b,200,0x7c1c38,220,26+(beat*20.0).to_u32())
+    drop6(mut p,27,nav_y+4)
+    label4(mut p,46,nav_y+21,4,PAPER4,"Plasma")
+    label4(mut p,126,nav_y+20,7,0xff3466,"1.0")
+    glass10(mut p,159,nav_y+7,1,16,0x641a32,210)
+    label4(mut p,170,nav_y+21,2,PAPER4,"Flight")
+
+    // Compute positions of the 5 Floating Action Bento Pills (ids 10..14) from right edge
+    let pill_ws:[i32;5]=[72,78,72,70,70]
+    let pill_xs:[i32;5]=[0;5]
+    let rx=w-16
+    for rev in 0u64..5 {
+        let idx=4-rev
+        rx-=pill_ws[idx]
+        pill_xs[idx]=rx
+        rx-=11
+    }
+    let ms_s=""
+    std.text.push_f32(mut ms_s,ui.frame_ms,1)
+    let fps_n=ui.fps
+    let badge=if fps_n>0 {"$fps_n FPS  ${ms_s}ms"} else {"${ms_s}ms"}
+    let ecg_w=text_width4(p,7,badge)+58
+    let ecg_x=rx-ecg_w-3
+
+    // Determine which floating pill blood is flowing to (hover previews immediately, click locks!)
+    let focus_id=if ui.hover>=10 && ui.hover<=14 {ui.hover} else {ui.click_id}
+    let focus_idx=top_pill_idx10(focus_id)
+    let focus_cx=(pill_xs[focus_idx.to_u64()]+pill_ws[focus_idx.to_u64()]/2).to_f32()
+    let prev_idx=top_pill_idx10(ui.prev_click_id)
+    let prev_cx=(pill_xs[prev_idx.to_u64()]+pill_ws[prev_idx.to_u64()]/2).to_f32()
+    let bolus_x=if surging {mixf(prev_cx,focus_cx,surge_u)} else {focus_cx}
+
+    // Living Circulatory Top Artery threading THROUGH all floating bento pills!
+    // Connects: ECG Pill <-> Auto <-> Nodes <-> Clean <-> Save <-> Snap -> curves down right edge into Spine!
+    let ecg_r=(ecg_x+ecg_w).to_f32()
+    // 1a. Calm resting vein across the whole floating nav span (ECG -> Snap right rim)
+    vessel10(mut p,vec(ecg_r-4.0,nav_cy,0.0),vec(ecg_r+80.0,nav_cy+1.0,0.0),vec(spine_x-60.0,nav_cy-1.0,0.0),
+             vec(spine_x,nav_cy,0.0),2.1,2.3,false,false,flow,10)
+    // 1b. INFLATED ACTIVE ARTERY pumping oxygenated blood from Right-Side Circulatory Trunk -> Highlighted Pill!
+    // Flows leftward from right-corner elbow into whichever floating pill is focused/clicked!
+    let feed_segs=if absf(spine_x-focus_cx)>220.0 {10u64} else {7u64}
+    vessel10(mut p,vec(spine_x,nav_cy,0.0),vec(mixf(spine_x,focus_cx,0.35),nav_cy+1.2,0.0),
+             vec(mixf(spine_x,focus_cx,0.70),nav_cy-1.2,0.0),vec(focus_cx,nav_cy,0.0),
+             3.6,3.2,true,surging || (ui.hover>=10 && ui.hover<=14),fract(flow+surge_boost*0.3),feed_segs)
+    // 1c. Traveling pressurized blood bolus visibly rushing between previous -> newly clicked pill!
+    if surging {
+        disc4(mut p,bolus_x,nav_cy,7.5,0xff245c,125)
+        disc4(mut p,bolus_x,nav_cy,4.2,0xff648c,245)
+        disc4(mut p,bolus_x-0.8,nav_cy-0.9,1.8,0xffe4ec,240)
+    }
+    // 1d. Top-Right Circulatory Elbow: curves gracefully from right end of Floating Nav down into Right-Side Spine!
+    if ui.panel && h>=560 {
+        vessel10(mut p,vec(spine_x,nav_cy,0.0),vec(spine_x+10.0,nav_cy+12.0,0.0),vec(spine_x+6.0,hub1_y-14.0,0.0),
+                 vec(spine_x,hub1_y,0.0),3.5,3.8,true,surging || ui.hover==11,fract(flow+0.08),8)
+    }
+
+    // Draw the Floating Live ECG Telemetry Bento Pill
+    bento_box10(mut p,ecg_x,nav_y,ecg_w,nav_h,14,0x16060c,206,0x6e1b34,218,18+(beat*16.0).to_u32())
+    let ecg_c=if ui.frame_ms<=16.67 {0x44e08a} else {0xff2c60}
+    ecg_wave10(mut p,ecg_x+10,nav_y+nav_h/2,32,bp,ecg_c)
+    right4(mut p,ecg_x+ecg_w-12,nav_y+20,7,PAPER4,badge)
+
+    // Draw the 5 Floating Rounded Bento Blood Pills on top of the connecting artery!
+    let p_labels:[str;5]=[if ui.full_mesh {"Full"} else {"Auto"},"Nodes","Clean",if ui.modified {"Save *"} else {"Save"},"Snap"]
+    let p_ons:[bool;5]=[ui.full_mesh,ui.panel,false,ui.modified,false]
+    for pi in 0u64..5 {
+        let pid=10+pi.to_u32()
+        let is_foc=pid==focus_id
+        let is_on=p_ons[pi]
+        let fill_lvl=if is_foc {if surging {0.25+0.75*surge_u} else {1.0}}
+                     else if is_on {0.58} else {0.0f32}
+        bento_pill10(mut p,pill_xs[pi],nav_y,pill_ws[pi],nav_h,pid,p_labels[pi],is_on,is_foc,fill_lvl,beat)
+    }
+
+    // =========================================================================
+    // 2. RIGHT-SIDE LIVING VASCULAR STUDIO NODE TREE (Vein Spine on the RIGHT!)
+    // =========================================================================
+    if ui.panel && h>=560 {
+        hot4(mut p,px,py,pw,ph,999)
+        bento_box10(mut p,px,py,pw,ph,14,0x12050a,208,0x7e1e3a,190,14)
+        let ix=px+12
+        let iw=pw-48
+        let cap_x=(ix+iw+2).to_f32()
+        let bottom_y=(py+ph).to_f32()
+        let cloth_active=prefs.cloth || prefs.tie
+        let fx_active=prefs.fx || ui.clouds || prefs.shutter>0.0 || prefs.bloom>0.0
+
+        // BOTTOM RETURN VESSEL: drops cleanly along the far-right edge into the Timeline Dock intake valve!
+        vessel10(mut p,vec(spine_x,hub2_y+190.0,0.0),vec(spine_x,bottom_y+1.0,0.0),vec(spine_x,(by-2).to_f32(),0.0),
+                 vec(spine_x,(by+2).to_f32(),0.0),2.6,2.2,ui.playing,surging,fract(flow+0.72),6)
+
+        // Primary vertical arterial spine on the RIGHT SIDE connecting Hub 1 -> Hub 2 -> Panel Footer
+        vessel10(mut p,vec(spine_x,hub1_y,0.0),vec(spine_x+5.0,hub1_y+64.0,0.0),vec(spine_x-4.0,hub2_y-64.0,0.0),
+                 vec(spine_x,hub2_y,0.0),3.8,3.4,cloth_active,surging,fract(flow+0.15),10)
+        vessel10(mut p,vec(spine_x,hub2_y,0.0),vec(spine_x+4.0,hub2_y+65.0,0.0),vec(spine_x-3.0,hub2_y+135.0,0.0),
+                 vec(spine_x,hub2_y+190.0,0.0),3.4,2.6,fx_active,surging,fract(flow+0.48),10)
+
+        // --- HUB 1: CLOTH PHYSICS ---
+        let cy=py+28
+        label4(mut p,ix,cy,2,PAPER4,"Cloth Physics")
+        let tri_k=ui.tris/1000
+        right4(mut p,ix+iw,cy,7,0xff4876,"${tri_k}k tris")
+        cy+=12
+        let y_row1=(cy+13).to_f32()
+        vessel10(mut p,vec(spine_x,hub1_y+6.0,0.0),vec(spine_x,y_row1,0.0),vec(spine_x-8.0,y_row1,0.0),
+                 vec(cap_x,y_row1,0.0),2.4,1.7,prefs.cloth || prefs.tie,ui.hover==20 || ui.hover==21,fract(flow+0.10),8)
+        node_chip10(mut p,ix,cy,98,26,20,"Cloth C",prefs.cloth)
+        node_chip10(mut p,ix+104,cy,100,26,21,"Tie T",prefs.tie)
+        cy+=34
+        let y_wind=(cy+22).to_f32()
+        vessel10(mut p,vec(spine_x,y_row1,0.0),vec(spine_x,y_wind,0.0),vec(spine_x-8.0,y_wind,0.0),
+                 vec(cap_x,y_wind,0.0),2.0,1.5,prefs.cloth && prefs.wind>0.01,ui.hover==30,fract(flow*(0.5+prefs.wind)),8)
+        slider10(mut p,ix,cy,iw,30,"Wind",prefs.wind,0.0,2.0,flow,prefs.cloth)
+        cy+=36
+        let y_stiff=(cy+22).to_f32()
+        vessel10(mut p,vec(spine_x,y_wind,0.0),vec(spine_x,y_stiff,0.0),vec(spine_x-8.0,y_stiff,0.0),
+                 vec(cap_x,y_stiff,0.0),1.9,1.4,prefs.cloth,ui.hover==31,fract(flow+0.33),8)
+        slider10(mut p,ix,cy,iw,31,"Stiffness",prefs.stiffness,0.25,3.0,fract(flow+0.33),prefs.cloth)
+        cy+=38
+        let y_dye=(cy+8).to_f32()
+        vessel10(mut p,vec(spine_x,y_stiff,0.0),vec(spine_x,y_dye,0.0),vec(spine_x-8.0,y_dye,0.0),
+                 vec(cap_x,y_dye,0.0),1.7,1.3,prefs.cloth,ui.hover>=60 && ui.hover<66,fract(flow+0.55),7)
+        label4(mut p,ix,cy+11,1,DIM4,"Silk Dye")
+        glass10(mut p,ix+70,cy+7,132,2,0x481224,180)
+        for s in 0u32..6u32 {
+            let sx=ix+66+s.to_i32()*23
+            hot4(mut p,sx-4,cy-3,22,22,60+s)
+            let scx=(sx+7).to_f32();let scy=(cy+8).to_f32()
+            let dc=flight_dye_swatch10(s)
+            if ui.dye_idx==s {disc4(mut p,scx,scy,9.6,0xff4270,225);disc4(mut p,scx,scy,8.1,PAPER4,255)}
+            else if ui.hover==60+s {disc4(mut p,scx,scy,8.7,0xff829e,185)}
+            disc4(mut p,scx,scy,6.7,dc,255)
+            disc4(mut p,scx-1.8,scy-2.0,1.9,0xffffff,165)
+        }
+        // Hub 1 glowing organ valve (drawn on top of branching stems!)
+        valve_node10(mut p,spine_x,hub1_y,9.5,cloth_active,surging,beat)
+
+        // --- HUB 2: EFFECTS & FILM ---
+        cy=py+226
+        label4(mut p,ix,cy,2,PAPER4,"Effects & Film")
+        let ops_n=ui.fx_ops
+        right4(mut p,ix+iw,cy,7,0xd8aab6,"$ops_n fx")
+        cy+=12
+        let y_fx1=(cy+13).to_f32()
+        vessel10(mut p,vec(spine_x,hub2_y+6.0,0.0),vec(spine_x,y_fx1,0.0),vec(spine_x-8.0,y_fx1,0.0),
+                 vec(cap_x,y_fx1,0.0),2.4,1.7,prefs.fx || ui.clouds,ui.hover==22 || ui.hover==23,fract(flow+0.25),8)
+        node_chip10(mut p,ix,cy,98,26,22,"Optics F",prefs.fx)
+        node_chip10(mut p,ix+104,cy,100,26,23,"Clouds V",ui.clouds)
+        cy+=31
+        let y_fx2=(cy+13).to_f32()
+        vessel10(mut p,vec(spine_x,y_fx1,0.0),vec(spine_x,y_fx2,0.0),vec(spine_x-8.0,y_fx2,0.0),
+                 vec(cap_x,y_fx2,0.0),2.2,1.6,prefs.shutter>0.0 || prefs.bloom>0.0,ui.hover==24 || ui.hover==25,fract(flow+0.50),8)
+        node_chip10(mut p,ix,cy,98,26,24,"Shutter M",prefs.shutter>0.0)
+        node_chip10(mut p,ix+104,cy,100,26,25,"Bloom B",prefs.bloom>0.0)
+        cy+=34
+        let y_exp=(cy+22).to_f32()
+        vessel10(mut p,vec(spine_x,y_fx2,0.0),vec(spine_x,y_exp,0.0),vec(spine_x-8.0,y_exp,0.0),
+                 vec(cap_x,y_exp,0.0),1.9,1.4,true,ui.hover==32,fract(flow+0.68),8)
+        slider10(mut p,ix,cy,iw,32,"Exposure",prefs.exposure,0.25,2.0,fract(flow+0.68),true)
+        cy+=35
+        let y_sh=(cy+22).to_f32()
+        vessel10(mut p,vec(spine_x,y_exp,0.0),vec(spine_x,y_sh,0.0),vec(spine_x-8.0,y_sh,0.0),
+                 vec(cap_x,y_sh,0.0),1.8,1.4,prefs.shutter>0.0,ui.hover==33,fract(flow+0.82),8)
+        slider10(mut p,ix,cy,iw,33,"Shutter",prefs.shutter,0.0,1.0,fract(flow+0.82),prefs.shutter>0.0)
+        cy+=35
+        let y_bl=(cy+22).to_f32()
+        vessel10(mut p,vec(spine_x,y_sh,0.0),vec(spine_x,y_bl,0.0),vec(spine_x-8.0,y_bl,0.0),
+                 vec(cap_x,y_bl,0.0),1.8,1.4,prefs.bloom>0.0,ui.hover==34,fract(flow+0.94),8)
+        slider10(mut p,ix,cy,iw,34,"Bloom",prefs.bloom,0.0,2.0,fract(flow+0.94),prefs.bloom>0.0)
+        cy+=37
+        if cy+36<=py+ph {
+            chip10(mut p,ix,cy,iw,24,15,"Reset Camera  R",false)
+        }
+        // Hub 2 glowing organ valve
+        valve_node10(mut p,spine_x,hub2_y,9.5,fx_active,surging,beat)
+
+        let fy=py+ph-10
+        if time_sec<9.0 && prefs.cloth {
+            let rms_cm=""
+            std.text.push_f32(mut rms_cm,ui.cloth_rms*100.0,1)
+            let ct=ui.cloth_contacts
+            label4(mut p,ix,fy,0,BLUSH6,"XPBD 120Hz  ${rms_cm}cm  $ct hits")
+        } else {
+            label4(mut p,ix,fy,0,FAINT4,"Drag: pan  Wheel: zoom  H: clean")
+        }
+    }
+
+    // =========================================================================
+    // 3. BOTTOM LIVING VASCULAR TIMELINE, 7 CHAPTER VESSEL NODES & HEART ORGAN
+    // =========================================================================
+    hot4(mut p,12,by,w-24,bh,999)
+    bento_box10(mut p,12,by,w-24,bh,15,0x110509,210,0x7e1e3a,190,14)
+
+    // Hero Heart Play/Pause Organ on bottom-left (upper twin lobes break above the dock rim!)
+    let hx=60.0f32
+    let hy=(by+38).to_f32()
+    hot4(mut p,20,by-6,80,86,1)
+
+    // Left delicate anchoring vein curving gently into left dock rim + coronary branch to < > valves
+    vessel10(mut p,vec(hx-22.0,hy+6.0,0.0),vec(28.0,(by+48).to_f32(),0.0),vec(18.0,(by+54).to_f32(),0.0),vec(14.0,(by+62).to_f32(),0.0),
+             2.4,1.1,ui.playing,false,fract(flow+0.5),6)
+    let step_y=(by+25).to_f32()
+    vessel10(mut p,vec(hx+22.0,hy-4.0,0.0),vec(hx+36.0,step_y,0.0),vec(108.0,step_y,0.0),vec(120.0,step_y,0.0),
+             3.0,1.7,ui.playing,ui.hover==2 || ui.hover==3,flow,6)
+    chip10(mut p,120,by+12,26,26,2,"<",false)
+    chip10(mut p,150,by+12,26,26,3,">",false)
+    let tc=fmt_clock10(time_sec)
+    let fr=(time_sec*24.0).floor().to_u64()
+    label4(mut p,186,by+29,7,PAPER4,"$tc / 33.5s")
+    label4(mut p,290,by+29,0,DIM4,"f$fr  60Hz")
+
+    // Main Timeline Artery: Heart flared aortic root -> Playhead -> End
+    let play_x=(tx+px_pos).to_f32()
+    hot4(mut p,tx-4,ty-10,tw+8,24,50)
+    glass10(mut p,tx,ty,tw,5,0x2a0a15,232)
+    glass10(mut p,tx,ty+1,tw,3,0x441024,210)
+    vessel10(mut p,vec(hx+18.0,hy+14.0,0.0),vec(hx+38.0,hy+26.0,0.0),vec((tx-16).to_f32(),tyf,0.0),vec(tx.to_f32(),tyf,0.0),
+             5.4,3.7,true,ui.hover==1 || ui.hover==50 || surging,flow,8)
+    if px_pos>4 {
+        let mid_x=tx.to_f32()+px_pos.to_f32()*0.5
+        let segs_main=if px_pos>480 {10u64} else if px_pos>180 {8u64} else {6u64}
+        vessel10(mut p,vec(tx.to_f32(),tyf,0.0),vec(mid_x-18.0,tyf-1.0,0.0),vec(mid_x+18.0,tyf+1.0,0.0),vec(play_x,tyf,0.0),
+                 3.6,3.2,true,ui.hover==50,flow,segs_main)
+    }
+    // Dock intake valve on the FAR RIGHT rim where the right-side studio spine meets the Timeline Dock!
+    if ui.panel && h>=560 {
+        valve_node10(mut p,spine_x,(by+1).to_f32(),4.8,ui.playing,surging,beat)
+    }
+
+    // 7 Chapter Vessel Nodes: quiet resting capillaries for inactive acts,
+    // bold glowing liquid-glass artery sweeping up into the active/hovered act!
+    let names:[str;7]=["1 Silk","2 Charge","3 Launch","4 Board","5 Chase","6 Portrait","7 Finale"]
+    let ch_y=by+12
+    let ch_h=26
+    let cx=w-24
+    let node_xs:[i32;7]=[0;7]
+    let node_ws:[i32;7]=[0;7]
+    for rev in 0u64..7 {
+        let idx=6-rev
+        let cw=if idx==5 {78} else if idx==1 || idx==2 {76} else {66}
+        if cx-cw<372 {break}
+        cx-=cw
+        node_xs[idx]=cx
+        node_ws[idx]=cw
+        cx-=8
+    }
+    for idx in 0u64..7 {
+        let nx=node_xs[idx]
+        let nw=node_ws[idx]
+        if nw==0 {continue}
+        let ct=flight_chapter_time10(idx)
+        let cu=sat(ct/FLIGHT10_DURATION)
+        let anchor_x=tx.to_f32()+cu*tw.to_f32()
+        let next_t=if idx+1<7 {flight_chapter_time10(idx+1)} else {FLIGHT10_DURATION+1.0}
+        let is_cur=time_sec>=ct-0.55 && time_sec<next_t-0.55
+        let visited=time_sec>=ct-0.55
+        let hot=ui.hover==40+idx.to_u32()
+        if !is_cur && !hot {
+            let target_x=(nx+11).to_f32()
+            let target_y=(ch_y+ch_h).to_f32()
+            vessel10(mut p,vec(anchor_x,tyf,0.0),vec(anchor_x,tyf-10.0,0.0),vec(target_x,target_y+12.0,0.0),vec(target_x,target_y,0.0),
+                     1.6,1.1,false,false,flow,6)
+            disc4(mut p,anchor_x,tyf,3.0,if visited {0xc61242} else {0x5c182e},240)
+        }
+    }
+    for idx in 0u64..7 {
+        let nx=node_xs[idx]
+        let nw=node_ws[idx]
+        if nw==0 {continue}
+        let ct=flight_chapter_time10(idx)
+        let cu=sat(ct/FLIGHT10_DURATION)
+        let anchor_x=tx.to_f32()+cu*tw.to_f32()
+        let next_t=if idx+1<7 {flight_chapter_time10(idx+1)} else {FLIGHT10_DURATION+1.0}
+        let is_cur=time_sec>=ct-0.55 && time_sec<next_t-0.55
+        let hot=ui.hover==40+idx.to_u32()
+        if is_cur || hot {
+            let target_x=(nx+11).to_f32()
+            let target_y=(ch_y+ch_h).to_f32()
+            vessel10(mut p,vec(anchor_x,tyf,0.0),vec(anchor_x,tyf-16.0,0.0),vec(target_x,target_y+16.0,0.0),vec(target_x,target_y,0.0),
+                     3.2,2.2,true,true,fract(flow+idx.to_f32()*0.13),9)
+            disc4(mut p,anchor_x,tyf,4.5,0xff3466,255)
+            disc4(mut p,anchor_x-0.7,tyf-0.8,1.5,0xffd8e2,230)
+        }
+        node_chip10(mut p,nx,ch_y,nw,ch_h,40+idx.to_u32(),names[idx],is_cur)
+    }
+
+    // Beating Playhead glowing valve orb on top of the Timeline Artery
+    valve_node10(mut p,play_x,tyf,6.8,true,ui.hover==50,beat)
+
+    // Draw the sculpted living Heart Play/Pause Organ proudly on top of its aortic roots!
+    heart_organ10(mut p,hx,hy,31.5,ui.playing,ui.hover==1 || surging,beat,anim)
+
+    // Floating rounded toast notification banner
+    if ui.notice!="" {
+        let nw=text_width4(p,2,ui.notice)+36
+        bento_box10(mut p,(w-nw)/2,58,nw,30,14,0x340a1a,234,0xd8184a,220,38)
+        center4(mut p,w/2,77,2,PAPER4,ui.notice)
+    }
+}
+
+fn format_pflight10(p:Settings9) -> str {
+    let s="PLASMAFLIGHT 1\n"
+    let cf=flag4(p.cloth);let tf=flag4(p.tie)
+    std.text.push(mut s,"cloth $cf ")
+    std.text.push_f32(mut s,p.wind,2);std.text.push(mut s," ")
+    std.text.push_f32(mut s,p.stiffness,2);std.text.push(mut s," $tf\n")
+    let ff=flag4(p.fx)
+    std.text.push(mut s,"film ")
+    std.text.push_f32(mut s,p.exposure,2);std.text.push(mut s," ")
+    std.text.push_f32(mut s,p.shutter,2);std.text.push(mut s," $ff ")
+    std.text.push_f32(mut s,p.bloom,2);std.text.push(mut s,"\n")
+    std.text.push(mut s,"silk ")
+    std.text.push_f32(mut s,p.dye.x,2);std.text.push(mut s," ")
+    std.text.push_f32(mut s,p.dye.y,2);std.text.push(mut s," ")
+    std.text.push_f32(mut s,p.dye.z,2);std.text.push(mut s,"\n")
+    std.text.push(mut s,"camera ")
+    std.text.push_f32(mut s,p.pan.x,3);std.text.push(mut s," ")
+    std.text.push_f32(mut s,p.pan.y,3);std.text.push(mut s," ")
+    std.text.push_f32(mut s,p.pan.z,3);std.text.push(mut s,"\n")
+    s
+}

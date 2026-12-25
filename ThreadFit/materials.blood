@@ -1,0 +1,163 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// ThreadFit 9 Physical Fabrics (exact match to threadfit_materials/materials.json)
+// + Wind-1 Aerodynamic Presets (exact match to threadfit_materials/wind.json)
+// =============================================================================
+
+const FABRIC_COUNT: u64 = 9
+
+struct FabricMat {
+    id: u64 = 2,
+    gsm: f32 = 115.0,
+    rho: f32 = 0.115,
+    air: f32 = 0.29,
+    tangent: f32 = 0.05,
+    return_k: f32 = 16.0,
+    damping: f32 = 5.8,
+    friction: f32 = 0.16,
+    preload: f32 = 1.0,
+    free_gap_mm: f32 = 5.0,
+    warp: f32 = 0.0225,
+    weft: f32 = 0.039,
+    shear: f32 = 0.12,
+    bend: f32 = 0.182,
+    // Physically-based textile appearance parameters
+    color_r: f32 = 0.859,
+    color_g: f32 = 0.808,
+    color_b: f32 = 0.729,
+    roughness: f32 = 0.86,
+    sheen: f32 = 0.22,
+    opacity: f32 = 1.0,
+    weave_scale: f32 = 36.0,
+    weave_kind: u32 = 0 // 0=plain, 1=sheer, 2=satin, 3=twill, 4=wool, 5=quilt
+}
+
+fn fabric_name(id: u64) -> str {
+    if id == 0 { "gauze" }
+    else if id == 1 { "silk" }
+    else if id == 2 { "cotton" }
+    else if id == 3 { "linen" }
+    else if id == 4 { "denim" }
+    else if id == 5 { "winter" }
+    else if id == 6 { "sheet" }
+    else if id == 7 { "quilt" }
+    else { "comforter" }
+}
+
+fn fabric_id_by_name(name: str) -> u64 {
+    if name == "gauze" || name == "0" { 0 }
+    else if name == "silk" || name == "1" { 1 }
+    else if name == "cotton" || name == "2" { 2 }
+    else if name == "linen" || name == "3" { 3 }
+    else if name == "denim" || name == "4" { 4 }
+    else if name == "winter" || name == "5" { 5 }
+    else if name == "sheet" || name == "6" { 6 }
+    else if name == "quilt" || name == "7" { 7 }
+    else if name == "comforter" || name == "8" { 8 }
+    else { 2 }
+}
+
+// Exact values from ThreadFit/threadfit_materials/materials.json
+fn fabric_by_id(id: u64) -> FabricMat {
+    if id == 0 {
+        // gauze: translucent chiffon/voile, 18 gsm
+        FabricMat {
+            id: 0, gsm: 18.0, rho: 0.018, air: 0.23, tangent: 0.036,
+            return_k: 4.5, damping: 8.8, friction: 0.12, preload: 0.2, free_gap_mm: 4.0,
+            warp: 0.015, weft: 0.025, shear: 0.072, bend: 0.14,
+            color_r: 0.945, color_g: 0.922, color_b: 0.894,
+            roughness: 0.72, sheen: 0.34, opacity: 0.56, weave_scale: 64.0, weave_kind: 1
+        }
+    } else if id == 1 {
+        // silk: mulberry satin silk, 65 gsm
+        FabricMat {
+            id: 1, gsm: 65.0, rho: 0.065, air: 0.33, tangent: 0.038,
+            return_k: 12.0, damping: 5.0, friction: 0.11, preload: 0.65, free_gap_mm: 4.5,
+            warp: 0.017, weft: 0.029, shear: 0.105, bend: 0.28,
+            color_r: 0.847, color_g: 0.718, color_b: 0.678,
+            roughness: 0.34, sheen: 0.88, opacity: 1.0, weave_scale: 80.0, weave_kind: 2
+        }
+    } else if id == 2 {
+        // cotton: plain weave cotton, 115 gsm
+        FabricMat {
+            id: 2, gsm: 115.0, rho: 0.115, air: 0.29, tangent: 0.05,
+            return_k: 16.0, damping: 5.8, friction: 0.16, preload: 1.0, free_gap_mm: 5.0,
+            warp: 0.0225, weft: 0.039, shear: 0.12, bend: 0.182,
+            color_r: 0.859, color_g: 0.808, color_b: 0.729,
+            roughness: 0.86, sheen: 0.22, opacity: 1.0, weave_scale: 44.0, weave_kind: 0
+        }
+    } else if id == 3 {
+        // linen: crisp flax linen, 155 gsm
+        FabricMat {
+            id: 3, gsm: 155.0, rho: 0.155, air: 0.26, tangent: 0.06,
+            return_k: 21.0, damping: 6.2, friction: 0.2, preload: 1.35, free_gap_mm: 5.5,
+            warp: 0.019, weft: 0.033, shear: 0.088, bend: 0.115,
+            color_r: 0.788, color_g: 0.722, color_b: 0.620,
+            roughness: 0.90, sheen: 0.18, opacity: 1.0, weave_scale: 30.0, weave_kind: 0
+        }
+    } else if id == 4 {
+        // denim: heavy indigo twill denim, 340 gsm
+        FabricMat {
+            id: 4, gsm: 340.0, rho: 0.34, air: 0.24, tangent: 0.072,
+            return_k: 34.0, damping: 7.4, friction: 0.29, preload: 2.3, free_gap_mm: 6.5,
+            warp: 0.014, weft: 0.024, shear: 0.06, bend: 0.052,
+            color_r: 0.235, color_g: 0.353, color_b: 0.490,
+            roughness: 0.92, sheen: 0.16, opacity: 1.0, weave_scale: 42.0, weave_kind: 3
+        }
+    } else if id == 5 {
+        // winter: heavy felted wool coat, 510 gsm
+        FabricMat {
+            id: 5, gsm: 510.0, rho: 0.51, air: 0.22, tangent: 0.085,
+            return_k: 45.0, damping: 8.6, friction: 0.35, preload: 3.1, free_gap_mm: 8.0,
+            warp: 0.011, weft: 0.019, shear: 0.045, bend: 0.032,
+            color_r: 0.333, color_g: 0.306, color_b: 0.290,
+            roughness: 0.95, sheen: 0.38, opacity: 1.0, weave_scale: 24.0, weave_kind: 4
+        }
+    } else if id == 6 {
+        // sheet: sateen bedsheet, 125 gsm
+        FabricMat {
+            id: 6, gsm: 125.0, rho: 0.125, air: 0.31, tangent: 0.046,
+            return_k: 13.0, damping: 5.5, friction: 0.15, preload: 0.8, free_gap_mm: 5.0,
+            warp: 0.022, weft: 0.038, shear: 0.125, bend: 0.195,
+            color_r: 0.933, color_g: 0.914, color_b: 0.878,
+            roughness: 0.74, sheen: 0.30, opacity: 1.0, weave_scale: 52.0, weave_kind: 2
+        }
+    } else if id == 7 {
+        // quilt: stitched bed quilt, 280 gsm
+        FabricMat {
+            id: 7, gsm: 280.0, rho: 0.28, air: 0.25, tangent: 0.068,
+            return_k: 26.0, damping: 7.8, friction: 0.26, preload: 1.7, free_gap_mm: 7.5,
+            warp: 0.016, weft: 0.028, shear: 0.072, bend: 0.064,
+            color_r: 0.816, color_g: 0.773, color_b: 0.710,
+            roughness: 0.88, sheen: 0.28, opacity: 1.0, weave_scale: 12.0, weave_kind: 5
+        }
+    } else {
+        // comforter: thick quilted winter duvet, 460 gsm
+        FabricMat {
+            id: 8, gsm: 460.0, rho: 0.46, air: 0.21, tangent: 0.088,
+            return_k: 39.0, damping: 9.4, friction: 0.34, preload: 2.6, free_gap_mm: 9.5,
+            warp: 0.012, weft: 0.021, shear: 0.052, bend: 0.038,
+            color_r: 0.749, color_g: 0.706, color_b: 0.651,
+            roughness: 0.91, sheen: 0.32, opacity: 1.0, weave_scale: 8.5, weave_kind: 5
+        }
+    }
+}
+
+@derive(Copy)
+struct WindPreset {
+    gain: f32 = 0.45,
+    incidence: f32 = 0.35,
+    substeps: u32 = 4,
+    intensity: f32 = 0.16,
+    seed: u32 = 2743,
+    default_speed: f32 = 2.4
+}
+
+fn wind_preset(model: str) -> WindPreset {
+    if model == "free" {
+        WindPreset { gain: 0.91, incidence: 0.14, substeps: 5, intensity: 0.16, seed: 2743, default_speed: 2.4 }
+    } else {
+        WindPreset { gain: 0.45, incidence: 0.35, substeps: 4, intensity: 0.16, seed: 2743, default_speed: 2.4 }
+    }
+}

@@ -1,0 +1,190 @@
+namespace plasma
+
+// Coordinates of the original face sculpt, independent of head scale,
+// mesh density, current pose and the character's placement on set.
+fn mask_space8(p:V,head:f32) -> V {
+    let pivot=vec(0.0,-0.042,1.623)
+    let q=if head==1.0 {p} else {add(pivot,over(sub(p,pivot),head))}
+    over(sub(q,face_origin(V {})),0.075)
+}
+
+// A single continuous field moves the lip, its drawn line, the moustache,
+// nasolabial area, and the surrounding cheek together. The chin stays put.
+fn smile_field8(x:f32,z:f32) -> V {
+    let t=absf(x)
+    let side=if x<0.0 {-1.0f32} else {1.0f32}
+    let corner=ease(0.018,0.492,t)
+    let influence=ease(0.90,0.458,t)*ease(-1.388,-1.063,z)*ease(-0.55,-0.888,z)
+    let cheek=ease(0.222,0.536,t)*ease(0.882,0.618,t)*ease(-0.922,-0.548,z)*ease(-0.128,-0.38,z)
+    let lip=ease(0.38,0.04,t)*influence
+    vec(0.062*side*corner*influence,
+        0.038*corner*influence-0.029*cheek+0.012*lip,
+        0.139*corner*influence+0.061*cheek-0.014*lip)
+}
+fn brow_field8(x:f32,z:f32) -> V {
+    let t=absf(x)
+    let inner=ease(0.86,0.22,t)
+    let f=ease(0.035,0.131,z)*ease(0.61,0.293,z)*ease(0.97,0.80,t)
+    vec((if x<0.0 {-0.016f32} else {0.016f32})*inner*f*ease(0.0,0.23,t),
+        0.003*inner*f,(0.047+0.088*inner)*f)
+}
+fn field8(x:f32,z:f32,mouth:bool) -> V {
+    if mouth {smile_field8(x,z)} else {brow_field8(x,z)}
+}
+// Store the first-order inverse-transpose normal response once in bind
+// space. Sparse tangent changes avoid rescanning the whole face each tick.
+fn target8(id:u32,q:V,n:V,size:f32,mouth:bool) -> Flex8 {
+    let m=field8(q.x,q.z,mouth)
+    let dx=sub(field8(q.x+0.001,q.z,mouth),field8(q.x-0.001,q.z,mouth))
+    let dz=sub(field8(q.x,q.z+0.001,mouth),field8(q.x,q.z-0.001,mouth))
+    let tilt=vec(-500.0*dot(n,dx),0.0,-500.0*dot(n,dz))
+    Flex8 {id,motion:scale(m,size),tilt}
+}
+
+// The eye sockets are mirrored. Sample the nose-to-temple relief once per
+// mesh in a temporary 3 KiB grid, so an iris and its highlights share the
+// same curvature without evaluating the entire sculpt at every vertex.
+fn socket_grid8() -> Vec<f32> {
+    let grid:Vec<f32> = Vec.with_capacity(41*17)
+    for j in 0u64..17u64 {
+        let z=0.016*j.to_f32()-0.12
+        let section=face_section(z)
+        for i in 0u64..41u64 {grid.push(face_anterior(0.16+0.016*i.to_f32(),z,section))}
+    }
+    grid
+}
+fn socket8(grid:[f32],x:f32,z:f32) -> f32 {
+    let u=(absf(x)-0.16)*62.5
+    let v=(z+0.12)*62.5
+    if u<0.0 || v<0.0 || u>=40.0 || v>=16.0 {return face_anterior(x,z,face_section(z))}
+    let i=u.to_u64()
+    let j=v.to_u64()
+    let a=u-i.to_f32()
+    let k=j*41+i
+    mixf(mixf(grid[k],grid[k+1],a),mixf(grid[k+41],grid[k+42],a),v-j.to_f32())
+}
+fn orbit8(grid:[f32],id:u32,q:V,size:f32) -> Orbit8 {
+    let u=(absf(q.x)-0.472)/0.253
+    let f=sat(1.0-u*u)
+    let top=0.007+0.024*u+0.038*f.pow(0.64)-0.009*f*u
+    let bot=0.007+0.024*u-0.089*f.pow(0.84)-0.017*f*u
+    let v=sat((q.z-bot)/hi(0.001,top-bot))
+    // Use the original aperture as a fixed boundary. Translate both
+    // pupils and catchlights; fade to zero at the corners. The quadratic
+    // Y term follows the orbital curvature in either gaze direction.
+    let dx=0.083*ease(1.0,0.36,absf(u))
+    let dz=(if q.x<0.0 {-0.096f32} else {0.096f32})*dx
+    let y=socket8(grid,q.x,q.z)
+    let hi_y=socket8(grid,q.x+dx,q.z+dz)
+    let lo_y=socket8(grid,q.x-dx,q.z-dz)
+    let shift=scale(vec(dx,(hi_y-lo_y)*0.5,dz),size)
+    let bow=size*(0.5*(hi_y+lo_y)-y)
+    // At blink closure, the upper lid covers 82% of the aperture.
+    // A point goes behind the skull only when the lid reaches it.
+    Orbit8 {id,shift,bow,seal:lo(v/0.18,(1.0-v)/0.82)}
+}
+priv fn eyelid8(grid:[f32],id:u32,q:V,size:f32,lower:bool,crease:bool) -> Flex8 {
+    let u=(absf(q.x)-0.472)/0.253
+    let f=sat(1.0-u*u)
+    let h=0.038*f.pow(0.64)+0.089*f.pow(0.84)+0.008*f*u
+    let dz=h*(if lower {0.18f32} else if crease {-0.40f32} else {-0.82f32})
+    let y=socket8(grid,q.x,q.z)
+    let closed=socket8(grid,q.x,q.z+dz)
+    Flex8 {id,motion:scale(vec(0.0,closed-y-0.003*f,dz),size),tilt:V {}}
+}
+
+fn collect_face8(a:Actor4) -> FaceCache8 {
+    let cache=FaceCache8 {count:a.rest.len(),head:a.look.head}
+    let size=0.075*a.look.head
+    let grid=socket_grid8()
+    let top=srgb(0x1d1010)
+    let bottom=srgb(0x49251b)
+    let fold=srgb(0x773c27)
+    for i in 0u64..a.rest.len() {
+        let bind_head=a.rig.weights[i]
+        if bind_head.ids[0].to_u32()!=HEAD || bind_head.weights[1]>0.0 {continue}
+        let v=a.rest[i]
+        let q=mask_space8(v.p,a.look.head)
+        if q.y> -0.75 || q.z< -1.39 || q.z>0.62 || absf(q.x)>0.97 {continue}
+        let id=i.to_u32()
+        let mat=v.attr.z.to_u32()
+        if mat==MAT_EYE || mat==MAT_GLINT {
+            cache.eyes.push(orbit8(grid,id,q,size))
+            continue
+        }
+        if mat==MAT_INK {
+            let lower=length(sub(v.local,bottom))<0.00001
+            let crease=length(sub(v.local,fold))<0.00001
+            if lower || crease || length(sub(v.local,top))<0.00001 {
+                cache.lids.push(eyelid8(grid,id,q,size,lower,crease))
+                continue
+            }
+        }
+        if mat>MAT_HAIR || q.z> -0.12 && q.z<0.035 {continue}
+        let mouth=q.z<0.0
+        let target=target8(id,q,v.n,size,mouth)
+        if dot(target.motion,target.motion)<1.0e-14 {continue}
+        if mouth {cache.mouth.push(target)}
+        else {cache.brows.push(target)}
+    }
+    cache
+}
+
+fn flex8(mut points:Vec<Vertex>,targets:[Flex8],basis:Basis,strength:f32) {
+    if strength==0.0 {return}
+    for r in targets {
+        let i=r.id.to_u64()
+        let v=points[i]
+        v.p=add(v.p,scale(basis_mul(basis,r.motion),strength))
+        v.n=unit(add(v.n,scale(basis_mul(basis,r.tilt),strength)))
+        points.items.set(i,v)
+    }
+}
+
+@derive(Copy)
+struct Acting8 {smile:f32,brow:f32,gaze:f32,blink:f32}
+// Deterministic, seekable eye darts and an asymmetric blink. A movement
+// begins around frame 8 and settles while the eyes reopen. Each character
+// carries its own timing offset even if the walk is turned off.
+fn acting8(f:Expression8,tick:u64) -> Acting8 {
+    let t=(tick%384).to_f32()
+    let u=t*(TAU/384.0)
+    let smile=f.smile
+    let brow=f.brow
+    let gaze=f.gaze
+    let blink=if f.blink {ease(92.0,106.0,t)*(1.0-ease(111.0,135.0,t))} else {0.0f32}
+    if f.alive {
+        smile+=0.099*(u-0.4).sin()+0.046*(2.0*u-1.2).sin()
+        brow+=0.165*(u+0.85).sin()+0.071*(2.0*u-1.58).sin()
+        gaze+=0.231*(ease(38.0,52.0,t)-ease(100.0,116.0,t))
+        gaze-=0.352*(ease(101.0,115.0,t)-ease(223.0,238.0,t))
+        gaze+=0.076*(ease(224.0,239.0,t)-ease(296.0,314.0,t))
+    }
+    smile=within4(smile,-1.0,1.0)
+    brow=within4(brow,-1.0,1.0)
+    Acting8 {smile:if smile<0.0 {smile*0.57} else {smile},brow:if brow<0.0 {brow*0.42} else {brow},
+             gaze:within4(gaze,-1.0,1.0),blink}
+}
+
+fn perform_face8(mut a:Actor4,tick:u64) {
+    if !expressive8(a.face) || a.source!="pinstripe" || a.joints.len()!=59 ||
+        a.rig.weights.len()!=a.rest.len() || a.rest.len()!=a.mesh.points.len() {return}
+    if a.facial.count!=a.rest.len() || a.facial.head!=a.look.head {a.facial=collect_face8(a)}
+    let act=acting8(a.face,tick%384+12*(a.phase%32))
+    let basis=a.joints[HEAD.to_u64()].rotation
+    flex8(mut a.mesh.points,a.facial.mouth,basis,act.smile)
+    flex8(mut a.mesh.points,a.facial.brows,basis,act.brow)
+    flex8(mut a.mesh.points,a.facial.lids,basis,act.blink)
+    if act.gaze==0.0 && act.blink==0.0 {return}
+    let tuck=0.075*a.look.head*0.084
+    for r in a.facial.eyes {
+        let i=r.id.to_u64()
+        let d=scale(r.shift,act.gaze)
+        let start=hi(0.0,r.seal-0.08)
+        let end=lo(1.0,r.seal+0.092)
+        d.y+=r.bow*sq(act.gaze)+tuck*ease(start,end,act.blink)
+        let v=a.mesh.points[i]
+        v.p=add(v.p,basis_mul(basis,d))
+        a.mesh.points.items.set(i,v)
+    }
+}

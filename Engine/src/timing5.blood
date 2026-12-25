@@ -1,0 +1,190 @@
+namespace plasma
+
+// Absolute frame boundaries avoid accumulating the rounded 1/60 s error.
+// At 300 ticks/second the original 32-frame gait takes 384 ticks. A
+// display frame advances five ticks without changing authored key times.
+fn slot5(ns:u64,rate:u64) -> u64 {
+    (ns/1000000000)*rate+((ns%1000000000)*rate)/1000000000
+}
+fn due5(slot:u64,rate:u64) -> u64 {
+    (slot/rate)*1000000000+((slot%rate)*1000000000+rate-1)/rate
+}
+fn pose_tick5(first:u64,slot:u64,rate:u64) -> u64 {
+    ((first%32)*12+(slot%384)*(if rate==60 {5u64} else {12u64}))%384
+}
+fn advance8(mut app:Editor,stamp:u64) fails {std.Malformed} {
+    if app.world.objects.len()==0 {fail std.Malformed {at:0}}
+    app.ui.clock=if app.playing || moving5(app) {stamp} else {app.ui.clock}
+    app.ui.smooth=app.camera.smooth
+    app.ui.spin=app.camera.spin
+    app.ui.sweep=app.camera.sweep
+    app.subtick=0
+    if app.playing {
+        app.slot=slot5(stamp-app.start,app.ui.rate)
+        let tick=pose_tick5(app.first,app.slot,app.ui.rate)
+        app.world.frame=tick/12
+        app.subtick=tick%12
+        let dt=stamp-app.measure
+        if dt>=1000000000 {
+            app.ui.fps=(app.frames*1000000000+dt/2)/dt
+            app.measure=stamp
+            app.frames=0
+        }
+        app.frames+=1
+    } else {app.ui.fps=0}
+    app.ui.phase=app.subtick
+    let directing=app.playing && app.world.director.keys.len()>0
+    let smooth=app.camera.smooth
+    if directing {
+        let at=app.world.frame*12+app.subtick
+        apply_shot6(mut app.world,at)
+        app.camera.smooth=false
+    }
+    camera_tick5(mut app,stamp)
+    app.camera.smooth=smooth
+    if stamp>=app.ui.expires {app.ui.notice=""}
+}
+
+fn editor_draw5(mut app:Editor,stamp:u64) needs {std.tasks.Tasks} fails {std.Malformed} {
+    advance8(mut app,stamp)?
+    let cam=main_cam4(app)
+    begin_lod8(mut app.lod,mut app.world,cam,false)
+    draw_world4(mut app,!app.ui.fullscreen)
+    app.ui.level8=app.lod.levels[app.world.selected]
+    app.ui.triangles8=app.lod.triangles
+    flip8(mut app)
+}
+fn flip8(mut app:Editor) {
+    let hud=!app.ui.fullscreen
+    if hud {interface4(mut app.pad,app.world,app.ui,app.playing)}
+    std.mem.swap(mut app.pixels,mut app.pad.pixels)
+    app.dirty=app.lod.pending
+}
+
+// Issue the animated geometry before color rasterization. The driver can
+// execute asynchronously until the final depth readback for this frame.
+fn device_frame8(mut app:Editor,stamp:u64) needs {std.tasks.Tasks,Driver8,std.Unsafe} fails {std.Malformed} {
+    if !app.world.auto8 && app.world.shadow8==0 {editor_draw5(mut app,stamp)?;return}
+    advance8(mut app,stamp)?
+    let hud=!app.ui.fullscreen
+    let cam=live_cam5(app,hud)
+    set_live8(mut cam,app.world.live8)
+    let bind=app.ui.tool==3 && hud
+    let auto=app.world.auto8
+    app.lod.freeze=auto && (bind || (app.drag>=1110 && app.drag<=1113))
+    begin_lod8(mut app.lod,mut app.world,cam,auto && !bind)
+    let sent=false
+    if app.world.shadow8==1 && !app.world.wire && device8(mut app.gpu) {
+        sample_cast7(mut app.world,app.world.frame*12+app.subtick,bind)
+        sent=issue8(mut app.gpu,app.world,cam)
+    }
+    let layer=paint8(mut app,hud,mut cam)
+    let ok=sent && collect8(mut app.gpu.depth)
+    if ok {app.gpu.maps+=1}
+    finish8(mut app,cam,layer,ok)
+    app.ui.level8=app.lod.levels[app.world.selected]
+    app.ui.triangles8=app.lod.triangles
+    end_lod8(mut app.lod,mut app.world)
+    flip8(mut app)
+}
+
+struct Meter5 {
+    samples:Vec<u64> = [], begin:u64=0,finish:u64=0,primed:bool=false,last:u64=0,
+    bytes:u64=0,late:u64=0,miss:u64=0,repeat:u64=0
+}
+fn record5(mut m:Meter5,start:u64,finish:u64,slot:u64,bytes:u64) {
+    if !m.primed {m.begin=start;m.primed=true}
+    else if slot>m.last+1 {m.miss+=slot-m.last-1}
+    else if slot==m.last {m.repeat+=1}
+    if finish-start>16666667 {m.late+=1}
+    m.finish=finish
+    m.last=slot
+    m.bytes+=bytes
+    m.samples.push(finish-start)
+}
+fn show5(mut m:Meter5,app:Editor,mode:str) needs {std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    let n=m.samples.len()
+    if n<2 || m.finish<=m.begin {fail std.Malformed {at:0}}
+    let total=m.finish-m.begin
+    let sum:u64=0
+    for t in m.samples {sum+=t}
+    m.samples.sort()
+    let fps=fmt4(n.to_f32()*1000000000.0/total.to_f32())
+    let mean=sum/n
+    let p50=m.samples[(n-1)/2]
+    let p95=m.samples[(95*n-1)/100]
+    let p99=m.samples[(99*n-1)/100]
+    let peak=m.samples[n-1]
+    let late=m.late
+    let skip=m.miss
+    let repeat=m.repeat
+    let wire=m.bytes/n
+    let width=app.width
+    let height=app.height
+    let faces:u64=0
+    for a in app.world.objects {if a.visible {faces+=a.mesh.faces.len()}}
+    let drawn=app.lod.triangles
+    let renderer=app.gpu.renderer
+    let maps=app.gpu.maps
+    let draws=app.gpu.draws
+    let switches=app.lod.switches
+    let lit=flag4(app.world.live8)
+    let mode8=app.world.shadow8
+    let auto=flag4(app.world.auto8)
+    let data="{\"mode\":\"$mode\",\"width\":$width,\"height\":$height,\"triangles\":$drawn,\"authored_triangles\":$faces,\"live\":$lit,\"auto\":$auto,\"lod_switches\":$switches,\"shadow_mode\":$mode8,\"renderer\":\"$renderer\",\"gpu_maps_with_warmup\":$maps,\"gpu_draws_with_warmup\":$draws,\"frames\":$n,\"elapsed_ns\":$total,\"fps\":$fps,\"mean_ns\":$mean,\"p50_ns\":$p50,\"p95_ns\":$p95,\"p99_ns\":$p99,\"max_ns\":$peak,\"work_over_16ms67\":$late,\"slots_skipped\":$skip,\"repeated_slots\":$repeat,\"bytes_per_frame\":$wire}\n"
+    std.sys.Stdio.write_out(data)?
+}
+fn bench5(mut app:Editor,count:u64) needs {std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,Driver8,std.Unsafe}
+    fails {std.Malformed,std.sys.IoError} {
+    defer shutdown8(mut app.gpu)
+    let meter=Meter5 {}
+    app.now=0
+    play4(mut app)
+    for i in 0u64..(count+12) {
+        let start=std.sys.Clock.now()
+        device_frame8(mut app,due5(i,60))?
+        let end=std.sys.Clock.now()
+        if i>=12 {record5(mut meter,start,end,app.slot,0)}
+    }
+    show5(mut meter,app,"bench5")?
+}
+
+// GetInputFocus is a server-side round trip after CopyArea. Responses
+// arrive in order on this private connection. Never profile an open editor
+// session. A benchmark owns a new connection and accepts window close.
+fn fence5(fd:std.os.Fd,x:NxWindow,keys:[u32]) -> bool
+    needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    std.sys.Net.send(fd,b"\x2b\x00\x01\x00")?
+    while true {
+        let msg=nx_read(fd,32)?
+        if msg.byte(0)==1 {break}
+        let e=nx_input(msg.view_of(),x,keys)?
+        if e.kind==9 {return false}
+    }
+    true
+}
+fn window_trial5(mut app:Editor,fd:std.os.Fd,x:NxWindow,keys:[u32])
+    needs {std.sys.Clock,std.sys.Net,std.sys.Stdio,std.tasks.Tasks,Driver8,std.Unsafe}
+    fails {std.sys.IoError,std.Malformed} {
+    let m=Meter5 {}
+    let stage=present5(x)
+    nx_pixmap(fd,x,app.width,app.height,false)?
+    app.now=std.sys.Clock.now()
+    play4(mut app)
+    let next=app.start
+    // Warm the workers, font and display. Measure 1 extra frame boundary
+    // so a 300-frame run spans 300 complete presentation intervals.
+    for i in 0u64..(app.trial+13) {
+        let now=std.sys.Clock.now()
+        if now<next {std.sys.Clock.sleep(std.time.Duration {ns:(next-now).to_i64()})}
+        let start=std.sys.Clock.now()
+        device_frame8(mut app,start)?
+        nx_present5(fd,x,app.width,app.height,app.pixels,mut stage)?
+        if !fence5(fd,x,keys)? {return}
+        let end=std.sys.Clock.now()
+        if i==12 {m.begin=end;m.last=app.slot;m.primed=true}
+        if i>12 {record5(mut m,start,end,app.slot,stage.bytes)}
+        next=app.start+due5(app.slot+1,60)
+    }
+    show5(mut m,app,"live5")?
+}

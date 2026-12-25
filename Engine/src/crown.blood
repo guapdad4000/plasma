@@ -1,0 +1,68 @@
+namespace plasma
+
+// The research glass splits BOTH rays at every dielectric boundary.
+// Every branch either escapes, loses energy, or lands in the audit.
+// R/G/B sample N-BK7 at the C/d/F lines. The attenuation is artistic.
+@derive(Copy)
+struct GlassAudit {absorbed:f64=0.0,tail:f64=0.0,leak:f64=0.0,truncated:u64=0,leaks:u64=0}
+@derive(Copy)
+struct Branch {ray:Ray,hit:Hit,weight:f32=1.0,depth:u32=0,inside:bool=false}
+fn bk7(m:Mesh,r:Ray,h:Hit,index:f32,loss:f32,env:(V,V) -> f32,mut audit:GlassAudit) -> f32 {
+    if h.id<0 {return 0.0}
+    let pending:[Branch;16]=[Branch {ray:r,hit:h};16]
+    let count:u64=1
+    let sum:f32=0.0
+    while count>0 {
+        count-=1
+        let branch=pending[count]
+        let ray=branch.ray
+        let hit=branch.hit
+        let w=branch.weight
+        if branch.inside {
+            let pass=w*(-loss*hit.t).exp()
+            audit.absorbed+=(w-pass).to_f64()
+            w=pass
+        }
+        let p=ray_at(ray,hit.t)
+        let n=normal(m,hit)
+        if dot(ray.d,n)>0.0 {n=neg(n)}
+        let ratio=if branch.inside {index} else {1.0/index}
+        let t=refract(ray.d,n,ratio)
+        let a=sat(-dot(ray.d,n))
+        let b=sat(-dot(t,n))
+        let f:f32=1.0
+        if dot(t,t)>=0.5 {
+            let s=(ratio*a-b)/hi(0.000001,ratio*a+b)
+            let q=(ratio*b-a)/hi(0.000001,ratio*b+a)
+            f=sat(0.5*(s*s+q*q))
+        }
+        // Depth first. A path of depth 14 leaves at most 14 siblings.
+        for k in 0u32..2u32 {
+            let importance=if k==0 {w*f} else {w*(1.0-f)}
+            if importance<=0.0 {continue}
+            if importance<0.00008 || branch.depth>=14 {
+                audit.tail+=importance.to_f64()
+                audit.truncated+=1
+                continue
+            }
+            let inside=if k==0 {branch.inside} else {!branch.inside}
+            let d=unit(if k==0 {reflect(ray.d,n)} else {t})
+            let next=Ray {o:add(p,scale(d,2.0*EPS)),d}
+            let contact=trace(m,next,VISIBLE,1.0e15,false)
+            if contact.id>=0 {
+                pending[count]=Branch {ray:next,hit:contact,weight:importance,depth:branch.depth+1,inside}
+                count+=1
+            } else if !inside {sum+=importance*env(p,d)}
+            else {audit.leak+=importance.to_f64();audit.leaks+=1}
+        }
+    }
+    sum
+}
+fn crown_light(scene:CoinScene,ray:Ray,h:Hit) -> V {
+    let audit=GlassAudit {}
+    let b=scene.absorption
+    let x=bk7(scene.mesh,ray,h,1.51432,b.x,{ p,d => coin_environment(scene,p,d,0) },mut audit)
+    let y=bk7(scene.mesh,ray,h,1.51680,b.y,{ p,d => coin_environment(scene,p,d,1) },mut audit)
+    let z=bk7(scene.mesh,ray,h,1.52238,b.z,{ p,d => coin_environment(scene,p,d,2) },mut audit)
+    vec(x,y,z)
+}

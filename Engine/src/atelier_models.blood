@@ -1,0 +1,177 @@
+namespace plasma
+// Round the transcendental result once at the mesh boundary. A last-bit
+// change at a beveled corner can redirect several internal reflections.
+
+// Atelier profiles, following Prisma benchmarks/atelier/models.hpp.
+// Keep part ids in vertex space so the recessed liquid and glass can
+// share one BVH while retaining different refractive interfaces.
+const AT_BOTTLE: u32 = 0
+const AT_CAVITY: u32 = 1
+const AT_TOP: u32 = 2
+const AT_COLLAR: u32 = 3
+const AT_CAP: u32 = 4
+const AT_BAND: u32 = 5
+const AT_DARK: u32 = 6
+const AT_ROSE: u32 = 7
+const AT_LIGHT: u32 = 8
+const AT_LENS: u32 = 9
+
+@derive(Copy)
+struct AtSection { y: f32, x: f32, z: f32, corner: f32, radial: f32, vertical: f32 }
+
+fn at_row(y: f32, x: f32, z: f32, corner: f32, radial: f32, vertical: f32) -> AtSection {
+    AtSection { y, x, z, corner, radial, vertical }
+}
+
+fn at_disc(mut m: Mesh, base: u32, n: u32, top: bool, kind: u32, attr: V) {
+    let p = V { y:m.points[base.to_u64()].p.y }
+    let normal_y: f32 = if top { 1.0 } else { -1.0 }
+    let center = put(mut m,Vertex { p, n:V { y:normal_y }, local:p, attr })
+    let step = if top { n-1 } else { 1 }
+    for i in 0u32..n {
+        mesh_face(mut m,center,base+i,base+(i+step)%n,kind)
+    }
+}
+
+fn at_shell(mut m: Mesh, id: u32, profile: [AtSection], quarter: u32, flutes: u32, relief: f32) {
+    let start = m.points.len().to_u32()
+    let n = 4*quarter
+    let attr = splat(id.to_f32())
+    for row in profile {
+        // A circle shares adjacent quadrant endpoints. Rounded rectangles
+        // deliberately keep both ends so the straight panel spans the gap.
+        let circle = row.x == row.corner && row.z == row.corner
+        let denom = if circle { quarter } else { quarter-1 }
+        for i in 0u32..n {
+            let side = i/quarter
+            let fraction = (i%quarter).to_f32()/denom.to_f32()
+            let a = (side.to_f32()+fraction)*PI*0.5
+            let c = a.to_f64().cos().to_f32()
+            let s = a.to_f64().sin().to_f32()
+            let x = row.x-row.corner
+            let z = row.z-row.corner
+            if side == 1 || side == 2 { x = -x }
+            if side >= 2 { z = -z }
+            let radius = row.corner
+            let slope: f32 = 0.0
+            if flutes > 0 {
+                let f = flutes.to_f32()
+                radius += relief*(a*f).to_f64().cos().to_f32()
+                slope = -relief*f*(a*f).to_f64().sin().to_f32()/radius
+            }
+            let p = vec(x+radius*c,row.y,z+radius*s)
+            let normal = unit(vec(row.radial*(c+slope*s),row.vertical,row.radial*(s-slope*c)))
+            put(mut m,Vertex { p, n:normal, local:p, attr })
+        }
+    }
+    let kind = if id <= AT_TOP { CRYSTAL } else { SOLID }
+    let last_row = profile.len().to_u32()-1
+    for row in 0u32..last_row {
+        let j = start+row*n
+        for i in 0u32..n {
+            let k = (i+1)%n
+            quad(mut m,j+i,j+i+n,j+k+n,j+k,kind)
+        }
+    }
+    if id != AT_TOP { at_disc(mut m,start,n,false,kind,attr) }
+    at_disc(mut m,start+last_row*n,n,true,kind,attr)
+}
+
+fn at_cylinder(mut m: Mesh, id: u32, y: f32, height: f32, radius: f32, edge: f32, ribs: u32) {
+    let rows: Vec<AtSection> = []
+    for k in 0u32..2 {
+        let side = k.to_f32()
+        for j in 0u32..6 {
+            let a = (side-1.0+j.to_f32()/5.0)*PI*0.5
+            let r = radius-edge*(1.0-a.to_f64().cos().to_f32())
+            let level = y+side*height+edge*(1.0-2.0*side+a.to_f64().sin().to_f32())
+            rows.push(at_row(level,r,r,r,a.to_f64().cos().to_f32(),a.to_f64().sin().to_f32()))
+        }
+    }
+    at_shell(mut m,id,rows,if ribs > 0 { 2*ribs } else { 32 },ribs,0.0013)
+}
+
+fn at_bottle(mut m: Mesh, id: u32, inset: f32, base: f32, shoulder: f32) {
+    let rows: Vec<AtSection> = []
+    for k in 0u32..2 {
+        let bevel: f32 = if k == 1 { 0.165 } else { 0.082 }
+        let y = if k == 1 { shoulder-bevel } else { base+bevel }
+        for i in 0u32..10 {
+            let a = (k.to_f32()-1.0+i.to_f32()/9.0)*PI*0.5
+            let d = inset+bevel*(1.0-a.to_f64().cos().to_f32())
+            rows.push(at_row(y+bevel*a.to_f64().sin().to_f32(),1.05-d,0.56-d,0.31-d,a.to_f64().cos().to_f32(),a.to_f64().sin().to_f32()))
+        }
+    }
+    at_shell(mut m,id,rows,24,0,0.0)
+}
+
+fn at_perfume() -> Mesh {
+    let m = mesh_new()
+    at_bottle(mut m,AT_BOTTLE,0.0,0.0,2.14)
+    at_bottle(mut m,AT_CAVITY,0.092,0.235,2.035)
+    // The upwards-facing meniscus ends at the wall and has no underside.
+    let rows: Vec<AtSection> = [
+        at_row(1.835,0.958,0.468,0.218,-0.8,0.6),
+        at_row(1.817,0.949,0.459,0.209,-0.25,1.0),
+        at_row(1.815,0.936,0.446,0.196,0.0,1.0)
+    ]
+    at_shell(mut m,AT_TOP,rows,24,0,0.0)
+    at_cylinder(mut m,AT_COLLAR,2.14,0.115,0.296,0.012,0)
+    at_cylinder(mut m,AT_DARK,2.255,0.03,0.274,0.003,0)
+    at_cylinder(mut m,AT_BAND,2.285,0.067,0.425,0.009,0)
+    at_cylinder(mut m,AT_CAP,2.352,0.586,0.422,0.022,76)
+    at_cylinder(mut m,AT_BAND,2.938,0.031,0.416,0.008,0)
+    at_cylinder(mut m,AT_DARK,2.969,0.016,0.388,0.006,0)
+    m
+}
+
+fn at_alloy() -> Mesh {
+    let m = mesh_new()
+    let around: u32 = 192
+    let sides: u32 = 56
+    for id in [AT_ROSE,AT_DARK,AT_LIGHT] {
+        let start = m.points.len().to_u32()
+        let t = id.to_f32()-AT_ROSE.to_f32()
+        let rot = euler(0.38+t*0.2,0.21,rad(-19.0))
+        let center = vec(-0.17*t,1.48+0.77*t,0.0)
+        for i in 0u32..around {
+            let a = TAU*i.to_f32()/around.to_f32()
+            let dir = vec(a.to_f64().cos().to_f32(),0.0,a.to_f64().sin().to_f32())
+            for j in 0u32..sides {
+                let b = TAU*j.to_f32()/sides.to_f32()
+                let n = add(scale(dir,b.to_f64().cos().to_f32()),V { y:b.to_f64().sin().to_f32() })
+                let local = add(scale(dir,1.03),scale(n,0.223))
+                put(mut m,Vertex { p:add(center,basis_mul(rot,local)), n:basis_mul(rot,n),
+                                   local, attr:splat(id.to_f32()) })
+            }
+        }
+        for i in 0u32..around {
+            let a = start+i*sides
+            let b = start+(i+1)%around*sides
+            for j in 0u32..sides {
+                let k = (j+1)%sides
+                quad(mut m,a+j,a+k,b+k,b+j,SOLID)
+            }
+        }
+    }
+    m
+}
+
+fn at_lens() -> Mesh {
+    let m = mesh_new()
+    let rows: Vec<AtSection> = []
+    for j in 1u32..128 {
+        let a = PI*(j.to_f32()/128.0-0.5)
+        let r = 1.29*a.to_f64().cos().to_f32()
+        rows.push(at_row(1.48+1.29*a.to_f64().sin().to_f32(),r,r,r,a.to_f64().cos().to_f32(),a.to_f64().sin().to_f32()))
+    }
+    at_shell(mut m,AT_LENS,rows,48,0,0.0)
+    m
+}
+
+fn atelier_mesh(name: str) -> Mesh fails { std.Malformed } {
+    if name == "perfume" || name == "marine" { return at_perfume() }
+    if name == "alloy" { return at_alloy() }
+    if name == "lens" { return at_lens() }
+    fail std.Malformed { at:0 }
+}

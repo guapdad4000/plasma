@@ -1,0 +1,168 @@
+namespace plasma
+
+// Three visible layers and a hidden actor. The last two visible layers
+// are coincident so picking must keep the first glass layer.
+fn layers7() -> World4 {
+    let world=World4 {hdr:true}
+    for i in 0u64..4u64 {
+        let m=mesh_new()
+        for pt in [vec(-0.86,0.0,-0.84),vec(0.78,0.0,-0.94),vec(0.08,0.0,0.87)] {
+            let _=put(mut m,Vertex {p:pt,n:V {y: -1.0}})
+        }
+        // Cross several group boundaries without forcing high overdraw.
+        m.faces=Vec.filled(10001,Face {a:0,b:0,c:0,kind:SOLID})
+        m.faces.items.set(9153,Face {a:0,b:1,c:2,kind:SOLID})
+        let actor=Actor4 {source:"obj",mesh:move m,rig:Rig4 {},visible:i!=1}
+        actor.position.y=if i==0 {0.4} else {0.1}
+        actor.look.parts[0]=Coat6 {kind:if i==2 {5} else {1},amount:1.0,rgb:if i==0 {0xff2200} else {0x0099ee}}
+        world.objects.push(move actor)
+    }
+    world
+}
+
+test "batch seven preserves glass, ties, dirty bounds, HDR, wire and hidden actor indices" {
+    provide {std.tasks.PoolTasks} {
+        let width=157u64
+        let height=111u64
+        let count=width*height
+        let app=Editor {world:layers7(),pad:Pad4 {}}
+        for k in 0u64..4u64 {
+            let cam=View4 {width,height,center:V {},yaw:k.to_f32()*12.0,oy: -0.375}
+            if k==3 {cam.ox=500.0}
+            app.world.wire=k==2
+            app.depth=Vec.filled(count,-1.0e20f32)
+            app.pad.pixels=Vec.filled(count,0x345678u32)
+            app.ids=Vec.filled(count,0u32)
+            for i in 0u64..count {
+                if i%7==0 {app.depth.items.set(i,500.0)}
+            }
+            let p=app.pad.pixels.clone()
+            let z=app.depth.clone()
+            let ids=app.ids.clone()
+            for i in 0u64..app.world.objects.len() {
+                let a=app.world.objects[i]
+                if !a.visible {continue}
+                let paint=paint_actor4(a,i,app.world.light,app.world.wire)
+                paint.hdr=true
+                raster4(mut p,mut z,mut ids,cam,a.mesh,paint)
+            }
+            let bounds=draw_cast7(mut app,mut cam,0,false)
+            assert cam.stitch6==26
+            let expected=box_empty()
+            for i in 0u64..count {
+                assert z[i].to_bits()==app.depth[i].to_bits()
+                assert ids[i]==app.ids[i] && p[i]==app.pad.pixels[i]
+                if ids[i]!=0 {
+                    assert ids[i]!=4 && ids[i]!=2
+                    expected=box_point(expected,vec((i%width).to_f32(),(i/width).to_f32(),0.0))
+                }
+            }
+            if k==0 {assert ids[count/2]==3}
+            assert bounds.lo.x==expected.lo.x && bounds.lo.y==expected.lo.y
+            assert bounds.hi.x==expected.hi.x && bounds.hi.y==expected.hi.y
+        }
+    }
+}
+
+test "batch seven aborts before writes on scattered vertex indices" {
+    provide {std.tasks.PoolTasks} {
+        let app=Editor {world:layers7(),pad:Pad4 {}}
+        let m=mesh_new()
+        m.points=Vec.filled(32770,Vertex {})
+        m.faces.push(Face {a:0,b:1,c:32769,kind:SOLID})
+        app.world.objects[3].mesh=move m
+        let count=96u64*96
+        let cam=View4 {width:96,height:96,center:V {}}
+        app.depth=Vec.filled(count,-1.0e20f32)
+        app.pad.pixels=Vec.filled(count,0x123456u32)
+        app.ids=Vec.filled(count,0u32)
+        let bounds=box_empty()
+        assert !batch7(mut app,cam,mut bounds)
+        for i in 0u64..count {
+            assert app.depth[i]== -1.0e20 && app.pad.pixels[i]==0x123456 && app.ids[i]==0
+        }
+    }
+}
+
+test "batch seven skinning preserves selected bind view, cached clocks and hidden geometry" {
+    provide {std.tasks.PoolTasks} {
+        let w=World4 {selected:1}
+        for i in 0u64..3u64 {
+            let a=stage_pin6()
+            a.phase=i*5
+            a.visible=i!=2
+            a.sway=true
+            w.objects.push(move a)
+        }
+        let expected=stage_pin6()
+        expected.sway=true
+        sample_actor5(mut expected,279)
+        sample_cast7(mut w,279,true)
+        assert w.objects[0].cache==279 && w.objects[1].cache== -3 && w.objects[2].cache== -2
+        for i in 0u64..expected.mesh.points.len() {
+            let v=w.objects[0].mesh.points[i]
+            assert length(sub(v.p,expected.mesh.points[i].p))==0.0
+            assert length(sub(v.n,expected.mesh.points[i].n))==0.0
+        }
+        sample_cast7(mut w,279,false)
+        assert w.objects[0].cache==279 && w.objects[1].cache==279 && w.objects[2].cache== -2
+    }
+}
+
+test "batch seven carries fine edge antialiasing through actor 63" {
+    let ids=Vec.filled(81,63u32)
+    let depth=Vec.filled(81,0.0f32)
+    let thin=filter6(depth,ids,9,9,4,4,40,1.0,1u64<<63,0,0xffffff,0,0,0,0)
+    let plain=filter6(depth,ids,9,9,4,4,40,1.0,0,0,0xffffff,0,0,0,0)
+    assert thin<plain && plain==0xffffff
+}
+
+test "batch seven compact cast keeps 96 actor order, moving poses and serial picking through glass" {
+    provide {std.tasks.PoolTasks} {
+        let width=143u64
+        let height=97u64
+        let n=width*height
+        let app=Editor {world:World4 {hdr:true},pad:Pad4 {}}
+        for k in 0u64..96u64 {
+            let a=if k<2 {crowd_pin7()} else {Actor4 {source:"obj",mesh:triangle_mesh(),rig:Rig4 {}}}
+            a.phase=k%32
+            a.visible=k!=2
+            if k<2 {
+                a.sway=true
+                a.position.x=if k==0 {-0.39} else {0.41}
+            } else {
+                a.position=V {y: -1.0-k.to_f32()*0.01,z:0.9}
+                a.rotation.x=90.0
+                a.size=0.38
+                if k==62 || k==63 || k==95 {a.look.parts[0]=Coat6 {kind:5,rgb:0x6c6aff,amount:0.8}}
+            }
+            app.world.objects.push(move a)
+        }
+        let cam=View4 {width,height,center:V {z:0.9}}
+        for t in [12u64,133u64] {
+            app.depth=Vec.filled(n,-1.0e20f32)
+            app.pad.pixels=Vec.filled(n,0x112233u32)
+            app.ids=Vec.filled(n,0u32)
+            let p=app.pad.pixels.clone()
+            let z=app.depth.clone()
+            let ids=app.ids.clone()
+            let _=draw_cast7(mut app,mut cam,t,t==12)
+            assert app.world.objects.len()==96 && cam.stitch6==((1u64<<63)|6) && cam.upper7==((1u64<<32)|1)
+            assert app.world.objects[0].cache==(if t==12 {-3i32} else {133i32})
+            assert app.world.objects[1].cache==t.to_i32()
+            for i in 0u64..app.world.objects.len() {
+                let a=app.world.objects[i]
+                assert a.phase==i%32
+                if !a.visible {continue}
+                let paint=paint_actor4(a,i,app.world.light,false)
+                paint.hdr=true
+                raster4(mut p,mut z,mut ids,cam,a.mesh,paint)
+            }
+            assert ids[n/2]==96
+            for i in 0u64..n {
+                assert z[i].to_bits()==app.depth[i].to_bits()
+                assert ids[i]==app.ids[i] && p[i]==app.pad.pixels[i]
+            }
+        }
+    }
+}

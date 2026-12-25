@@ -1,0 +1,149 @@
+namespace plasma
+
+// Pinstripe-specific lens, studio sweep, and BRDFs, matching the scene's
+// atelier.hpp. The frozen shot holds a posed character, never ray hits.
+@derive(Copy)
+struct Patch { center: V, sx: f32, sy: f32, weight: f32 }
+struct Camera { span: f32, aim: V, eye: V, right: V, up: V, patches: Vec<Patch> }
+struct Shot { mesh: Mesh, camera: Camera }
+
+fn backdrop(cam: Camera, x: f32, y: f32) -> V {
+    let pool = bell((x+0.086)/0.506)*bell((y-0.03)/0.596)
+    let c = mix(vec(0.495,0.402,0.343),vec(0.892,0.708,0.578),pool)
+    let color = add(c,scale(vec(0.065,0.067,0.068),ease(0.24,0.48,-y)))
+    if y < -0.282 && cam.patches.len() > 0 {
+        let tr: f32 = 1.0
+        for a in cam.patches {
+            let d = sq((x*cam.span-a.center.x)/a.sx)+sq((y*cam.span-a.center.y)/a.sy)
+            if d < 11.0 { tr *= 1.0-a.weight*(-d).exp() }
+        }
+        return mul(color,vec(tr,tr*1.01-0.01,0.97*tr+0.03))
+    }
+    color
+}
+
+const SKIN: i32 = 0
+const LIP: i32 = 1
+const INK: i32 = 2
+const HAIR: i32 = 3
+const EYE: i32 = 4
+const IRIS: i32 = 5
+const GLINT: i32 = 6
+const STRIPE: i32 = 8
+const SATIN: i32 = 9
+const TIE: i32 = 11
+const LEATHER: i32 = 12
+const METAL: i32 = 14
+const BRASS: i32 = 15
+const CASE_MAT: i32 = 16
+const BUTTON: i32 = 17
+const TATTOO: i32 = 18
+
+fn light_pin(mesh: Mesh, hit: Hit, cam: Camera, s: Samples) -> V {
+    let v = sample(mesh,hit)
+    let k = (v.attr.z+0.5).to_i32()
+    let c = v.local
+    let eye = cam.eye
+    let n = if dot(v.n,eye) < 0.0 { neg(v.n) } else { v.n }
+    let origin = add(v.p,scale(n,0.00019))
+    let edge = 1.0-sat(dot(n,eye))
+    let light_x = scale(cam.right,-0.90+0.59*(at(s,2)-0.5))
+    let light_y = scale(cam.up,1.01+0.71*(at(s,3)-0.5))
+    let l = unit(add(add(scale(eye,0.81),light_x),light_y))
+    let nl = dot(l,n)
+    let trans: f32 = if nl > 0.0 && trace(mesh,Ray { o:origin, d:l },VISIBLE,1.45,true).id < 0 { 1.0 } else { 0.21 }
+    let phi = TAU*at(s,4)
+    let d = at(s,5)
+    let b = perp(n)
+    let plane = add(scale(b,phi.cos()),scale(cross(n,b),phi.sin()))
+    let scatter = add(scale(n,(1.0-d).sqrt()),scale(plane,d.sqrt()))
+    let cover = trace(mesh,Ray { o:origin,d:scatter },VISIBLE,0.105,false)
+    let occ: f32 = if cover.id < 0 { 0.0 } else { 1.0/(1.0+cover.t*47.0) }
+    let fill = sat(dot(n,unit(add(add(scale(cam.right,0.81),cam.up),scale(eye,0.6)))))
+    let rim = sat(dot(n,unit(sub(add(scale(cam.right,0.93),scale(cam.up,0.56)),scale(eye,0.31)))))
+    let spec = sat(dot(n,unit(add(l,eye))))
+    let gloss: f32 = 0.014
+    let shininess: f32 = 29.0
+    let wrap: f32 = 0.12
+    let rim_gain: f32 = 0.186
+    let fresnel: f32 = 0.016
+    if k == SKIN || k == LIP {
+        gloss = if k == LIP { 0.073 } else { 0.031 }
+        wrap = 0.24
+        shininess = 26.0
+        rim_gain = 0.38
+        fresnel = 0.044
+    }
+    if k == EYE || k == IRIS {
+        c = scale(c,1.39)
+        wrap = 0.39
+        gloss = 0.033
+        shininess = 68.0
+    }
+    if k == GLINT { return scale(c,5.0) }
+    if k == INK || k == TATTOO {
+        gloss = 0.002
+        rim_gain = 0.044
+        fresnel = 0.004
+    }
+    if k == HAIR {
+        gloss = 0.019
+        rim_gain = 0.132
+        fresnel = 0.010
+        shininess = 39.0
+    }
+    if k == STRIPE {
+        let a = v.attr.x
+        let t = v.attr.y*72.0
+        c = add(c,scale(vec(0.057,0.052,0.048),bell((fract(a+0.5)-0.5)/0.081)))
+        c = scale(c,1.0+0.04*(TAU*9.0*(a+t)).sin()+0.084*noise(vec(a*6.0,t*6.0,3.0)))
+    }
+    if k == CASE_MAT {
+        let a = v.attr.x
+        let t = v.attr.y
+        c = scale(c,1.0+0.17*noise(vec(a*425.0,t*425.0,4.0))+0.059*noise(vec(a*62.0,t*62.0,9.0)))
+        c = scale(c,1.0-0.08*sq(t*3.0))
+    }
+    if k == SATIN || k == TIE {
+        gloss = 0.035
+        shininess = 15.0
+    }
+    if k == LEATHER || k == CASE_MAT || k == BUTTON {
+        gloss = if k == CASE_MAT { 0.037 } else { 0.211 }
+        shininess = if k == CASE_MAT { 35.0 } else { 67.0 }
+        rim_gain = 0.23
+        fresnel = 0.081
+    }
+    let refl = reflect(neg(eye),n)
+    if k == METAL || k == BRASS {
+        let h = dot(refl,cam.up)
+        let a = dot(refl,cam.right)
+        let panel = 0.070+0.36*ease(-0.34,0.65,h)+1.86*bell((h-0.37)/0.124)+0.50*bell((h+0.59)/0.18)
+        let total = panel+1.57*bell((a+0.68)/0.14)+0.84*bell((a-0.87)/0.081)
+        return scale(scale(scale(add(scale(c,0.94),splat(0.06)),total),1.0-0.51*occ),0.69+0.31*trans)
+    }
+    let base = add(vec(0.238,0.212,0.215),scale(vec(0.21,0.249,0.318),fill))
+    let ambient = add(base,scale(vec(0.085,0.056,0.043),sat(-n.z)))
+    let key = scale(scale(vec(1.178,1.10,1.028),sat((nl+wrap)/(1.0+wrap))),trans)
+    let highlight = scale(vec(1.0,0.936,0.866),gloss*spec.pow(shininess)*trans)
+    let edge_light = scale(scale(vec(1.0,0.832,0.628),rim.pow(4.0)),rim_gain)
+    let sheen = add(add(highlight,edge_light),scale(vec(0.785,0.86,1.0),fresnel*edge*edge))
+    if k == LEATHER {
+        let band = scale(vec(0.169,0.165,0.170),bell((dot(refl,cam.up)-0.52)/0.12))
+        sheen = add(sheen,scale(band,0.25+0.75*fill))
+    }
+    scale(add(mul(c,add(ambient,key)),sheen),1.0-0.59*occ)
+}
+
+impl Shader for Shot {
+    fn shade(scene: Shot, i: u64, j: u64, size: u64, s: Samples) -> V {
+        let x = (i.to_f32()+at(s,0))/size.to_f32()-0.5
+        let y = 0.5-(j.to_f32()+at(s,1))/size.to_f32()
+        let center = add(scene.camera.aim,scale(scene.camera.eye,3.0))
+        let offset = add(scale(scene.camera.right,x),scale(scene.camera.up,y))
+        let ray = Ray { o:add(center,scale(offset,scene.camera.span)), d:neg(scene.camera.eye) }
+        let hit = trace(scene.mesh,ray,VISIBLE,1.0e15,false)
+        if hit.id < 0 { return backdrop(scene.camera,x,y) }
+        light_pin(scene.mesh,hit,scene.camera,s)
+    }
+}

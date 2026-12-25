@@ -1,0 +1,727 @@
+namespace plasma
+
+// Pinstripe's half-patterns in metres. Rows are fit in bind space so
+// stripe spacing and folded seams follow the cloth when the rig moves.
+// Full sections use (height, x, y, rx, ry, pitch, twist, warp). Shorter
+// sections only interpolate their first four columns.
+const SUIT_TORSO: [[f32;8];19] = [
+    [0.855, 0.208, 0.158, 0.003, 0.0, 0.0, 0.0, 0.0],
+    [0.858, 0.208, 0.158, 0.003, 0.0, 0.0, 0.0, 0.0],
+    [0.866, 0.209, 0.157, 0.004, 0.0, 0.0, 0.0, 0.0],
+    [0.882, 0.209, 0.154, 0.005, 0.0, 0.0, 0.0, 0.0],
+    [0.906, 0.205, 0.151, 0.006, 0.0, 0.0, 0.0, 0.0],
+    [0.96, 0.196, 0.141, 0.007, 0.0, 0.0, 0.0, 0.0],
+    [1.03, 0.184, 0.132, 0.005, 0.0, 0.0, 0.0, 0.0],
+    [1.115, 0.167, 0.114, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.17, 0.166, 0.111, -0.001, 0.0, 0.0, 0.0, 0.0],
+    [1.206, 0.168, 0.114, -0.004, 0.0, 0.0, 0.0, 0.0],
+    [1.275, 0.181, 0.122, -0.002, 0.0, 0.0, 0.0, 0.0],
+    [1.345, 0.202, 0.136, -0.002, 0.0, 0.0, 0.0, 0.0],
+    [1.405, 0.214, 0.137, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.45, 0.217, 0.12, 0.003, 0.0, 0.0, 0.0, 0.0],
+    [1.475, 0.208, 0.105, 0.004, 0.0, 0.0, 0.0, 0.0],
+    [1.49, 0.17, 0.096, 0.004, 0.0, 0.0, 0.0, 0.0],
+    [1.51, 0.121, 0.085, 0.002, 0.0, 0.0, 0.0, 0.0],
+    [1.533, 0.081, 0.069, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.547, 0.067, 0.064, 0.0, 0.0, 0.0, 0.0, 0.0]
+]
+
+const SUIT_SLEEVES: [[f32;8];21] = [
+    [0.94, 0.349, -0.027, 0.049, 0.046, 0.24, 0.001, 0.0],
+    [0.956, 0.344, -0.023, 0.048, 0.045, 0.24, 0.0, 0.0],
+    [1.03, 0.319, -0.01, 0.048, 0.049, 0.2, 0.002, 0.002],
+    [1.096, 0.302, 0.008, 0.056, 0.057, 0.18, -0.003, 0.0],
+    [1.148, 0.284, 0.016, 0.054, 0.057, 0.1, 0.009, 0.002],
+    [1.161, 0.282, 0.019, 0.052, 0.056, -0.05, 0.009, 0.002],
+    [1.174, 0.276, 0.021, 0.058, 0.061, -0.09, -0.01, 0.004],
+    [1.185, 0.273, 0.024, 0.054, 0.058, 0.07, -0.008, 0.003],
+    [1.198, 0.269, 0.022, 0.061, 0.062, 0.1, 0.009, 0.004],
+    [1.212, 0.264, 0.021, 0.059, 0.061, 0.09, 0.014, 0.001],
+    [1.256, 0.251, 0.017, 0.061, 0.067, 0.16, 0.008, 0.002],
+    [1.31, 0.235, 0.011, 0.065, 0.075, 0.25, -0.004, 0.003],
+    [1.331, 0.23, 0.007, 0.063, 0.074, 0.11, 0.005, 0.002],
+    [1.348, 0.226, 0.005, 0.061, 0.073, 0.04, 0.008, 0.003],
+    [1.362, 0.221, 0.004, 0.064, 0.076, 0.12, 0.009, 0.002],
+    [1.406, 0.208, 0.002, 0.066, 0.079, 0.06, 0.002, 0.0],
+    [1.455, 0.195, 0.0, 0.06, 0.077, -0.09, 0.0, 0.0],
+    [1.473, 0.192, 0.0, 0.054, 0.065, -0.13, 0.0, 0.0],
+    [1.481, 0.19, 0.0, 0.048, 0.055, -0.12, 0.0, 0.0],
+    [1.486, 0.188, 0.0, 0.032, 0.042, -0.16, 0.0, 0.0],
+    [1.488, 0.185, 0.0, 0.016, 0.024, -0.17, 0.0, 0.0]
+]
+
+const SUIT_CUFFS: [[f32;8];3] = [
+    [0.919, 0.355, -0.031, 0.04, 0.038, 0.24, 0.0, 0.0],
+    [0.923, 0.354, -0.03, 0.04, 0.038, 0.24, 0.0, 0.0],
+    [0.96, 0.344, -0.023, 0.042, 0.039, 0.24, 0.0, 0.0]
+]
+
+const SUIT_TROUSERS: [[f32;8];23] = [
+    [0.098, 0.156, -0.009, 0.065, 0.079, 0.1, 0.005, 0.0],
+    [0.12, 0.157, -0.007, 0.065, 0.078, 0.1, 0.002, 0.0],
+    [0.143, 0.161, -0.004, 0.065, 0.071, 0.14, -0.006, 0.003],
+    [0.164, 0.154, -0.009, 0.068, 0.078, 0.2, -0.009, 0.007],
+    [0.181, 0.165, -0.003, 0.069, 0.08, -0.09, -0.01, 0.004],
+    [0.204, 0.168, -0.005, 0.07, 0.076, -0.1, -0.006, 0.003],
+    [0.232, 0.158, -0.004, 0.066, 0.072, 0.1, 0.002, 0.002],
+    [0.259, 0.151, -0.004, 0.064, 0.071, 0.23, 0.005, 0.001],
+    [0.287, 0.149, -0.007, 0.07, 0.077, 0.15, 0.006, 0.001],
+    [0.364, 0.146, 0.001, 0.077, 0.085, 0.1, 0.004, 0.001],
+    [0.407, 0.142, 0.001, 0.076, 0.082, -0.05, 0.004, 0.001],
+    [0.45, 0.134, -0.006, 0.073, 0.077, -0.16, 0.01, 0.003],
+    [0.488, 0.132, -0.014, 0.075, 0.078, 0.09, -0.01, 0.002],
+    [0.519, 0.129, -0.017, 0.079, 0.079, 0.07, -0.01, 0.001],
+    [0.543, 0.128, -0.013, 0.078, 0.08, -0.07, 0.004, 0.002],
+    [0.601, 0.122, -0.009, 0.081, 0.087, -0.01, 0.0, 0.0],
+    [0.711, 0.114, -0.005, 0.09, 0.096, 0.02, -0.002, 0.001],
+    [0.77, 0.107, -0.008, 0.094, 0.103, 0.04, -0.005, 0.002],
+    [0.806, 0.102, -0.006, 0.099, 0.104, -0.06, 0.001, 0.002],
+    [0.842, 0.096, -0.002, 0.099, 0.103, -0.08, 0.0, 0.001],
+    [0.888, 0.091, 0.004, 0.097, 0.109, 0.02, 0.0, 0.0],
+    [0.93, 0.088, 0.004, 0.094, 0.117, 0.0, 0.0, 0.0],
+    [0.993, 0.086, 0.005, 0.087, 0.109, 0.0, 0.0, 0.0]
+]
+
+const SUIT_SHOE: [[f32;8];22] = [
+    [-0.073, 0.004, 0.032, 0.048, 0.0, 0.0, 0.0, 0.0],
+    [-0.071, 0.024, 0.032, 0.071, 0.0, 0.0, 0.0, 0.0],
+    [-0.061, 0.038, 0.032, 0.09, 0.0, 0.0, 0.0, 0.0],
+    [-0.04, 0.047, 0.032, 0.103, 0.0, 0.0, 0.0, 0.0],
+    [-0.022, 0.048, 0.032, 0.122, 0.0, 0.0, 0.0, 0.0],
+    [0.004, 0.048, 0.032, 0.137, 0.0, 0.0, 0.0, 0.0],
+    [0.022, 0.047, 0.03, 0.143, 0.0, 0.0, 0.0, 0.0],
+    [0.042, 0.046, 0.027, 0.137, 0.0, 0.0, 0.0, 0.0],
+    [0.061, 0.047, 0.023, 0.126, 0.0, 0.0, 0.0, 0.0],
+    [0.081, 0.05, 0.02, 0.11, 0.0, 0.0, 0.0, 0.0],
+    [0.1, 0.054, 0.017, 0.092, 0.0, 0.0, 0.0, 0.0],
+    [0.115, 0.057, 0.016, 0.081, 0.0, 0.0, 0.0, 0.0],
+    [0.126, 0.059, 0.016, 0.077, 0.0, 0.0, 0.0, 0.0],
+    [0.138, 0.06, 0.016, 0.076, 0.0, 0.0, 0.0, 0.0],
+    [0.144, 0.06, 0.016, 0.075, 0.0, 0.0, 0.0, 0.0],
+    [0.154, 0.06, 0.016, 0.074, 0.0, 0.0, 0.0, 0.0],
+    [0.165, 0.059, 0.016, 0.073, 0.0, 0.0, 0.0, 0.0],
+    [0.181, 0.055, 0.016, 0.069, 0.0, 0.0, 0.0, 0.0],
+    [0.195, 0.047, 0.016, 0.063, 0.0, 0.0, 0.0, 0.0],
+    [0.205, 0.033, 0.016, 0.053, 0.0, 0.0, 0.0, 0.0],
+    [0.21, 0.019, 0.016, 0.043, 0.0, 0.0, 0.0, 0.0],
+    [0.213, 0.004, 0.017, 0.028, 0.0, 0.0, 0.0, 0.0]
+]
+
+const SUIT_PROFILE: [[f32;2];8] = [
+    [0.0, 0.01],
+    [0.0, 0.83],
+    [0.1, 1.0],
+    [0.32, 0.96],
+    [0.4, 0.83],
+    [0.4, 0.7],
+    [0.25, 0.59],
+    [0.25, 0.01]
+]
+
+const SUIT_ROLL: [[f32;3];9] = [
+    [1.201, 0.0, 0.002],
+    [1.23, 0.009, 0.021],
+    [1.27, 0.022, 0.045],
+    [1.325, 0.042, 0.079],
+    [1.365, 0.053, 0.101],
+    [1.405, 0.062, 0.122],
+    [1.455, 0.069, 0.145],
+    [1.477, 0.072, 0.111],
+    [1.496, 0.074, 0.077]
+]
+
+const SUIT_GORGE: [[f32;4];4] = [
+    [0.076, 1.497, 0.113, 1.476],
+    [0.075, 1.511, 0.139, 1.492],
+    [0.069, 1.527, 0.102, 1.517],
+    [0.065, 1.541, 0.066, 1.541]
+]
+
+const SUIT_PLACKET: [[f32;2];11] = [
+    [1.213, 0.003],
+    [1.245, 0.018],
+    [1.27, 0.032],
+    [1.325, 0.05],
+    [1.38, 0.066],
+    [1.429, 0.072],
+    [1.467, 0.074],
+    [1.49, 0.076],
+    [1.506, 0.074],
+    [1.53, 0.069],
+    [1.542, 0.058]
+]
+
+const SUIT_WING: [[f32;5];9] = [
+    [1.431, 0.046, 0.047, 0.019, 0.019],
+    [1.452, 0.031, 0.058, 0.024, 0.018],
+    [1.475, 0.017, 0.068, 0.024, 0.017],
+    [1.486, 0.006, 0.072, 0.024, 0.016],
+    [1.501, 0.001, 0.072, 0.029, 0.021],
+    [1.512, 0.021, 0.071, 0.022, 0.017],
+    [1.528, 0.042, 0.068, 0.013, 0.014],
+    [1.543, 0.056, 0.066, 0.008, 0.007],
+    [1.55, 0.062, 0.064, 0.001, 0.003]
+]
+
+const SUIT_BLADE: [[f32;3];6] = [
+    [1.211, 0.002, 0.008],
+    [1.256, 0.018, 0.013],
+    [1.308, 0.031, 0.018],
+    [1.356, 0.028, 0.018],
+    [1.413, 0.022, 0.017],
+    [1.45, 0.012, 0.018]
+]
+
+const SUIT_WINDSOR: [[f32;3];6] = [
+    [1.449, 0.012, 0.023],
+    [1.452, 0.014, 0.026],
+    [1.478, 0.023, 0.028],
+    [1.483, 0.022, 0.028],
+    [1.494, 0.016, 0.028],
+    [1.499, 0.009, 0.022]
+]
+
+fn suit_slope(cut:[[f32;8]], i:u64, j:u64) -> f32 {
+    (cut[i][j]-cut[i-1][j])/(cut[i][0]-cut[i-1][0])
+}
+fn suit_mean(a:f32, b:f32) -> f32 {
+    if a*b > 0.0 { 2.0*a*b/(a+b) } else { 0.0 }
+}
+
+// Monotone cubic interpolation preserves the tight folds around the
+// elbows and hems, including when the supplied heights are irregular.
+fn suit_sample(cut:[[f32;8]], height:f32, columns:u64) -> [f32;8] {
+    for i in 1u64..cut.len() {
+        if height > cut[i][0] { continue }
+        let row = cut[i-1]
+        let dz = cut[i][0]-row[0]
+        let f = rangef(row[0],cut[i][0],height)
+        if f == 1.0 { return cut[i] }
+        if f == 0.0 { return row }
+        row[0] = mixf(row[0],cut[i][0],f)
+        let blend_factor = ease(0.0,1.0,f)
+        let weight = dz*f*(1.0-f)
+        for j in 1u64..columns {
+            let mid = suit_slope(cut,i,j)
+            let left = if i > 1 { suit_mean(mid,suit_slope(cut,i-1,j)) } else { mid }
+            let right = if i+1 < cut.len() { suit_mean(mid,suit_slope(cut,i+1,j)) } else { mid }
+            row[j] = mixf(row[j],cut[i][j],blend_factor)+weight*((1.0-f)*left-f*right)
+        }
+        return row
+    }
+    cut[cut.len()-1]
+}
+fn suit_stations(cut:[[f32;8]], step:f32) -> Vec<f32> {
+    let rows:Vec<f32> = []
+    rows.push(cut[0][0])
+    for i in 1u64..cut.len() {
+        let count = hi(2.0,((cut[i][0]-cut[i-1][0])/step).ceil()).to_u64()
+        for j in 1u64..count+1 {
+            rows.push(mixf(cut[i-1][0],cut[i][0],j.to_f32()/count.to_f32()))
+        }
+    }
+    rows
+}
+fn suit_lift(p:V) -> V {
+    vec(p.x,p.y,p.z+0.031*ease(1.26,1.486,p.z))
+}
+fn suit_front_cut(x:f32, z:f32, depth:f32, cut:[f32;8]) -> V {
+    let t = hi(0.0,1.0-absf(x/cut[1]).pow(2.32))
+    vec(x,cut[3]-cut[2]*t.pow(1.0f32/2.32f32)-depth,z)
+}
+fn suit_front(x:f32, z:f32, depth:f32) -> V {
+    suit_front_cut(x,z,depth,suit_sample(SUIT_TORSO,z,4))
+}
+fn suit_seam(mut m:Model, b:Bind, points:[V], radius:f32, color:u32, taper:f32) {
+    let path:Vec<V> = Vec.with_capacity(points.len())
+    for p in points { path.push(suit_lift(p)) }
+    tube(mut m,MAT_CLOTH,b,path,radius,srgb(color),6,taper)
+}
+const SUIT_EDGE:u32 = 0x28242a
+const SUIT_LAPEL:u32 = 0x585256
+const SUIT_WOOL:u32 = 0x514b50
+const SUIT_SLACK:u32 = 0x4d484d
+const SUIT_PEARL:u32 = 0xf3ebe6
+const SUIT_PANEL_ROLL:u32 = 0
+const SUIT_PANEL_GORGE:u32 = 1
+const SUIT_PANEL_FLAP:u32 = 2
+const SUIT_PANEL_WELT:u32 = 3
+const SUIT_PANEL_WING:u32 = 4
+
+fn suit_collar_edge(s:f32, x:f32, z:f32, depth:f32) -> V {
+    if z > 1.5 { vec(s*x,-hi(0.0,sq(0.073)-x*x).sqrt()-depth,z) }
+    else { suit_front(s*x,z,depth) }
+}
+fn suit_panel_point(kind:u32, s:f32, u:f32, i:u64) -> V {
+    if kind == SUIT_PANEL_ROLL {
+        let row = SUIT_ROLL[i]
+        let z = row[0]
+        let d = (0.013-0.008*u+0.004*(u*PI).sin())*(0.41+0.59*ease(1.21,1.3,z))
+        return suit_front(s*mixf(row[1],row[2],u),z,d)
+    }
+    if kind == SUIT_PANEL_GORGE {
+        let row = SUIT_GORGE[i]
+        return suit_front(s*mixf(row[0],row[2],u),mixf(row[1],row[3],u),0.013-0.003*u)
+    }
+    if kind == SUIT_PANEL_FLAP {
+        let v = i.to_f32()/8.0
+        let r = 0.008*(1.0-ease(0.0,0.16,v))
+        return suit_front(s*mixf(0.103+r,0.165-r,u),1.052+0.053*v+0.009*u,0.007-0.004*v)
+    }
+    if kind == SUIT_PANEL_WELT {
+        return suit_front(0.094+0.074*u,1.337+0.009*i.to_f32()+0.009*u,0.005)
+    }
+    let row = SUIT_WING[i]
+    let a = suit_collar_edge(s,row[1],row[0],row[3])
+    let b = suit_collar_edge(s,row[2],row[0],row[4])
+    let p = mix(a,b,u)
+    p.y -= 0.002*(PI*u).sin()
+    p
+}
+fn suit_panel(mut m:Model, kind:u32, s:f32, n:u64, mat:u32, color:V, radius:f32) {
+    let body = bind(BODY)
+    part(mut m,mat,18,n,false,s<0.0)
+    for j in 0u64..n+1 {
+        for i in 0u64..19 {
+            let p = suit_panel_point(kind,s,i.to_f32()/18.0,j)
+            let t = if kind == SUIT_PANEL_ROLL { (s*p.x-(p.z-1.21)*0.46)/0.013 }
+                    else if kind == SUIT_PANEL_GORGE { (p.z+s*p.x*0.26)/0.009 }
+                    else { s*p.x/0.014+0.21 }
+            emit(mut m,suit_lift(p),color,vec(t,p.z,0.0),body)
+        }
+    }
+    // Roll each exposed edge back onto the garment, preserving winding.
+    if kind != SUIT_PANEL_WING {
+        for outer in [false,true] {
+            for vertical in [false,true] {
+                let count:u64 = if vertical { n } else { 18 }
+                part(mut m,MAT_CLOTH,count,3,false,(s<0.0)!=(outer==vertical))
+                for j in 0u64..4 {
+                    let v = j.to_f32()/3.0
+                    for i in 0u64..count+1 {
+                        let a = if vertical { suit_panel_point(kind,s,if outer {1.0} else {0.0},i) }
+                                else { suit_panel_point(kind,s,i.to_f32()/18.0,if outer {n} else {0}) }
+                        let b = suit_front(a.x,a.z,-0.003)
+                        emit(mut m,suit_lift(mix(a,b,v)),scale(color,0.54-0.18*v),V {},body)
+                    }
+                }
+            }
+        }
+    }
+    for outer in [false,true] {
+        let edge:Vec<V> = []
+        let cross_edge:Vec<V> = []
+        for i in 0u64..n+1 {
+            edge.push(suit_panel_point(kind,s,if outer {1.0} else {0.0},i))
+        }
+        for i in 0u64..15 {
+            cross_edge.push(suit_panel_point(kind,s,i.to_f32()/14.0,if outer {n} else {0}))
+        }
+        suit_seam(mut m,body,edge,radius,SUIT_EDGE,0.0)
+        suit_seam(mut m,body,cross_edge,radius,SUIT_EDGE,0.0)
+    }
+}
+fn suit_button(mut m:Model, b:Bind, center:V, r:f32, angle:f32) {
+    let basis = Basis { x:vec(angle.cos(),angle.sin(),0.0), y:vec(angle.sin(),-angle.cos(),0.0) }
+    let color = srgb(0x252329)
+    part(mut m,MAT_BUTTON,20,7,true,false)
+    for row in SUIT_PROFILE {
+        for i in 0u64..21 {
+            let a = TAU*(i.to_f32()/20.0)
+            let off = basis_mul(basis,vec(row[1]*a.cos(),row[0],row[1]*a.sin()))
+            emit(mut m,suit_lift(add(center,scale(off,r))),color,V {},b)
+        }
+    }
+    for x in [-0.2f32,0.2f32] {
+        let points:Vec<V> = []
+        for j in 0u64..4 {
+            let t = j.to_f32()/3.0
+            let off = basis_mul(basis,vec(x,0.34,0.44*t-0.22))
+            points.push(add(center,scale(off,r)))
+        }
+        suit_seam(mut m,b,points,r*0.08,0x665c5a,0.0)
+    }
+}
+// The opening is sampled in pattern space, prior to the cutaway and folds.
+fn suit_jacket_angle(cut:[f32;8]) -> f32 {
+    let gap = curve(cut[0],[
+        vec(0.855,0.077,0.0),vec(0.858,0.066,0.0),vec(0.866,0.054,0.0),
+        vec(0.882,0.043,0.0),vec(0.906,0.034,0.0),vec(0.960,0.020,0.0),
+        vec(1.030,0.009,0.0),vec(1.115,0.0,0.0),vec(1.170,0.0,0.0)])
+    (gap/cut[1]).asin()
+}
+@derive(Copy)
+struct SuitSurface { p:V, shade:f32, uv:V }
+fn suit_jacket_point(s:f32, a:f32, z:f32, cut:[f32;8]) -> SuitSurface {
+    let p = suit_front_cut(s*cut[1]*a.sin(),z,0.0,cut)
+    if a > PI*0.5 { p.y = 2.0*cut[3]-p.y }
+    p.z += (0.018*sq(a.sin())+0.009*sq((2.0*a).cos()))*(1.0-ease(0.85,0.955,z))
+    if p.y < 0.005 {
+        p.z -= 0.046*hi(0.0,1.0-absf(p.x/0.069))*ease(1.49,1.547,z)
+    }
+    p.z -= 0.009*ease(1.533,1.547,z)*ease(-0.045,-0.023,p.y)
+    let x = absf(p.x)
+    let slope:f32 = if s>0.0 {0.50} else {0.58}
+    let fold = bell((z-1.191-slope*x)/0.013)*bell((x-0.056)/0.050)
+              +bell((z-1.194+x*1.08)/0.014)*bell((x-0.035)/0.036)
+              +0.68*bell((z-1.238-(x-0.134)*1.22)/0.013)*bell((x-0.132)/0.035)
+    fold *= 1.0-ease(-0.08,-0.01,p.y)
+    p.y += 0.003*fold
+    SuitSurface { p:suit_lift(p), shade:1.0-0.32*fold, uv:vec(39.0*a/PI+0.42,z,0.0) }
+}
+fn suit_jacket(mut m:Model, s:f32) {
+    let rows = suit_stations(SUIT_TORSO,0.016)
+    let wool = srgb(SUIT_WOOL)
+    let lapel = srgb(SUIT_LAPEL)
+    let body = bind(BODY)
+    let hem:Vec<V> = []
+    let waist:Vec<V> = []
+    part(mut m,MAT_STRIPE,84,rows.len()-1,false,s<0.0)
+    for j in 0u64..rows.len() {
+        let z = suit_sample(SUIT_TORSO,rows[j],4)[0]
+        let cut = suit_sample(SUIT_TORSO,z,4)
+        let a0 = suit_jacket_angle(cut)
+        for i in 0u64..85 {
+            if i>0 && stage_skip6(mut m) {continue}
+            let point = suit_jacket_point(s,mixf(a0,PI,i.to_f32()/84.0),z,cut)
+            emit(mut m,point.p,scale(wool,point.shade),point.uv,body)
+            if i == 0 && (j == 0 || rows[j-1] < 1.205) { waist.push(point.p) }
+        }
+        if j == 0 {
+            for i in 0u64..77 {
+                hem.push(suit_jacket_point(s,mixf(a0,PI,i.to_f32()/76.0),z,cut).p)
+            }
+        }
+    }
+    suit_seam(mut m,body,hem,0.0019,SUIT_EDGE,0.0)
+    suit_seam(mut m,body,waist,0.0015,SUIT_EDGE,0.0)
+    suit_panel(mut m,SUIT_PANEL_ROLL,s,8,MAT_STRIPE,lapel,0.0018)
+    suit_panel(mut m,SUIT_PANEL_GORGE,s,3,MAT_STRIPE,lapel,0.0013)
+    suit_panel(mut m,SUIT_PANEL_FLAP,s,8,MAT_STRIPE,lapel,0.0013)
+    let pocket:Vec<V> = []
+    for i in 0u64..19 {
+        let u = i.to_f32()/18.0
+        pocket.push(suit_front(s*(0.103+0.062*u),1.100+0.009*u,0.0068))
+    }
+    suit_seam(mut m,body,pocket,0.0009,SUIT_EDGE,0.0)
+    let dart:Vec<V> = []
+    for i in 0u64..15 {
+        let u = i.to_f32()/14.0
+        dart.push(suit_front(s*(0.116+0.013*sq(2.0*u-0.7)),1.114+0.2*u,0.0008))
+    }
+    suit_seam(mut m,body,dart,0.00085,0x312d34,0.34)
+    if s < 0.0 { return }
+    suit_panel(mut m,SUIT_PANEL_WELT,s,2,MAT_STRIPE,wool,0.0013)
+    let notch:Vec<V> = []
+    for i in 0u64..8 {
+        let u = i.to_f32()/7.0
+        notch.push(suit_front(0.095+0.023*u,1.449-0.014*u,0.016))
+    }
+    suit_seam(mut m,body,notch,0.0015,SUIT_EDGE,0.0)
+    for z in [1.195f32,1.082f32] {
+        let center = suit_front(if z>1.1 {0.005} else {-0.014},z,0.00025)
+        suit_button(mut m,body,center,0.0109,0.0)
+        let hole:Vec<V> = []
+        for i in 0u64..4 {
+            hole.push(suit_front(0.012+0.021*(i.to_f32()/3.0),z,0.003))
+        }
+        suit_seam(mut m,body,hole,0.0015,SUIT_EDGE,0.0)
+    }
+}
+fn suit_neck(outer:bool, u:f32, v:f32) -> V {
+    let start:f32 = if outer {1.079} else {0.92}
+    let a = mixf(start,TAU-start,u)
+    let h = 1.495+0.06*v-(if outer {0.018} else {0.016*hi(0.0,a.cos())})
+    let cut = suit_sample(SUIT_TORSO,h,4)
+    let rx = if outer {cut[1]+0.006} else {0.078-0.012*v}
+    let ry = if outer {cut[2]+0.007} else {0.076-0.009*v}
+    vec(rx*a.sin(),-0.002-ry*a.cos(),h)
+}
+fn suit_collar(mut m:Model) {
+    let body = bind(BODY)
+    let pearl = srgb(SUIT_PEARL)
+    let lapel = srgb(SUIT_LAPEL)
+    part(mut m,MAT_SHIRT,30,10,false,false)
+    for row in SUIT_PLACKET {
+        let z = row[0]
+        for i in 0u64..31 {
+            let p = suit_front((2.0*(i.to_f32()/30.0)-1.0)*row[1],z,0.006)
+            p.z -= 0.045*hi(0.0,1.0-absf(p.x/0.065))*ease(1.49,1.542,z)
+            emit(mut m,suit_lift(p),pearl,V {},body)
+        }
+    }
+    for outer in [false,true] {
+        let band_color = if outer {lapel} else {pearl}
+        let edge:Vec<V> = []
+        part(mut m,if outer {MAT_STRIPE} else {MAT_SHIRT},64,10,false,false)
+        for j in 0u64..11 {
+            for i in 0u64..65 {
+                if j<10 && stage_skip6(mut m) {continue}
+                let p = suit_neck(outer,i.to_f32()/64.0,j.to_f32()/10.0)
+                emit(mut m,suit_lift(p),band_color,vec((p.z+0.43*p.y)/0.011,p.x,0.0),body)
+                if j==10 { edge.push(p) }
+            }
+        }
+        suit_seam(mut m,body,edge,0.0013,SUIT_EDGE,0.0)
+        if !outer {
+            part(mut m,MAT_SHIRT,64,5,false,false)
+            for j in 0u64..6 {
+                let v = j.to_f32()/5.0
+                for i in 0u64..65 {
+                    let p = edge[i]
+                    p.z -= 0.010*v
+                    p.x *= 1.0-0.285*v
+                    p.y = mixf(p.y,-0.018,0.43*v)
+                    emit(mut m,suit_lift(p),scale(pearl,0.943-0.66*v),V {},body)
+                }
+            }
+        }
+    }
+    for s in [-1.0f32,1.0f32] {
+        suit_panel(mut m,SUIT_PANEL_WING,s,8,MAT_SHIRT,pearl,0.0013)
+    }
+    let silk = srgb(0x29272a)
+    for knot in [false,true] {
+        part(mut m,MAT_TIE,36,7,true,false)
+        for j in 0u64..8 {
+            let idx:u64 = if j==0 {0} else if j==7 {5} else {j-1}
+            let row = if knot {SUIT_WINDSOR[idx]} else {SUIT_BLADE[idx]}
+            let z = row[0]
+            let d = if knot {row[2]-0.004} else {row[2]}
+            let f:f32 = if j==0 || j==7 {0.01} else {1.0}
+            for i in 0u64..37 {
+                let a = TAU*(i.to_f32()/36.0)
+                let dimple = if knot {0.0} else {0.003*ease(1.396,1.45,z)*bell(a.sin()*4.0)}
+                let depth = d+f*(if a.cos()>0.0 {0.009} else {0.016})*a.cos()-dimple
+                emit(mut m,suit_lift(suit_front(f*row[1]*a.sin(),z,depth)),silk,V {},body)
+            }
+        }
+    }
+    let line:Vec<V> = []
+    for i in 0u64..9 {
+        let u = i.to_f32()/8.0
+        line.push(suit_front(0.024*u-0.012,1.451-0.002*sq(2.0*u-1.0),0.028))
+    }
+    suit_seam(mut m,body,line,0.0014,0x161318,0.0)
+}
+
+fn suit_tuck(z:f32, h:f32, h0:f32, slope:f32, width:f32, hc:f32, span:f32) -> f32 {
+    let t = (z-h0-slope*h)/width
+    (bell(t)-0.57*bell(t-1.2))*bell((h-hc)/span)
+}
+// Keep the grain and the folds anchored to the original cloth before skinning.
+fn suit_limb_point(cut:[f32;8], s:f32, repeats:u32, a:f32, height:f32, off:f32) -> V {
+    let z = height
+    let h = a.sin()
+    let c = a.cos()
+    let pitch = cut[5]
+    let twist = cut[6]
+    let d = cut[7]*(3.0*a+z*45.0).sin()+off
+    let fold:f32 = 0.0
+    if repeats==35 {
+        d += 0.0043*sq(hi(0.0,1.0-absf(h-0.08)*4.7))
+        let pinch = ease(0.125,0.147,z)*(1.0-ease(0.207,0.238,z))
+        pitch *= 1.0-0.35*pinch
+        twist *= 1.0-0.35*pinch
+        fold = 0.0044*suit_tuck(z,h,0.455,0.047,0.016,0.27,0.64)
+              +0.0058*suit_tuck(z,h,0.227,-0.036,0.012,0.54,0.70)
+              +0.0055*suit_tuck(z,h,0.765,-0.058,0.013,-0.39,0.65)
+              +0.0035*suit_tuck(z,h,0.794,0.014,0.010,-0.25,0.53)
+        z += 0.019*hi(c,0.0)*(1.0-ease(0.09,0.16,z))
+    }
+    if repeats==27 {
+        let pinch = ease(1.095,1.145,z)*(1.0-ease(1.217,1.255,z))
+        pitch *= 1.0-0.52*pinch
+        twist *= 1.0-0.67*pinch
+        fold = 0.005*suit_tuck(z,h,1.306,-0.031,0.013,0.2,0.75)
+              +0.0034*suit_tuck(z,h,1.353,-0.019,0.012,0.67,0.44)
+              +0.0046*suit_tuck(z,h,1.137,0.045,0.014,0.37,0.55)
+              +0.004*suit_tuck(z,h,1.21,-0.024,0.011,0.63,0.58)
+    }
+    d -= fold*ease(-0.1,0.35,c)
+    vec(s*(cut[1]+(cut[3]+d)*h),cut[2]-(cut[4]+d)*c,z+pitch*h*cut[3]+twist*(2.0*a+0.45).sin())
+}
+fn suit_limb(mut m:Model, s:f32, pattern:[[f32;8]], repeats:u32) {
+    let pant = repeats==35
+    let coat = repeats==27
+    let b = bind(if pant {LEG} else {ARM})
+    let rows = suit_stations(pattern,if pant {0.018} else {0.016})
+    let color = srgb(if pant {SUIT_SLACK} else if coat {SUIT_WOOL} else {SUIT_PEARL})
+    let hem:Vec<V> = []
+    let line:Vec<V> = []
+    part(mut m,if repeats>0 {MAT_STRIPE} else {MAT_SHIRT},64,rows.len()-1,true,s<0.0)
+    for j in 0u64..rows.len() {
+        let cut = suit_sample(pattern,rows[j],8)
+        for i in 0u64..65 {
+            if j>0 && stage_skip6(mut m) {continue}
+            let u = i.to_f32()/64.0
+            let p = suit_limb_point(cut,s,repeats,TAU*u+PI,rows[j],0.0)
+            emit(mut m,suit_lift(p),color,vec(u*repeats.to_f32()+0.34,p.z,0.0),b)
+            if j==0 { hem.push(p) }
+        }
+        line.push(suit_limb_point(cut,s,repeats,if pant {1.47} else {2.06},rows[j],0.0003))
+    }
+    for top in [false,true] {
+        let cut = pattern[if top {pattern.len()-1} else {0}]
+        let center = vec(s*cut[1],cut[2],cut[0])
+        let cloth = srgb(if top {SUIT_WOOL} else {0x211e24})
+        part(mut m,MAT_CLOTH,64,1,true,(s<0.0)==top)
+        for j in 0u64..2 {
+            for i in 0u64..65 {
+                let p = suit_limb_point(cut,s,repeats,TAU*(i.to_f32()/64.0)+PI,cut[0],0.0)
+                emit(mut m,suit_lift(mix(p,center,j.to_f32())),cloth,V {},b)
+            }
+        }
+    }
+    suit_seam(mut m,b,hem,0.00145,SUIT_EDGE,0.0)
+    suit_seam(mut m,b,line,0.0009,0x342f34,0.0)
+    if coat {
+        for z in [0.956f32,0.973f32,0.990f32,1.007f32] {
+            let p = suit_limb_point(suit_sample(pattern,z,8),s,repeats,1.87,z,0.001)
+            suit_button(mut m,b,p,0.0072,1.87*s)
+        }
+    }
+}
+fn suit_shoe_base(s:f32, q:f32, x:f32, z:f32) -> V {
+    vec(s*(0.157+0.21*q+x),-q,z)
+}
+fn suit_shoe_surface(s:f32, q:f32, a:f32, depth:f32) -> V {
+    let cut = suit_sample(SUIT_SHOE,q,4)
+    let z = cut[2]+(cut[3]-cut[2]+depth)*hi(0.0,a.cos()).pow(0.67)
+    suit_shoe_base(s,q,(cut[1]+depth)*a.sin(),z)
+}
+fn suit_sole(s:f32, heel:bool, i:u64, j:u64) -> V {
+    let cut = SUIT_SHOE[j]
+    let a = cut[1]+(if heel {0.001} else {0.004})
+    let low = if heel {0.0} else {cut[2]-0.016}
+    let high = if heel {cut[2]-0.015} else {cut[2]+0.004}
+    let profile = [
+        [-a+0.002,low], [a-0.002,low], [a,low+0.002], [a,high-0.003],
+        [a-0.001,high-0.001], [a-0.003,high], [-a+0.003,high],
+        [-a+0.001,high-0.001], [-a,high-0.003], [-a,low+0.002]
+    ]
+    let p = profile[i%10]
+    suit_shoe_base(s,cut[0],p[0],p[1])
+}
+fn suit_shoes(mut m:Model, s:f32) {
+    let b = bind(FOOT)
+    let calf = srgb(0x24232a)
+    let rubber = srgb(0x19171c)
+    let rows = suit_stations(SUIT_SHOE,0.012)
+    let n = SUIT_SHOE.len()-1
+    part(mut m,MAT_LEATHER,36,rows.len()-1,false,s>0.0)
+    for q in rows {
+        for i in 0u64..37 {
+            let angle = (i.to_f32()/36.0-0.5)*PI
+            emit(mut m,suit_shoe_surface(s,q,angle,0.0),calf,V {},b)
+        }
+    }
+    for j in [0u64,n] {
+        part(mut m,MAT_LEATHER,36,1,false,(j==n)==(s>0.0))
+        for v in [0.0f32,1.0f32] {
+            for i in 0u64..37 {
+                let angle = (i.to_f32()/36.0-0.5)*PI
+                let p = suit_shoe_surface(s,SUIT_SHOE[j][0],angle,0.0)
+                p.z = mixf(p.z,SUIT_SHOE[j][2],v)
+                emit(mut m,p,calf,V {},b)
+            }
+        }
+    }
+    // A continuous welt, followed by a shorter heel with its own caps.
+    for heel in [false,true] {
+        let first:u64 = if heel {1} else {0}
+        let last:u64 = if heel {5} else {n}
+        part(mut m,MAT_RUBBER,10,last-first,true,s<0.0)
+        for j in first..last+1 {
+            for i in 0u64..11 {
+                emit(mut m,suit_sole(s,heel,i,j),rubber,V {},b)
+            }
+        }
+        for j in [first,last] {
+            part(mut m,MAT_RUBBER,10,1,true,(j==first)==(s>0.0))
+            let center = mix(suit_sole(s,heel,0,j),suit_sole(s,heel,5,j),0.5)
+            for v in [0.0f32,1.0f32] {
+                for i in 0u64..11 {
+                    emit(mut m,mix(suit_sole(s,heel,i,j),center,v),rubber,V {},b)
+                }
+            }
+        }
+        for i in [3u64,8u64] {
+            let points:Vec<V> = []
+            for j in first..last+1 { points.push(suit_sole(s,heel,i,j)) }
+            suit_seam(mut m,b,points,0.00088,0x434045,0.0)
+        }
+    }
+    for d in [-1.0f32,1.0f32] {
+        let side:Vec<V> = []
+        let vamp:Vec<V> = []
+        for i in 0u64..24 {
+            let q = -0.05+0.17*(i.to_f32()/23.0)
+            side.push(suit_shoe_surface(s,q,d*(1.48-0.98*ease(0.015,0.119,q)),0.0017))
+        }
+        for i in 0u64..17 {
+            vamp.push(suit_shoe_surface(s,0.038+0.078*(i.to_f32()/16.0),d*0.27,0.002))
+        }
+        suit_seam(mut m,b,side,0.00105,0x120f16,0.0)
+        suit_seam(mut m,b,vamp,0.0012,0x0d0b11,0.0)
+    }
+    for q in [0.056f32,0.069f32,0.082f32,0.095f32,0.108f32] {
+        for d in [-1.0f32,1.0f32] {
+            let eyelet = [suit_shoe_surface(s,q,0.18*d,0.0),suit_shoe_surface(s,q,0.18*d,0.0038)]
+            suit_seam(mut m,b,eyelet,0.0031,0x161319,0.0)
+        }
+        let lace:Vec<V> = []
+        for i in 0u64..10 {
+            let u = i.to_f32()/9.0
+            lace.push(suit_shoe_surface(s,q+0.003*(PI*u).sin(),0.408*u-0.204,0.0043))
+        }
+        suit_seam(mut m,b,lace,0.00214,0x110f14,0.0)
+    }
+    for j in [-1.0f32,0.0f32,1.0f32] {
+        let points:Vec<V> = []
+        for i in 0u64..37 {
+            let u = i.to_f32()/36.0
+            points.push(suit_shoe_surface(s,0.138+0.003*j-0.006*(PI*u).sin(),(u-0.5)*3.03,0.001))
+        }
+        suit_seam(mut m,b,points,if j==0.0 {0.00115} else {0.00062},if j==1.0 {0x413e45} else {0x100e15},0.0)
+    }
+    let sock = srgb(0x1a181d)
+    let leg = bind(LEG)
+    part(mut m,MAT_CLOTH,48,4,true,s<0.0)
+    for j in 0u64..5 {
+        let v = j.to_f32()/4.0
+        let r = 0.034+0.011*v
+        for i in 0u64..49 {
+            let angle = TAU*(i.to_f32()/48.0)
+            let p = vec(s*(0.157+r*angle.sin()),-0.002-r*1.12*angle.cos(),0.049+0.15*v)
+            emit(mut m,p,sock,V {},leg)
+        }
+    }
+}
+fn tailor(mut m:Model) {
+    for s in [-1.0f32,1.0f32] {
+        suit_jacket(mut m,s)
+        suit_limb(mut m,s,SUIT_SLEEVES,27)
+        suit_limb(mut m,s,SUIT_CUFFS,0)
+        suit_limb(mut m,s,SUIT_TROUSERS,35)
+        suit_shoes(mut m,s)
+    }
+    suit_collar(mut m)
+    let hips = bind(HIPS)
+    let slack = srgb(SUIT_SLACK)
+    let seam:Vec<V> = []
+    part(mut m,MAT_STRIPE,80,14,true,false)
+    for j in 0u64..15 {
+        let v = j.to_f32()/14.0
+        let z = 0.817+0.212*v
+        let rx = 0.074+0.086*ease(0.0,0.38,v)
+        let ry = 0.017+0.096*ease(0.793,0.952,z)
+        for i in 0u64..81 {
+            let u = i.to_f32()/80.0
+            let p = vec(rx*(TAU*u).sin(),-0.001-ry*(TAU*u).cos(),z)
+            emit(mut m,p,slack,vec(64.0*u,z,0.0),hips)
+            if i==0 { seam.push(sub(p,vec(0.0,0.001,0.0))) }
+        }
+    }
+    suit_seam(mut m,hips,seam,0.00088,SUIT_EDGE,0.0)
+}

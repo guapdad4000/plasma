@@ -1,0 +1,177 @@
+namespace plasma
+
+// Skin independent actors in place. The pool owns disjoint slices until
+// join. Joints, motion state and cloth always stay with their own mesh.
+fn sample_cast7(mut world:World4,tick:u64,bind:bool) needs {std.tasks.Tasks} {
+    let selected=world.selected
+    if world.objects.len()==1 && world.objects[0].rest.len()>=65536 {
+        if bind && selected==0 {rest_view4(mut world.objects[0]);return}
+        if !world.objects[0].visible {return}
+        sample_solo8(mut world.objects[0],tick)
+        return
+    }
+    std.tasks.par_for_chunks_mut<Actor4>(mut world.objects,1,|k:u64,mut actors:[Actor4]| {
+        if bind && k==selected {rest_view4(mut actors[0])}
+        else if actors[0].visible {sample_actor5(mut actors[0],tick)}
+    })
+}
+
+fn sample_solo8(mut a:Actor4,tick:u64) needs {std.tasks.Tasks} {
+    let now=prepare_pose8(mut a,tick)
+    if now== -2 {return}
+    parallel_skin8(a.rig,a.joints,a.rest,mut a.mesh.points)
+    finish_pose8(mut a,tick,now)
+}
+struct BatchActor7 {index:u64,pass:RasterPass,first:u64,stop:u64}
+@derive(Copy)
+struct BatchGroup7 {actor:u64,first:u64,stop:u64}
+
+// Keep old single-mesh and oversized export behavior. These fallbacks
+// run only before a batch or after releasing all failed batch scratch.
+fn separate7(mut app:Editor,cam:View4) -> Box needs {std.tasks.Tasks} {
+    let bounds=box_empty()
+    for i in 0u64..app.world.objects.len() {
+        let a=app.world.objects[i]
+        if !a.visible {continue}
+        let paint=paint_actor4(a,i,app.world.light,app.world.wire)
+        paint.hdr=app.world.hdr
+        let drawn=if live_mode8(cam) {
+            fast_actor8(mut app.pad.pixels,mut app.depth,mut app.ids,cam,a.mesh,paint,a.rest)
+        } else {fast_raster5(mut app.pad.pixels,mut app.depth,mut app.ids,cam,a.mesh,paint)}
+        bounds=box_merge(bounds,drawn)
+    }
+    bounds
+}
+
+// Two dispatches for the visible cast. Index ranges preserve source order
+// across geometry jobs, even when several actors overlap in the same band.
+fn batch7(mut app:Editor,cam:View4,mut bounds:Box) -> bool needs {std.tasks.Tasks} {
+    let cast:Vec<BatchActor7> = []
+    let groups:Vec<BatchGroup7> = []
+    for i in 0u64..app.world.objects.len() {
+        let a=app.world.objects[i]
+        if !a.visible || a.mesh.faces.len()==0 {continue}
+        let paint=paint_actor4(a,i,app.world.light,app.world.wire)
+        paint.hdr=app.world.hdr
+        let n=a.mesh.faces.len()
+        let at=groups.len()
+        for k in 0u64..((n+BATCH5-1)/BATCH5) {
+            let last=(k+1)*BATCH5
+            groups.push(BatchGroup7 {actor:cast.len(),first:k*BATCH5,stop:if last<n {last} else {n}})
+        }
+        cast.push(BatchActor7 {index:i,pass:raster_pass(cam,paint),first:at,stop:groups.len()})
+    }
+    let budget=std.sync.Atomic.new(0u64)
+    let bins=std.tasks.for_n_bounded(groups.len(),TEAM5,{ k =>
+        let g=groups[k]
+        let a=cast[g.actor]
+        bin5(a.pass,cam,app.world.objects[a.index].mesh,g.first,g.stop,budget)
+    })
+    for bin in bins {if bin.overflow {return false}}
+    let n=cast.len()
+    let bands=(cam.height+ROWS5-1)/ROWS5
+    let colors=std.tasks.for_n_bounded(n*bands,TEAM5,{ k =>
+        let a=cast[k%n]
+        winners8(app.world.objects[a.index].mesh,a.pass,cam,bins[a.first..a.stop],k/n,app.world.objects[a.index].rest)
+    })
+    // Depth ties and transmission are order-sensitive within each pixel.
+    // Walk the ordered task results in scene order for every band.
+    for k in 0u64..colors.len() {
+        let id=cast[k%n].pass.paint.id
+        commit_band7(mut app,cam.width,id,colors[k],mut bounds)
+    }
+    true
+}
+
+fn commit_band7(mut app:Editor,width:u64,id:u32,stripe:[Color5],mut bounds:Box) {
+    for c in stripe {
+        let i=c.y.to_u64()*width+c.x.to_u64()
+        if c.z>app.depth[i] {
+            bounds=box_point(bounds,vec(c.x.to_f32(),c.y.to_f32(),0.0))
+            app.depth.items.set(i,c.z)
+            app.ids.items.set(i,id)
+            let color=over6(c.rgb,app.pad.pixels[i])
+            app.pad.pixels.items.set(i,color)
+        }
+    }
+}
+
+// Keep the actor, its mutable pose and any visible fragments under
+// single ownership. The worker releases its bin before starting another
+// actor. Only final winners survive until the ordered merge.
+struct ActorWork7 {actor:Actor4,colors:Vec<Vec<Color5>> = [],overflow:bool=false}
+
+fn compact_cast7(mut app:Editor,cam:View4,tick:u64,bind:bool) -> Box needs {std.tasks.Tasks} {
+    let light=app.world.light
+    let selected=app.world.selected
+    let wire=app.world.wire
+    let hdr=app.world.hdr
+    let work:Vec<ActorWork7> = Vec.with_capacity(app.world.objects.len())
+    let objects=std.mem.replace(mut app.world.objects,[])
+    for a in move objects {work.push(ActorWork7 {actor:move a})}
+    let budget=std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut<ActorWork7>(mut work,1,|k:u64,mut s:[ActorWork7]| {
+        if bind && k==selected {rest_view4(mut s[0].actor)}
+        else if s[0].actor.visible {sample_actor5(mut s[0].actor,tick)}
+        let a=s[0].actor
+        if a.visible && a.mesh.faces.len()>0 {
+            let p=paint_actor4(a,k,light,wire)
+            p.hdr=hdr
+            let pass=raster_pass(cam,p)
+            let bin=bin5(pass,cam,a.mesh,0,a.mesh.faces.len(),budget)
+            if bin.overflow {s[0].overflow=true}
+            else {
+                let bands=bin.bands.len()
+                let bins:Vec<Bin5> = [move bin]
+                let colors:Vec<Vec<Color5>> = Vec.with_capacity(bands)
+                for band in 0u64..bands {colors.push(winners8(a.mesh,pass,cam,bins,band,a.rest))}
+                s[0].colors=move colors
+            }
+        }
+    })
+    // An overflow anywhere invalidates this dispatch. Restore every
+    // sampled actor and discard all color lists before serial fallback.
+    let overflow=for s in work {if s.overflow {break true}} else {false}
+    let bounds=box_empty()
+    app.world.objects.reserve(work.len())
+    for s in move work {
+        app.world.objects.push(move s.actor)
+        let id=app.world.objects.len().to_u32()
+        if overflow {continue}
+        for stripe in s.colors {commit_band7(mut app,cam.width,id,stripe,mut bounds)}
+    }
+    if overflow {return separate7(mut app,cam)}
+    bounds
+}
+
+// Choose work granularity without changing geometry, materials, or pose.
+// Large meshes split across workers. Many small meshes keep skinning,
+// projection and lighting on one worker per actor for cache locality.
+fn draw_cast7(mut app:Editor,mut cam:View4,tick:u64,bind:bool) -> Box needs {std.tasks.Tasks} {
+    let visible:u64=0
+    let tris:u64=0
+    let compact=true
+    for i in 0u64..app.world.objects.len() {
+        let a=app.world.objects[i]
+        if !a.visible {continue}
+        if a.stage || a.look.parts[0].amount>0.0 {
+            if i<63 {cam.stitch6=cam.stitch6|(1u64<<(i+1))}
+            else if i<96 {cam.upper7=cam.upper7|(1u64<<(i-63))}
+        }
+        if a.mesh.faces.len()>0 {
+            visible+=1
+            tris+=a.mesh.faces.len()
+            if a.mesh.points.len()>32768 || a.mesh.faces.len()>50000 {compact=false}
+        }
+    }
+    let bounds=box_empty()
+    let valid=cam.width>0 && cam.height>0 && cam.width<=16384 && cam.height<=16384
+    let n=if valid {cam.width*cam.height} else {0u64}
+    let ready=valid && app.pad.pixels.len()>=n && app.depth.len()>=n && app.ids.len()>=n
+    let batch=ready && visible>1 && visible<=96 && tris>=30000 && tris<=4400000 && n<=2100000 && cam.height<=2160
+    if batch && compact && visible>=16 {return compact_cast7(mut app,cam,tick,bind)}
+    sample_cast7(mut app.world,tick,bind)
+    if !ready {return bounds}
+    if batch && batch7(mut app,cam,mut bounds) {return bounds}
+    separate7(mut app,cam)
+}

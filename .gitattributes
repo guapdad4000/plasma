@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.bin binary
+*.p9 binary
+*.vol binary
+*.png binary
+*.ppm binary
+*.glb binary
+*.wav binary
+*.mp4 binary
+reference/Prisma/Source/** -text -whitespace
+Proof/Flight/Prisma/** -text -whitespace
+Engine/notices/** -text -whitespace

@@ -1,0 +1,110 @@
+namespace plasma
+
+fn print9(rgb:[V],c:Lens9,p:Settings9) -> Vec<u8> needs {std.tasks.Tasks} {
+    let t=c.t.to_f32()/24.0
+    let turn=smooth(26.3,28.18,t)
+    let stop=bell((t-31.22)/0.24)
+    let fade=smooth(33.45,33.04,t)
+    let w=c.w.to_f32()
+    let h=c.h.to_f32()
+    let bytes=Vec.filled(rgb.len()*3,0u8)
+    std.tasks.par_for_chunks_mut<u8>(mut bytes,3*c.w*4,|band:u64,mut dst:[u8]| {
+        for i in 0u64..(dst.len()/3) {
+            let k=band*4*c.w+i
+            let d=sq((i%c.w).to_f32()/w-0.46)+0.58*sq((k/c.w).to_f32()/h-0.42)
+            let raw=scale(rgb[k],p.exposure*(1.053-d*0.56))
+            if turn>0.0 {
+                raw=scale(raw,1.0-turn*(0.061+0.347*stop))
+                let tint=mix(vec(0.64,0.806,1.11),vec(1.06,0.989,0.937),smooth(0.03,0.612,raw.y))
+                raw=mul(raw,mix(splat(1.0),tint,turn*0.69))
+            }
+            let col=add(mul(raw,vec(1.071,0.982,0.938)),vec(0.0025,0.003,0.005))
+            let grain=(u01(hash32((k+c.t*55039).to_u32()))-0.5)*0.005
+            for j in 0u64..3 {
+                let v=axis(col,j)
+                dst[3*i+j]=(print_channel(v+grain*(0.10+sat(v))).to_f32()*fade).to_u8()
+            }
+        }
+    })
+    move bytes
+}
+
+// Separable, edge-clamped running sums on a reduced highlight buffer.
+fn diffuse9(src:[V],w:u64,h:u64,r:u64,flip:bool) -> Vec<V> needs {std.tasks.Tasks} {
+    let dst=Vec.filled(w*h,V {})
+    let inv=1.0/(2*r+1).to_f32()
+    std.tasks.par_for_chunks_mut<V>(mut dst,w*8,|band:u64,mut stripe:[V]| {
+        for j in 0u64..(stripe.len()/w) {
+            let y=band*8+j
+            let start=if flip {y} else {y*w}
+            let stride=if flip {h} else {1u64}
+            let sum=scale(src[start],r.to_f32())
+            for i in 0u64..r {sum=add(sum,src[start+i*stride])}
+            for x in 0u64..w {
+                let b=if x+r>=w {w-1} else {x+r}
+                sum=add(sum,src[start+b*stride])
+                if x>0 {
+                    let a=if x>r {x-r-1} else {0u64}
+                    sum=sub(sum,src[start+a*stride])
+                }
+                stripe[j*w+x]=vmax(V {},scale(sum,inv))
+            }
+        }
+    })
+    move dst
+}
+fn soften9(src:[V],w:u64,h:u64,r:u64) -> Vec<V> needs {std.tasks.Tasks} {
+    let horizontal=diffuse9(src,w,h,r,false)
+    let columns=diffuse9(horizontal,h,w,r,true)
+    let out=Vec.filled(w*h,V {})
+    std.tasks.par_for_chunks_mut<V>(mut out,w*8,|band:u64,mut stripe:[V]| {
+        for i in 0u64..stripe.len() {stripe[i]=columns[(i%w)*h+band*8+i/w]}
+    })
+    move out
+}
+fn bloom9(mut rgb:Vec<V>,c:Lens9,t:f32,power:f32) needs {std.tasks.Tasks} {
+    let step=if c.w<960 {2u64} else {c.w/480}
+    let w=(c.w+step-1)/step
+    let h=(c.h+step-1)/step
+    let hot=Vec.filled(w*h,V {})
+    std.tasks.par_for_chunks_mut<V>(mut hot,w*8,|band:u64,mut stripe:[V]| {
+        for k in 0u64..stripe.len() {
+            let x=(k%w)*step
+            let y=(band*8+k/w)*step
+            let sum=V {}
+            let n=0.0f32
+            for j in y..(y+step) {
+                if j>=c.h {break}
+                for i in x..(x+step) {
+                    if i>=c.w {break}
+                    let a=rgb[j*c.w+i]
+                    let l=dot(a,vec(0.26,0.63,0.11))
+                    if l>0.87 {sum=add(sum,scale(a,(l-0.87)/(l+0.46)*ease(0.87,1.72,l)))}
+                    n+=1.0
+                }
+            }
+            stripe[k]=over(sum,n)
+        }
+    })
+    let tight=hi(1.0,(0.0026*w.to_f32()).round()).to_u64()
+    let wide=hi(3.0,(0.014*w.to_f32()).round()).to_u64()
+    let glow=soften9(soften9(hot,w,h,tight),w,h,tight)
+    let halo=soften9(soften9(glow,w,h,wide),w,h,wide)
+    let amount=power*(1.0+0.36*(bell((t-7.41)/0.14)+0.75*bell((t-12.32)/0.18)))
+    for i in 0u64..glow.len() {
+        glow[i]=scale(add(scale(glow[i],0.101),mul(halo[i],vec(0.103,0.068,0.055))),amount)
+    }
+    std.tasks.par_for_chunks_mut<V>(mut rgb,c.w*8,|band:u64,mut stripe:[V]| {
+        for k in 0u64..stripe.len() {
+            let fx=hi(0.0,((k%c.w).to_f32()+0.5)/step.to_f32()-0.5)
+            let fy=hi(0.0,((band*8+k/c.w).to_f32()+0.5)/step.to_f32()-0.5)
+            let x=fx.to_u64()
+            let y=fy.to_u64()
+            let x1=if x+1<w {x+1} else {x}
+            let y1=if y+1<h {y+1} else {y}
+            let a=mix(glow[y*w+x],glow[y*w+x1],fract(fx))
+            let b=mix(glow[y1*w+x],glow[y1*w+x1],fract(fx))
+            stripe[k]=add(stripe[k],mix(a,b,fract(fy)))
+        }
+    })
+}

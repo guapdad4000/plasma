@@ -1,0 +1,92 @@
+namespace plasma
+
+// Flight's effects are scene-linear. Each strip replays the same ordered list,
+// so changing the worker count cannot reorder overlapping light contributions.
+@derive(Copy)
+struct Optics9 { w:f32,h:f32,d:f32,clock:f32 }
+@derive(Copy)
+struct Flare9 {
+    p:V,ink:V,c:f32,s:f32,rx:f32,ry:f32,span:f32=0.0,behind:bool=false
+}
+
+fn triplet9(q:[f32],i:u64) -> V {vec(q[i],q[i+1],q[i+2])}
+fn orient9(q:[f32],i:u64,p:V) -> V {
+    add(add(scale(triplet9(q,i),p.x),scale(triplet9(q,i+3),p.y)),scale(triplet9(q,i+6),p.z))
+}
+fn fx_stage9(f:Optics9,q:[f32],point:V) -> V {
+    let p=sub(point,triplet9(q,1))
+    let k=f.w/q[4]
+    vec(0.5*f.w+k*(p.x*q[5]+p.z*q[6]),0.5*f.h+k*(p.x*q[6]-p.z*q[5]),p.y)
+}
+fn lens9(f:Optics9,q:[f32],point:V) -> V {
+    let p=sub(point,triplet9(q,12))
+    let y=dot(p,triplet9(q,19))
+    let k=f.w/(q[15]*hi(0.01,y))
+    vec(0.5*f.w+k*dot(p,triplet9(q,16)),0.5*f.h-k*dot(p,triplet9(q,22)),y*930.0)
+}
+
+priv fn dab9(mut ops:Vec<Flare9>,p:V,rx:f32,ry:f32,ink:V,behind:bool=false,angle:f32=0.0) {
+    if rx<=0.0 || ry<=0.0 || dot(ink,ink)<1.0e-11 {return}
+    ops.push(Flare9 {p:p,ink:ink,c:angle.cos(),s:angle.sin(),rx:rx,ry:ry,behind:behind})
+}
+fn star9(mut ops:Vec<Flare9>,p:V,color:V,size:f32,angle:f32=0.0) {
+    let a=hi(0.58,size)
+    dab9(mut ops,p,8.0*a,8.0*a,scale(color,0.053))
+    dab9(mut ops,p,2.1*a,2.1*a,scale(color,0.34))
+    dab9(mut ops,p,11.0*a,0.4+a*0.11,scale(color,0.82),false,angle)
+    dab9(mut ops,p,6.0*a,0.4+a*0.13,scale(color,0.74),false,angle+PI*0.5)
+    dab9(mut ops,p,a,a,scale(color,2.0))
+}
+
+// Keep each stroke integral independent of the number of curve samples.
+priv fn stroke9(mut ops:Vec<Flare9>,a:V,b:V,width:f32,ink:V,behind:bool=true) {
+    let d=sub(b,a)
+    let len=(sq(d.x)+sq(d.y)).sqrt()
+    if len<0.0001 || len>16000.0 || dot(ink,ink)<1.0e-11 {return}
+    let r=hi(0.59,width)
+    let n=(len/hi(5.0,r*4.0)).ceil().to_u64()
+    let inv=1.0/n.to_f32()
+    for j in 0u64..n {
+        let mid=mix(a,b,(j.to_f32()+0.5)*inv)
+        ops.push(Flare9 {p:mid,ink:scale(ink,width/r),c:d.x/len,s:d.y/len,
+                        rx:0.5*len*inv+0.5,ry:r,span:0.5*len*inv,behind:behind})
+    }
+}
+fn composite9(mut rgb:Vec<V>,depth:[f32],width:u64,ops:[Flare9]) needs {std.tasks.Tasks} {
+    std.tasks.par_for_chunks_mut<V>(mut rgb,width*32,|band:u64,mut pixels:[V]| {
+        let top=band*32
+        let bottom=top+pixels.len()/width
+        for o in ops {
+            let sy=if o.span>0.0 {o.rx*absf(o.s)+2.54*o.ry} else {2.4*(o.ry*absf(o.c)+o.rx*absf(o.s))}
+            if o.p.y+sy<top.to_f32() || o.p.y-sy>=bottom.to_f32() {continue}
+            let sx=if o.span>0.0 {o.rx*absf(o.c)+2.54*o.ry} else {2.4*(o.rx*absf(o.c)+o.ry*absf(o.s))}
+            if o.p.x+sx<0.0 || o.p.x-sx>=width.to_f32() {continue}
+            let x0=hi(0.0,o.p.x-sx).to_u64()
+            let x1=lo(width.to_f32(),o.p.x+sx+1.0).to_u64()
+            let y0=hi(top.to_f32(),o.p.y-sy).to_u64()
+            let y1=lo(bottom.to_f32(),o.p.y+sy+1.0).to_u64()
+            let invx=1.0/o.rx
+            let invy=1.0/o.ry
+            for y in y0..y1 {
+                let row=(y-top)*width
+                let dy=y.to_f32()+0.5-o.p.y
+                for x in x0..x1 {
+                    if o.behind && depth[y*width+x]<o.p.z {continue}
+                    let dx=x.to_f32()+0.5-o.p.x
+                    let u=dx*o.c+dy*o.s
+                    let v=(dx*o.s-dy*o.c)*invy
+                    let weight=if o.span>0.0 {
+                        let edge=o.rx-absf(u)
+                        if edge<=0.0 || v*v>6.4 {continue}
+                        sat(edge)*bell(v)
+                    } else {
+                        let r=sq(u*invx)+sq(v)
+                        if r>=5.76 {continue}
+                        (-r).exp()
+                    }
+                    pixels[row+x]=add(pixels[row+x],scale(o.ink,weight))
+                }
+            }
+        }
+    })
+}

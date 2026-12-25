@@ -1,0 +1,170 @@
+namespace plasma
+
+fn keyboard4(mut app:Editor,e:Input) needs {std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    let k=e.key
+    let shift=(e.mods&1)!=0
+    let control=(e.mods&4)!=0
+    if app.ui.menu==8 {app.ui.menu=0;app.ui.proof=Proof7 {};return}
+    if k==0xff1b {
+        app.ui.aim=false
+        app.ui.menu=0
+        app.ui.pending=0
+        app.camera.spin=false
+        app.camera.sweep=false
+        app.ui.prompt=0
+        app.ui.fullscreen=false
+        app.ui.tool=0
+        app.ui.notice=""
+        return
+    }
+    if app.ui.menu==4 {return}
+    if app.ui.prompt!=0 {
+        if k==0xff0d || k==0xff8d {confirm4(mut app)?}
+        else if !control {text_key4(mut app,k,shift)}
+        return
+    }
+    if !control && k==112 {action4(mut app,1086,e)?;return}
+    if !control && k==101 {action4(mut app,1200,e)?;return}
+    if !control && (k==97 || k==99 || k==100) {
+        app.ui.fullscreen=false
+        action4(mut app,if k==97 {1002} else if k==99 {1003} else {1004},e)?
+        return
+    }
+    if !control && k>=49 && k<=54 {if app.ui.mode==4 {app.playing=false};app.ui.menu=0;camera_preset5(mut app,k-48);return}
+    if !control && (k==116 || k==108 || k==109 || k==118 || k==106) {
+        let id:u32=if k==116 {117} else if k==108 {119} else if k==109 {118} else if k==106 {121} else {110}
+        if id==110 {app.ui.fullscreen=false}
+        action4(mut app,id,e)?
+        return
+    }
+    if control && (k==122 || k==121) {history4(mut app,k==121 || shift)?;return}
+    if k==104 {app.ui.fullscreen=!app.ui.fullscreen;app.ui.tool=0;return}
+    if k==0xff51 || k==0xff53 {
+        app.playing=false
+        app.world.frame=(app.world.frame+(if k==0xff51 {31u64} else {1u64}))%32
+        seek6(mut app)
+        return
+    }
+    if k==0xff50 {
+        app.camera.spin=false
+        app.world.center=V {z:0.93}
+        app.world.zoom=1.0
+        app.world.pitch=7.0
+        app.world.yaw= -22.0
+        return
+    }
+    if k==102 {app.camera.spin=false;focus4(mut app.world);return}
+    let id:u32=if control && k==108 {45} else if control && k==110 {44} else if control && k==115 {4} else if control && k==111 {9} else if control && k==101 {5}
+        else if k==0xff09 {if app.ui.mode==1 {1} else {2}}
+        else if k==47 || k==0xffbe {3} else if k==32 {36}
+        else if k==107 {14} else if k==98 {34} else if k==103 {32}
+        else if k==114 {31} else if k==91 || k==0xff52 {7}
+        else if k==93 || k==0xff54 {8} else if k==0xffff {10} else {999}
+    if id!=999 {
+        if id==44 || id==45 || id==9 || id==5 || id==3 || id==2 {app.ui.fullscreen=false}
+        action4(mut app,id,e)?
+    }
+}
+fn wheel4(mut app:Editor,e:Input) {
+    if app.ui.prompt!=0 {picker_wheel4(mut app.ui,e.button==4);return}
+    if app.ui.menu!=0 {return}
+    let up=e.button==4
+    let target=hit_pad4(app.pad,e.x,e.y)
+    if !app.ui.fullscreen && target>=1130 && target<1133 {
+        let i=app.world.selected
+        let part=active_part6(app.world.objects[i],app.ui)
+        let prev=app.world.objects[i].look.parts[part].rgb
+        let bits=16-(target-1130)*8
+        let old=(prev>>bits)&255
+        let val=if up {if old<255 {old+1} else {255u32}} else if old>0 {old-1} else {0u32}
+        if old!=val {
+            remember4(mut app)
+            app.world.objects[i].look.parts[part].rgb=(prev&(0xffffff^(255u32<<bits)))|(val<<bits)
+            app.world.objects[i].look.parts[part].amount=1.0
+        }
+        return
+    }
+    let pose=app.ui.mode==1
+    if !app.ui.fullscreen && e.x>=0 && e.x<194 && e.y>214 && e.y<app.height.to_i32()-100 {
+        let n=if pose {app.world.objects[app.world.selected].angles.len()} else {app.world.objects.len()}
+        let rows=max_rows4(app.height.to_i32())
+        let limit=if n>rows {n-rows} else {0}
+        let at=if pose {app.ui.scroll} else {app.ui.offset}
+        let first=if up {if at>2 {at-3} else {0}} else {nx_bound(at+3,0,limit)}
+        if pose {app.ui.scroll=first} else {app.ui.offset=first}
+        return
+    }
+    if app.ui.mode==4 {app.playing=false}
+    camera_wheel5(mut app,e.x,e.y,if up {1.115} else {1.0/1.115})
+}
+fn release4(mut app:Editor) fails {std.Malformed} {
+    let drag=app.drag
+    app.drag=0
+    if drag>=1110 && drag<=1113 {rebuild6(mut app.world.objects[app.world.selected])}
+    if drag==106 && app.dragged {
+        let i=app.world.selected
+        let j=app.world.joint
+        try {bind_end4(mut app.world.objects[i])?}
+        catch {std.Malformed {..} => {
+            app.world.objects[i].rig.rest[j].origin=app.origin
+            app.world.objects[i].rig.rest[j].pos=app.origin
+            fail std.Malformed {at:j}
+        }}
+    }
+}
+fn handle4(mut app:Editor,e:Input) needs {std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    if e.kind==5 {return}
+    if e.kind==1 {
+        let hover=hit_pad4(app.pad,e.x,e.y)
+        let over=if hover==0 && app.drag==0 {pick4(app,e.x,e.y)} else {-1}
+        if app.drag!=0 && (app.mx!=e.x || app.my!=e.y) {
+            if !app.dragged && (app.drag<1100 || (app.drag>=1121 && app.drag<=1123)) && app.drag!=37 && app.drag!=101 && app.drag!=102 {remember4(mut app)}
+            app.dragged=true
+            mouse_delta4(mut app,e)
+            app.dirty=true
+        }
+        if hover!=app.ui.hover || over!=app.ui.over {
+            app.ui.hover=hover
+            app.ui.over=over
+            app.dirty=true
+        }
+        app.mx=e.x
+        app.my=e.y
+        return
+    }
+    app.dirty=true
+    if e.kind==9 {
+        release4(mut app)?
+        app.ui.prompt=0
+        app.ui.fullscreen=false
+        action4(mut app,49,e)?
+    } else if e.kind==2 {
+        if app.ui.menu==8 {app.ui.menu=0;app.ui.proof=Proof7 {};return}
+        if e.button==4 || e.button==5 {wheel4(mut app,e);return}
+        if app.drag!=0 {return}
+        app.dragged=false
+        let id=hit_pad4(app.pad,e.x,e.y)
+        app.mx=e.x
+        app.my=e.y
+        if id==0 || e.button==1 {action4(mut app,id,e)?}
+        if app.drag==106 {app.origin=app.world.objects[app.world.selected].rig.rest[app.world.joint].origin}
+    } else if e.kind==3 || e.kind==7 {
+        if e.kind==7 || e.button<=3 {release4(mut app)?}
+        if e.kind==7 {app.ui.hover=0;app.ui.over= -1}
+    } else if e.kind==4 && app.drag==0 {keyboard4(mut app,e)?}
+    else if e.kind==6 {
+        release4(mut app)?
+        app.width=e.x.to_u64()
+        app.height=e.y.to_u64()
+        app.pad.tools.clear()
+    }
+}
+fn editor_event(mut app:Editor,e:Input) needs {std.sys.Clock,std.sys.Fs,std.tasks.Tasks} {
+    app.now=std.sys.Clock.now()
+    try {handle4(mut app,e)?}
+    catch {
+        std.Malformed {..} => {tell4(mut app,"Check the mesh, rig or file format")},
+        std.Overflow {} => {tell4(mut app,"File exceeds scene limits")},
+        std.sys.IoError {..} => {tell4(mut app,"Could not read or write the file")}
+    }
+}

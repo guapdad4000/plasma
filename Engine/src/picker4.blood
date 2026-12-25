@@ -1,0 +1,159 @@
+namespace plasma
+
+// Directory contents are read once per navigation, never on redraw.
+// Keep full filenames apart from their abbreviated display text.
+struct Picker4 {
+    folder:str="",dirs:Vec<str> = [],files:Vec<str> = [],
+    first:u64=0,unavailable:bool=false
+}
+const PICK_ROWS4:u64=8
+fn picker_suffix4(prompt:u32) -> str {
+    if prompt==1 {".obj"} else if prompt==3 {".rig4"} else {".p4"}
+}
+fn picker_path4(ui:Deck4) -> str {
+    let s=std.text.trim(ui.input)
+    if s=="" || ui.picker.folder=="" || std.text.starts_with(s,"/") {s.clone()}
+    else {std.path.join(ui.picker.folder,s)}
+}
+fn picker_read4(path:str,prompt:u32) -> Picker4 needs {std.sys.Fs} fails {std.sys.IoError} {
+    let folder=std.sys.Fs.resolve(path)?
+    let entries=std.sys.Fs.list(folder)?
+    let ext=picker_suffix4(prompt)
+    let out=Picker4 {folder:folder.clone()}
+    for e in entries {
+        if e.name=="." || e.name==".." || std.text.contains(e.name,"\n") || std.text.contains(e.name,"\r") {continue}
+        let kind=e.kind
+        if kind==.Symlink || kind==.Other {
+            kind=try {std.sys.Fs.stat(std.path.join(folder,e.name))?.kind} catch {std.sys.IoError {..} => .Other}
+        }
+        if kind==.Dir {out.dirs.push(e.name.clone())}
+        else if kind==.File && std.text.ends_with(e.name,ext) {out.files.push(e.name.clone())}
+    }
+    out.dirs.sort()
+    out.files.sort()
+    out
+}
+fn picker_start4(mut ui:Deck4) needs {std.sys.Fs} {
+    let folder=folder4(ui.path)
+    let base=if folder=="" {"."} else {folder.clone()}
+    ui.picker=try {picker_read4(base,ui.prompt)?} catch {
+        std.sys.IoError {..} => try {picker_read4(".",ui.prompt)?} catch {
+            std.sys.IoError {..} => Picker4 {folder:base.clone(),unavailable:true}
+        }
+    }
+}
+fn picker_scroll4(mut q:Picker4,up:bool,step:u64) {
+    let count=q.dirs.len()+q.files.len()
+    let last=if count>PICK_ROWS4 {count-PICK_ROWS4} else {0}
+    if up {q.first=if q.first>step {q.first-step} else {0}}
+    else {q.first=if q.first+step<last {q.first+step} else {last}}
+}
+fn picker_wheel4(mut ui:Deck4,up:bool) {picker_scroll4(mut ui.picker,up,2)}
+fn picker_click4(mut ui:Deck4,id:u32) -> bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    if id==503 || id==504 {picker_scroll4(mut ui.picker,id==503,PICK_ROWS4); return false}
+    if id==505 {ui.input="";return false}
+    let path=ui.picker.folder.clone()
+    if id==501 {
+        if path=="/" {return false}
+        path=folder4(path)
+    } else if id>=510 && id<510+PICK_ROWS4.to_u32() {
+        let i=ui.picker.first+(id-510).to_u64()
+        let n=ui.picker.dirs.len()
+        if i<n {path=std.path.join(path,ui.picker.dirs[i])}
+        else if i-n<ui.picker.files.len() {
+            ui.input=std.path.join(path,ui.picker.files[i-n])
+            return ui.prompt!=2
+        } else {return false}
+    } else if id!=502 {return false}
+    let next=picker_read4(path,ui.prompt)?
+    if id!=502 {
+        if ui.prompt==2 && ui.input!="" {ui.input=leaf4(ui.input)}
+        else {ui.input=""}
+    }
+    ui.picker=move next
+    false
+}
+fn picker_tail4(p:Pad4,s:str,width:i32) -> str {
+    let at=s.len()
+    let used:i32=0
+    while at>0 {
+        let advance=p.font[glyph4(p,6,std.text.byte(s,at-1))].to_i32()
+        if used+advance>width-24 {break}
+        used+=advance
+        at-=1
+    }
+    if at==0 {return s.clone()}
+    let bytes=std.bytes.of_str(s)
+    let tail=std.text.from_utf8_lossy(bytes[at..])
+    "...$tail"
+}
+fn picker_draw4(mut p:Pad4,ui:Deck4) {
+    let q=ui.picker
+    let x=p.w/2-288
+    let y=p.h/2-234
+    let width=p.w
+    let height=p.h
+    rect4(mut p,0,0,width,height,0,0x090918,154)
+    panel4(mut p,x,y,576,468)
+    hot4(mut p,x,y,576,468,500)
+    let title=if ui.prompt==1 {"Import mesh"} else if ui.prompt==2 {"Save scene as"} else if ui.prompt==3 {"Load skeleton"} else {"Open scene"}
+    let action=if ui.prompt==1 {"Import"} else if ui.prompt==2 {"Save"} else if ui.prompt==3 {"Load"} else {"Open"}
+    let ext=picker_suffix4(ui.prompt)
+    label4(mut p,x+24,y+35,4,PAPER4,title)
+    pill4(mut p,x+399,y+14,66,28,501,"Up",false)
+    pill4(mut p,x+471,y+14,82,28,502,"Refresh",false)
+    let path=picker_tail4(p,q.folder,528)
+    label4(mut p,x+25,y+67,6,DIM4,path)
+    tile4(mut p,x+21,y+81,534,1,0,HAIR4)
+    let folders=q.dirs.len()
+    let count=folders+q.files.len()
+    let end=if q.first+PICK_ROWS4<count {q.first+PICK_ROWS4} else {count}
+    for i in q.first..end {
+        let row=(i-q.first).to_i32()
+        let id=510+row.to_u32()
+        let top=y+87+row*30
+        let dir=i<folders
+        let name=if dir {q.dirs[i].clone()} else {q.files[i-folders].clone()}
+        let selected= !dir && std.path.join(q.folder,name)==ui.input
+        hot4(mut p,x+19,top,531,29,id)
+        if p.hover==id || selected {tile4(mut p,x+19,top,531,29,6,if selected {HAIR4} else {TILE4})}
+        if dir {
+            tile4(mut p,x+28,top+8,8,8,2,BLUSH6)
+            tile4(mut p,x+28,top+11,16,10,2,BLUSH6)
+        } else {
+            tile4(mut p,x+30,top+7,12,15,2,ROSE6)
+            tile4(mut p,x+33,top+12,6,1,0,INK4)
+            tile4(mut p,x+33,top+15,4,1,0,INK4)
+        }
+        let file=picker_tail4(p,name,432)
+        label4(mut p,x+56,top+19,6,if selected {ROSE6} else {PAPER4},file)
+        right4(mut p,x+539,top+19,2,if dir {BLUSH6} else {DIM4},if dir {">"} else {ext})
+    }
+    if count==0 {
+        let hint=if q.unavailable {"Folder unavailable. Type a path below."} else {"No $ext files here"}
+        center4(mut p,x+288,y+205,2,DIM4,hint)
+    }
+    if count>PICK_ROWS4 {
+        let h=hi(14.0,240.0*PICK_ROWS4.to_f32()/count.to_f32()).to_i32()
+        let at=((240-h).to_u64()*q.first/(count-PICK_ROWS4)).to_i32()
+        tile4(mut p,x+554,y+87,3,240,1,TILE4)
+        tile4(mut p,x+554,y+87+at,3,h,1,BLUSH6)
+    }
+    let first=if count==0 {0u64} else {q.first+1}
+    label4(mut p,x+25,y+349,1,DIM4,"$first - $end of $count")
+    if count>PICK_ROWS4 {
+        pill4(mut p,x+427,y+331,60,25,503,"Prev",false)
+        pill4(mut p,x+493,y+331,60,25,504,"Next",false)
+    }
+    tile4(mut p,x+21,y+368,534,38,7,TILE4)
+    let suffix=picker_tail4(p,ui.input,448)
+    if suffix=="" {label4(mut p,x+32,y+392,6,DIM4,"Type a path ending in $ext")}
+    else {label4(mut p,x+32,y+392,6,ROSE6,"$suffix|")}
+    pill4(mut p,x+489,y+373,60,28,505,"Clear",false)
+    if ui.notice!="" {
+        let msg=picker_tail4(p,ui.notice,324)
+        label4(mut p,x+25,y+441,6,PEACH4,msg)
+    } else {label4(mut p,x+25,y+441,1,DIM4,"Enter to confirm    Esc to cancel")}
+    pill4(mut p,x+369,y+421,85,30,98,"Cancel",false)
+    pill4(mut p,x+461,y+421,92,30,99,action,true)
+}

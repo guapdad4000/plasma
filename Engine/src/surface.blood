@@ -1,0 +1,67 @@
+namespace plasma
+
+// Author the curved surfaces in double precision. Round to float only at
+// the mesh boundary, including each write to the shared normal accumulator.
+const D_PI:f64=3.141592653589793
+const D_TAU:f64=6.283185307179586
+@derive(Copy)
+struct DPoint { x:f64=0.0,y:f64=0.0,z:f64=0.0 }
+fn dp(x:f64,y:f64,z:f64) -> DPoint { DPoint {x,y,z} }
+fn dv(v:V) -> DPoint {dp(v.x.to_f64(),v.y.to_f64(),v.z.to_f64())}
+fn down(a:DPoint) -> V {vec(a.x.to_f32(),a.y.to_f32(),a.z.to_f32())}
+fn dadd(a:DPoint,b:DPoint) -> DPoint {dp(a.x+b.x,a.y+b.y,a.z+b.z)}
+fn dsub(a:DPoint,b:DPoint) -> DPoint {dp(a.x-b.x,a.y-b.y,a.z-b.z)}
+fn dcross(a:DPoint,b:DPoint) -> DPoint {dp(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)}
+fn dscale(a:DPoint,s:f64) -> DPoint {dp(a.x*s,a.y*s,a.z*s)}
+fn ddot(a:DPoint,b:DPoint) -> f64 {a.x*b.x+a.y*b.y+a.z*b.z}
+fn dunit(a:DPoint) -> DPoint {
+    let d=ddot(a,a).sqrt()
+    if d==0.0 {a} else {dscale(a,1.0/d)}
+}
+fn dsq(a:f64) -> f64 {a*a}
+fn dmin(a:f64,b:f64) -> f64 {if a<b {a} else {b}}
+fn drotx(a:DPoint,t:f64) -> DPoint {dp(a.x,a.y*t.cos()-a.z*t.sin(),a.z*t.cos()+a.y*t.sin())}
+fn drotz(a:DPoint,t:f64) -> DPoint {dp(a.x*t.cos()-a.y*t.sin(),a.x*t.sin()+a.y*t.cos(),a.z)}
+
+fn pop_accumulate(mut m:Mesh,i:u32,n:DPoint) {
+    let v=m.points[i.to_u64()]
+    v.n=down(dadd(dv(v.n),n))
+    m.points.items.set(i.to_u64(),v)
+}
+fn pop_tri(mut m:Mesh,i:u32,j:u32,k:u32,kind:u32) {
+    let a=dv(m.points[i.to_u64()].p)
+    let b=dv(m.points[j.to_u64()].p)
+    let c=dv(m.points[k.to_u64()].p)
+    let face=dcross(dsub(c,b),dsub(a,b))
+    pop_accumulate(mut m,i,face)
+    pop_accumulate(mut m,j,face)
+    pop_accumulate(mut m,k,face)
+    m.faces.push(Face {a:i,b:j,c:k,kind})
+}
+fn pop_patch(mut m:Mesh,cols:u32,rows:u32,kind:u32,closed:bool) {
+    let stride=if closed {cols} else {cols+1}
+    let start=m.points.len().to_u32()-(rows+1)*stride
+    for j in 0u32..rows {
+        for i in 0u32..cols {
+            let a=start+j*stride+i
+            let b=start+j*stride+(i+1)%stride
+            pop_tri(mut m,a,a+stride,b,kind)
+            pop_tri(mut m,b,a+stride,b+stride,kind)
+        }
+    }
+}
+fn pop_finish(mut m:Mesh,straw:bool,core:u64) {
+    for i in 0u64..m.points.len() {
+        let v=m.points[i]
+        let p=dv(v.p)
+        let n=if i<core {dv(down(dunit(dv(v.n))))} else {dv(v.n)}
+        v.n=down(dunit(if straw {drotx(n,0.166)} else {n}))
+        let pos=if straw {drotx(p,0.166)} else {dadd(p,dp(-11.0,-2.5,0.0))}
+        v.p=over(down(pos),250.0)
+        v.local=v.p
+        m.points.items.set(i,v)
+    }
+    // Cull degenerate triangles at the poles in final scene coordinates.
+    let faces=std.mem.replace(mut m.faces,[])
+    for f in faces { mesh_face(mut m,f.a,f.b,f.c,f.kind) }
+}

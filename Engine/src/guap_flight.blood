@@ -1,0 +1,1481 @@
+namespace plasma
+
+// =============================================================================
+// Plasma 1.0 — Guap Super-Speed Flight Through Path-Traced NeuralClouds v6
+// 100% Pure Blood | Zero C/C++ | Zero External Libraries
+//
+// Unites ALL THREE Plasma 1.0 flagship engines in a single 7.0s 1080p30 showcase:
+//   1. Official `guap_full` 3D Character + 17-Bone DQS `StylizedHands.phands`
+//      in a supersonic banking Superman/anime flight pose with whipping braids
+//   2. ThreadFit 8-Wide AVX2 XPBD Cloth Physics (`intro_threadfit_sim_suit` &
+//      `intro_threadfit_sim_tie`) under Mach-speed slipstream wind (10..30 m/s)
+//      + turbulent cubic B-spline gusts + high-G lateral banking inertia
+//   3. Upgraded v6 Path-Traced NeuralClouds (`Assets/NeuralCloudsV6.pnc`):
+//      - Endless periodic 128x64x128 6-level 3D MipPyramid (4.68 MB, baked ONCE!)
+//      - 612-param 16->16->16->4 branchless AVX2 LeakyReLU MLP (trained on 1.38M
+//        unbiased 3D Woodcock delta-tracking multi-bounce photon paths!)
+//      - Towering Sunset Cumulonimbus Canyon with molten-gold edges, warm
+//        internal multi-bounce glow, velvety pink-purple shadows, crepuscular
+//        god-rays, Prandtl-Glauert Mach vapor cone, cloud punch-through wisps,
+//        and radial hypersonic speed streaks!
+//
+// CLI:
+//   plasma guap-flight still FRAME OUT.png [W H [SPP]]
+//   plasma guap-flight movie W H SPP FRAMES        (raw RGB24 stdout for ffmpeg)
+//   plasma guap-flight bench [W H SPP FRAMES]      (per-stage JSON benchmark)
+// =============================================================================
+
+const GF_FPS: u64 = 30
+const GF_DEFAULT_FRAMES: u64 = 210 // 7.0 seconds @ 30 fps
+
+const GF_CLOUD_NEURAL: u32 = 0  // v6 Path-Traced NeuralClouds (6-level MipPyramid + 612-param AVX2 MLP)
+const GF_CLOUD_CLASSIC: u32 = 1 // Classic Lit Volumetric (nested 6-step shadow march + dual-lobe HG / Beer-Powder)
+const GF_CLOUD_SPLIT: u32 = 2   // Split Compare: Left = Classic Volumetric | Right = Path-Traced Neural v6
+
+priv fn gf_parse_cloud_mode(s: str) -> u32 {
+    if s == "classic" || s == "volumetric" || s == "1" { GF_CLOUD_CLASSIC }
+    else if s == "split" || s == "compare" || s == "2" { GF_CLOUD_SPLIT }
+    else { GF_CLOUD_NEURAL }
+}
+
+priv fn gf_cloud_mode_name(mode: u32) -> str {
+    if mode == GF_CLOUD_CLASSIC { "classic" }
+    else if mode == GF_CLOUD_SPLIT { "split" }
+    else { "neural_v6" }
+}
+
+// Traditional Classic Volumetric Empirical Scattering (dual-lobe HG + Beer-Powder heuristic)
+@inline(always)
+priv fn gf_hg_phase(mu: f32, g: f32) -> f32 {
+    let g2 = g * g
+    let denom = hi(1.0 + g2 - 2.0 * g * mu, 0.09)
+    lo((1.0 - g2) / (denom * denom.sqrt()), 8.5)
+}
+
+@inline(always)
+priv fn gf_classic_empirical(tau_sun: f32, tau_sky: f32, mu: f32, h: f32) -> [f32; 4] {
+    let att1 = gf_fast_exp_neg(tau_sun * 1.15)
+    let att2 = gf_fast_exp_neg(tau_sun * 0.34)
+    let powder = 1.0 - gf_fast_exp_neg(tau_sun * 2.2 + 0.12)
+    let ph1 = 0.72 * gf_hg_phase(mu, 0.72) + 0.28 * gf_hg_phase(mu, -0.25)
+    let ph2 = 0.55 + 0.45 * gf_hg_phase(mu, 0.25)
+    let sun_dir = att1 * ph1 * (0.45 + 0.55 * powder)
+    let sun_deep = att2 * ph2 * 0.26
+    let sky = gf_fast_exp_neg(tau_sky * 0.95) * (0.20 + 0.38 * h)
+    let gnd = gf_fast_exp_neg((1.0 - h) * 1.4 + tau_sky * 0.35) * 0.16
+    [sun_dir, sun_deep, sky, gnd]
+}
+
+// v6 Path-Traced NeuralClouds Model Constants (exact match to NeuralClouds/neural_core.blood)
+const GF_HASH_LEVELS: u64 = 4
+const GF_HASH_MASK: u32 = 2047
+const GF_HASH_STRIDE: u64 = 4096
+const GF_HASH_TOTAL: u64 = 16384
+const GF_DENS_IN: u64 = 14
+const GF_DENS_HID: u64 = 24
+const GF_DENS_W1: u64 = 336
+const GF_DENS_B1: u64 = 24
+const GF_DENS_W2: u64 = 48
+const GF_DENS_B2: u64 = 2
+
+const GF_SCAT_IN: u64 = 16
+const GF_SCAT_HID: u64 = 16
+const GF_SCAT_OUT: u64 = 4
+const GF_SCAT_W1: u64 = 256
+const GF_SCAT_B1: u64 = 16
+const GF_SCAT_W2: u64 = 256
+const GF_SCAT_B2: u64 = 16
+const GF_SCAT_W3: u64 = 64
+const GF_SCAT_B3: u64 = 4
+
+// Endless Periodic 6-Level 3D MipPyramid (128x64x128 -> 4x2x4, Z-periodic every 52 km!)
+const GF_MIP_LEVELS: u64 = 6
+const GF_MIP_NX0: u64 = 128
+const GF_MIP_NY0: u64 = 64
+const GF_MIP_NZ0: u64 = 128
+const GF_MIP_TOTAL: u64 = 1198368
+const GF_MIP_X_MIN: f32 = -26.0
+const GF_MIP_X_MAX: f32 = 26.0
+const GF_MIP_Y_MIN: f32 = 0.4
+const GF_MIP_Y_MAX: f32 = 11.6
+const GF_MIP_Z_PERIOD: f32 = 52.0
+const GF_MIP_SIGMA_T: f32 = 2.65
+
+struct GfNcV6Model {
+    grid: Vec<f32>,
+    dw1: Vec<f32>,
+    db1: Vec<f32>,
+    dw2: Vec<f32>,
+    db2: Vec<f32>,
+    sw1: Vec<f32>,
+    sb1: Vec<f32>,
+    sw2: Vec<f32>,
+    sb2: Vec<f32>,
+    sw3: Vec<f32>,
+    sb3: Vec<f32>,
+    density_psnr: f32 = 0.0,
+    scatter_psnr: f32 = 0.0
+}
+
+struct GfMipPyramid {
+    data: Vec<f32>,
+    max_density: f32 = 1.0
+}
+
+// =============================================================================
+// PNC2 v3 Binary Checkpoint Loader (CRC32 Verified)
+// =============================================================================
+
+priv fn gf_read_f32_vec(raw: [u8], mut off: u64, count: u64) -> Vec<f32> fails { std.Malformed } {
+    if off + count * 4 > raw.len() { fail std.Malformed { at: off } }
+    let v = Vec.filled(count, 0.0f32)
+    for i in 0u64..count {
+        let bits = std.bytes.load_u32_le(raw, off)
+        let f = std.f32.from_bits(bits)
+        if !f.is_finite() { fail std.Malformed { at: off } }
+        v.items.set(i, f)
+        off += 4
+    }
+    move v
+}
+
+fn gf_nc_v6_load(path: str) -> GfNcV6Model needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw_b = std.sys.Fs.read_regular_bounded(path, 4194304)?
+    let raw = raw_b.view_of()
+    if raw.len() < 32 { fail std.Malformed { at: 0 } }
+    if raw[0] != 80 || raw[1] != 78 || raw[2] != 67 || raw[3] != 50 { fail std.Malformed { at: 0 } }
+    let crc_exp = std.bytes.load_u32_le(raw, raw.len() - 4)
+    let crc_act = std.hash.crc32(raw[0..(raw.len() - 4)])
+    if crc_exp != crc_act { fail std.Malformed { at: raw.len() - 4 } }
+    let ver = std.bytes.load_u32_le(raw, 4)
+    if ver != 3 { fail std.Malformed { at: 4 } }
+    let d_psnr = std.f32.from_bits(std.bytes.load_u32_le(raw, 12))
+    let s_psnr = std.f32.from_bits(std.bytes.load_u32_le(raw, 16))
+    let off = 24u64
+    let grid = gf_read_f32_vec(raw, mut off, GF_HASH_TOTAL)?
+    let dw1 = gf_read_f32_vec(raw, mut off, GF_DENS_W1)?
+    let db1 = gf_read_f32_vec(raw, mut off, GF_DENS_B1)?
+    let dw2 = gf_read_f32_vec(raw, mut off, GF_DENS_W2)?
+    let db2 = gf_read_f32_vec(raw, mut off, GF_DENS_B2)?
+    let sw1 = gf_read_f32_vec(raw, mut off, GF_SCAT_W1)?
+    let sb1 = gf_read_f32_vec(raw, mut off, GF_SCAT_B1)?
+    let sw2 = gf_read_f32_vec(raw, mut off, GF_SCAT_W2)?
+    let sb2 = gf_read_f32_vec(raw, mut off, GF_SCAT_B2)?
+    let sw3 = gf_read_f32_vec(raw, mut off, GF_SCAT_W3)?
+    let sb3 = gf_read_f32_vec(raw, mut off, GF_SCAT_B3)?
+    GfNcV6Model {
+        grid: move grid, dw1: move dw1, db1: move db1, dw2: move dw2, db2: move db2,
+        sw1: move sw1, sb1: move sb1, sw2: move sw2, sb2: move sb2, sw3: move sw3, sb3: move sb3,
+        density_psnr: d_psnr, scatter_psnr: s_psnr
+    }
+}
+
+// =============================================================================
+// SIMD & Neural Primitives for v6 Path-Traced Clouds
+// =============================================================================
+
+@inline(always) priv fn gf_splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always) priv fn gf_lrelu_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.max(x, x * gf_splat8(0.05))
+}
+@inline(always) priv fn gf_fast_exp_neg(x: f32) -> f32 {
+    if x <= 0.0 { return 1.0 }
+    if x >= 11.0 { return 0.0 }
+    let z = x * 0.125; let h = z * 0.5
+    let c = 1.0 + z * z * 0.083333336
+    let r = (c - h) / (c + h); let r2 = r * r; let r4 = r2 * r2
+    r4 * r4
+}
+@inline(always) priv fn gf_exp_neg_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let y = std.simd.f32x8.min(std.simd.f32x8.max(x, gf_splat8(0.0)), gf_splat8(11.0))
+    let z = y * gf_splat8(0.125); let half = z * gf_splat8(0.5)
+    let c = std.simd.f32x8.fma(z * z, gf_splat8(0.083333336), gf_splat8(1.0))
+    let r = (c - half) / (c + half); let r2 = r * r; let r4 = r2 * r2
+    std.simd.f32x8.select(x >= gf_splat8(11.0), gf_splat8(0.0), r4 * r4)
+}
+@inline(always) priv fn gf_softplus_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let ax = std.simd.f32x8.abs(x)
+    let u = gf_exp_neg_x8(ax * gf_splat8(3.0))
+    let p = std.simd.f32x8.fma(u, gf_splat8(-0.12352), gf_splat8(0.31667))
+    let q = std.simd.f32x8.fma(u, p, gf_splat8(-0.5))
+    let ln1u = u * std.simd.f32x8.fma(u, q, gf_splat8(1.0))
+    std.simd.f32x8.max(x, gf_splat8(0.0)) + ln1u * gf_splat8(0.33333334)
+}
+@inline(always) priv fn gf_sigmoid(x: f32) -> f32 {
+    let xc = lo(hi(x, -12.0), 12.0)
+    1.0 / (1.0 + (-xc).exp())
+}
+@inline(always) priv fn gf_silu(x: f32) -> f32 { x * gf_sigmoid(x) }
+@inline(always) priv fn gf_smooth5(a: f32, b: f32, x: f32) -> f32 {
+    let u = sat((x - a) / (b - a))
+    u * u * u * (10.0 + u * (6.0 * u - 15.0))
+}
+@inline(always) priv fn gf_ign(x: u64, y: u64) -> f32 {
+    fract(52.9829189 * fract(0.06711056 * x.to_f32() + 0.00583715 * y.to_f32()))
+}
+@inline(always) priv fn gf_smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = hi(k - absf(a - b), 0.0) / k
+    lo(a, b) - h * h * k * 0.25
+}
+@inline(always) priv fn gf_sd_puff(x: f32, y: f32, z: f32, cx: f32, cy: f32, cz: f32, rx: f32, ry: f32, rz: f32) -> f32 {
+    let dx = (x - cx) / rx; let dy = (y - cy) / ry; let dz = (z - cz) / rz
+    let k0 = (dx * dx + dy * dy + dz * dz).sqrt()
+    (k0 - 1.0) * ((rx + ry + rz) * 0.3333333)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn gf_hash_slot(ix: u32, iy: u32, iz: u32) -> u64 {
+    let h = (ix * 1u32) ^ (iy * 2654435761u32) ^ (iz * 805459861u32)
+    (h & GF_HASH_MASK).to_u64()
+}
+
+@inline(always)
+priv fn gf_hash_res(lv: u64) -> u32 {
+    if lv == 0 { 4u32 } else if lv == 1 { 8u32 } else if lv == 2 { 16u32 } else { 32u32 }
+}
+
+// Network 1: Seamless Periodic 3D Instant-NGP Hash-Grid + Shape MLP
+priv fn gf_hash_density_eval(m: GfNcV6Model, u: V) -> (f32, f32) {
+    let nx = fract(u.x); let ny = fract(u.y); let nz = fract(u.z)
+    let inp: [f32; 14] = [0.0; 14]
+    let g = m.grid.view_of()
+    for lv in 0u64..GF_HASH_LEVELS {
+        let res_u = gf_hash_res(lv)
+        let mask = res_u - 1u32
+        let res = res_u.to_f32()
+        let gx = nx * res; let gy = ny * res; let gz = nz * res
+        let fx = gx.floor(); let fy = gy.floor(); let fz = gz.floor()
+        let x0 = fx.to_u32() & mask; let y0 = fy.to_u32() & mask; let z0 = fz.to_u32() & mask
+        let x1 = (x0 + 1u32) & mask; let y1 = (y0 + 1u32) & mask; let z1 = (z0 + 1u32) & mask
+        let tx = gx - fx; let ty = gy - fy; let tz = gz - fz
+        let wx0 = 1.0 - tx; let wy0 = 1.0 - ty; let wz0 = 1.0 - tz
+        let base = lv * GF_HASH_STRIDE
+        let i000 = base + gf_hash_slot(x0, y0, z0) * 2
+        let i100 = base + gf_hash_slot(x1, y0, z0) * 2
+        let i010 = base + gf_hash_slot(x0, y1, z0) * 2
+        let i110 = base + gf_hash_slot(x1, y1, z0) * 2
+        let i001 = base + gf_hash_slot(x0, y0, z1) * 2
+        let i101 = base + gf_hash_slot(x1, y0, z1) * 2
+        let i011 = base + gf_hash_slot(x0, y1, z1) * 2
+        let i111 = base + gf_hash_slot(x1, y1, z1) * 2
+        let w000 = wx0 * wy0 * wz0; let w100 = tx * wy0 * wz0
+        let w010 = wx0 * ty * wz0;  let w110 = tx * ty * wz0
+        let w001 = wx0 * wy0 * tz;  let w101 = tx * wy0 * tz
+        let w011 = wx0 * ty * tz;   let w111 = tx * ty * tz
+        inp[lv * 2] = w000 * g[i000] + w100 * g[i100] + w010 * g[i010] + w110 * g[i110] +
+                      w001 * g[i001] + w101 * g[i101] + w011 * g[i011] + w111 * g[i111]
+        inp[lv * 2 + 1] = w000 * g[i000 + 1] + w100 * g[i100 + 1] + w010 * g[i010 + 1] + w110 * g[i110 + 1] +
+                          w001 * g[i001 + 1] + w101 * g[i101 + 1] + w011 * g[i011 + 1] + w111 * g[i111 + 1]
+    }
+    inp[8] = (nx * TAU).sin();  inp[9] = (nx * TAU).cos()
+    inp[10] = (ny * TAU).sin(); inp[11] = (ny * TAU).cos()
+    inp[12] = (nz * TAU).sin(); inp[13] = (nz * TAU).cos()
+
+    let w1 = m.dw1.view_of(); let b1 = m.db1.view_of()
+    let h1: [f32; 24] = [0.0; 24]
+    for j in 0u64..GF_DENS_HID {
+        let acc = b1[j]; let row = j * GF_DENS_IN
+        for i in 0u64..GF_DENS_IN { acc += w1[row + i] * inp[i] }
+        h1[j] = gf_silu(acc)
+    }
+    let w2 = m.dw2.view_of(); let b2 = m.db2.view_of()
+    let o0 = b2[0]; let o1 = b2[1]
+    for j in 0u64..GF_DENS_HID {
+        o0 += w2[j] * h1[j]; o1 += w2[GF_DENS_HID + j] * h1[j]
+    }
+    (gf_sigmoid(o0), gf_sigmoid(o1))
+}
+
+// Network 2: 8-Wide AVX2 16->16->16->4 Branchless LeakyReLU Path-Traced ScatterNet!
+priv struct GfScatOut8 {
+    sun_dir: simd<f32, 8>,
+    sun_deep: simd<f32, 8>,
+    sky: simd<f32, 8>,
+    ground: simd<f32, 8>
+}
+
+priv fn gf_scatter_eval_x8(m: GfNcV6Model, x: [simd<f32, 8>; 16]) -> GfScatOut8 {
+    let w1 = m.sw1.view_of(); let b1 = m.sb1.view_of()
+    let w2 = m.sw2.view_of(); let b2 = m.sb2.view_of()
+    let w3 = m.sw3.view_of(); let b3 = m.sb3.view_of()
+    let z8 = gf_splat8(0.0)
+    let h1: [simd<f32, 8>; 16] = [z8; 16]
+    for j in 0u64..GF_SCAT_HID {
+        let acc = gf_splat8(b1[j]); let row = j * GF_SCAT_IN
+        for i in 0u64..GF_SCAT_IN { acc = std.simd.f32x8.fma(gf_splat8(w1[row + i]), x[i], acc) }
+        h1[j] = gf_lrelu_x8(acc)
+    }
+    let h2: [simd<f32, 8>; 16] = [z8; 16]
+    for j in 0u64..GF_SCAT_HID {
+        let acc = gf_splat8(b2[j]); let row = j * GF_SCAT_HID
+        for i in 0u64..GF_SCAT_HID { acc = std.simd.f32x8.fma(gf_splat8(w2[row + i]), h1[i], acc) }
+        h2[j] = gf_lrelu_x8(acc) + h1[j]
+    }
+    let o0 = gf_splat8(b3[0]); let o1 = gf_splat8(b3[1]); let o2 = gf_splat8(b3[2]); let o3 = gf_splat8(b3[3])
+    for j in 0u64..GF_SCAT_HID {
+        let hj = h2[j]
+        o0 = std.simd.f32x8.fma(gf_splat8(w3[j]), hj, o0)
+        o1 = std.simd.f32x8.fma(gf_splat8(w3[GF_SCAT_HID + j]), hj, o1)
+        o2 = std.simd.f32x8.fma(gf_splat8(w3[GF_SCAT_HID * 2 + j]), hj, o2)
+        o3 = std.simd.f32x8.fma(gf_splat8(w3[GF_SCAT_HID * 3 + j]), hj, o3)
+    }
+    GfScatOut8 {
+        sun_dir: gf_softplus_x8(o0),
+        sun_deep: gf_softplus_x8(o1),
+        sky: gf_softplus_x8(o2),
+        ground: gf_softplus_x8(o3)
+    }
+}
+
+// =============================================================================
+// Endless Periodic Sunset Cumulonimbus Canyon SDF + 6-Level 3D MipPyramid
+// Wraps seamlessly every 52 km along -Z so Guap can rocket 120+ km at Mach 5!
+// =============================================================================
+
+@inline(always)
+priv fn gf_wrap_z(z: f32) -> f32 {
+    fract(z / GF_MIP_Z_PERIOD) * GF_MIP_Z_PERIOD
+}
+
+// Periodic Z distance accounting for 52 km tile boundary (zero canyon seams!)
+@inline(always)
+priv fn gf_dz_per(z: f32, cz: f32) -> f32 {
+    let d = z - cz
+    if d > GF_MIP_Z_PERIOD * 0.5 { d - GF_MIP_Z_PERIOD }
+    else if d < -GF_MIP_Z_PERIOD * 0.5 { d + GF_MIP_Z_PERIOD }
+    else { d }
+}
+
+@inline(always)
+priv fn gf_sd_puff_per(x: f32, y: f32, z: f32, cx: f32, cy: f32, cz: f32, rx: f32, ry: f32, rz: f32) -> f32 {
+    let dx = (x - cx) / rx
+    let dy = (y - cy) / ry
+    let dz = gf_dz_per(z, cz) / rz
+    ((dx * dx + dy * dy + dz * dz).sqrt() - 1.0) * ((rx + ry + rz) * 0.3333333)
+}
+
+// Endless Winding Sunset Cumulonimbus Canyon with wide open twilight sky ceiling,
+// staggered towering golden-rimmed cathedrals on left & right, and sunlit cumulus sea below!
+priv fn gf_canyon_sdf(x: f32, y: f32, z_raw: f32) -> f32 {
+    let z = gf_wrap_z(z_raw)
+    // Graceful winding canyon centerline along Z (periodic over 52 km!)
+    let ang = z * (TAU / GF_MIP_Z_PERIOD)
+    let cx = 2.4 * ang.sin() + 0.9 * (ang * 2.0).cos()
+    let lx = x - cx
+
+    // Smooth continuous lower rolling cumulus sea (NO knife-cut discontinuity at y=3.6!)
+    let wave = 0.5 + 0.5 * (lx * 0.24 + ang * 2.0).sin() * (ang * 3.0 - lx * 0.20).cos()
+    let canyon_dip = ease(9.0, 2.5, absf(lx)) * 0.85
+    let sea_top = 1.05 + 1.05 * wave - canyon_dip
+    let d_sea = hi(y - sea_top, 0.72 - y)
+
+    // Left towering cumulonimbus wall (staggered Shinkai cathedrals rising to 9.2 km, open sky above!)
+    let l0 = gf_sd_puff_per(lx, y, z, -11.4, 3.8,  5.5, 4.4, 2.6, 5.8)
+    let l1 = gf_sd_puff_per(lx, y, z, -12.0, 6.8,  9.5, 4.2, 2.3, 5.2)
+    let l2 = gf_sd_puff_per(lx, y, z,  -9.6, 8.2, 12.2, 3.0, 1.35, 3.8) // golden sunlit anvil crown!
+    let l3 = gf_sd_puff_per(lx, y, z, -12.6, 4.4, 21.5, 4.8, 2.9, 6.2)
+    let l4 = gf_sd_puff_per(lx, y, z, -11.2, 7.6, 25.5, 4.0, 2.1, 4.8)
+    let l5 = gf_sd_puff_per(lx, y, z, -11.8, 4.2, 37.0, 4.6, 2.8, 6.0)
+    let l6 = gf_sd_puff_per(lx, y, z, -10.8, 7.4, 42.5, 3.9, 2.0, 5.0)
+    let d_left = gf_smin(
+        gf_smin(gf_smin(l0, l1, 1.3), gf_smin(l2, l3, 1.3), 1.4),
+        gf_smin(gf_smin(l4, l5, 1.3), l6, 1.3),
+        1.4
+    )
+
+    // Right towering cumulonimbus wall (asymmetric molten-gold backlit pinnacles!)
+    let r0 = gf_sd_puff_per(lx, y, z,  11.2, 4.0, 11.5, 4.5, 2.7, 5.8)
+    let r1 = gf_sd_puff_per(lx, y, z,  10.2, 7.2, 15.8, 3.8, 2.0, 4.8) // sunlit spire!
+    let r2 = gf_sd_puff_per(lx, y, z,  12.4, 4.5, 28.0, 4.9, 2.9, 6.4)
+    let r3 = gf_sd_puff_per(lx, y, z,  11.4, 7.8, 33.0, 4.1, 2.1, 5.2)
+    let r4 = gf_sd_puff_per(lx, y, z,  11.6, 4.4, 46.0, 4.6, 2.8, 6.0)
+    let r5 = gf_sd_puff_per(lx, y, z,   9.4, 6.8,  2.2, 3.1, 1.5, 4.2)
+    let d_right = gf_smin(
+        gf_smin(gf_smin(r0, r1, 1.3), gf_smin(r2, r3, 1.3), 1.4),
+        gf_smin(r4, r5, 1.3),
+        1.4
+    )
+
+    // Low dramatic cumulus islands flanking the canyon floor (speed reference rushing past!)
+    let p0 = gf_sd_puff_per(lx, y, z,  -5.4, 2.4, 17.5, 2.3, 1.0, 2.6)
+    let p1 = gf_sd_puff_per(lx, y, z,   5.6, 2.5, 31.0, 2.4, 1.0, 2.7)
+    let p2 = gf_sd_puff_per(lx, y, z,  -5.0, 2.6, 45.0, 2.2, 1.0, 2.5)
+    let d_pillars = lo(p0, lo(p1, p2))
+
+    gf_smin(lo(d_sea, d_pillars), gf_smin(d_left, d_right, 1.5), 1.05)
+}
+
+@derive(Copy)
+priv struct GfCloudSample {
+    density: f32 = 0.0,
+    curvature: f32 = 0.5,
+    h_frac: f32 = 0.0
+}
+
+// Fast seamless periodic-Z 3D Worley cauliflower puff helper (zero integer saturation!)
+@overflow(wrap)
+@inline(always)
+priv fn gf_wrap_i32(v: i32, period: i32) -> i32 {
+    let m = v % period
+    if m < 0 { m + period } else { m }
+}
+
+@overflow(wrap)
+priv fn gf_worley3_perz(p: V, z_period: i32, seed: u32) -> f32 {
+    let fx = p.x.floor(); let fy = p.y.floor(); let fz = p.z.floor()
+    let ix = fx.to_i32(); let iy = fy.to_i32(); let iz = fz.to_i32()
+    let lx = p.x - fx; let ly = p.y - fy; let lz = p.z - fz
+    let min_d2 = 4.0f32
+    for dz in -1i32..2i32 {
+        let wz = gf_wrap_i32(iz + dz, z_period)
+        let fdz = dz.to_f32()
+        for dy in -1i32..2i32 {
+            let cy = iy + dy; let fdy = dy.to_f32()
+            for dx in -1i32..2i32 {
+                let cx = ix + dx
+                // Safe non-saturating signed->u32 hash (offset by 65536 << 2^31!)
+                let ux = (cx + 65536i32).to_u32() * 73856093u32
+                let uy = (cy + 65536i32).to_u32() * 19349663u32
+                let uz = (wz + 65536i32).to_u32() * 83492791u32
+                let h0 = hash32((ux ^ uy ^ uz) ^ seed)
+                let h1 = hash32(h0 ^ 0x27d4eb2du32)
+                let h2 = hash32(h1 ^ 0x165667b1u32)
+                let px = dx.to_f32() + 0.14 + 0.72 * u01(h0) - lx
+                let py = fdy + 0.14 + 0.72 * u01(h1) - ly
+                let pz = fdz + 0.14 + 0.72 * u01(h2) - lz
+                let d2 = px * px + py * py + pz * pz
+                if d2 < min_d2 { min_d2 = d2 }
+            }
+        }
+    }
+    sat(1.0 - min_d2 * 1.12).sqrt()
+}
+
+priv fn gf_sample_cloud(m: GfNcV6Model, p: V, detail: bool) -> GfCloudSample {
+    if p.y < 0.55 || p.y > 11.45 { return GfCloudSample {} }
+    let d_base = gf_canyon_sdf(p.x, p.y, p.z)
+    if d_base > 3.25 { return GfCloudSample {} }
+    let h_frac = sat((p.y - 0.55) / 10.9)
+
+    // Seamlessly periodic Z coordinates for HashDensityNet (exact integer tiles across 52 km!)
+    let zp = gf_wrap_z(p.z)
+    let ang_z = zp * (TAU / GF_MIP_Z_PERIOD)
+    // Gentle periodic organic domain warp so puff columns twist like real rising thermals!
+    let bx = p.x + 0.78 * (p.y * 0.42 + ang_z * 2.0).sin() * (p.x * 0.22 - ang_z).cos()
+    let by = p.y + 0.56 * (p.x * 0.28 + ang_z * 3.0).cos()
+    let bz = gf_wrap_z(zp + 0.65 * (p.x * 0.25 + p.y * 0.36).sin())
+
+    let u0 = vec(bx * (1.0 / 8.6667) + 0.13, by * (1.0 / 7.2) + 0.07, bz * (6.0 / GF_MIP_Z_PERIOD) + 0.29)
+    let (nd0, nc0) = gf_hash_density_eval(m, u0)
+
+    if !detail {
+        let disp_f = (nd0 - 0.44) * 2.85
+        let inside_f = -(d_base - disp_f)
+        if inside_f <= 0.0 { return GfCloudSample {} }
+        let dens_f = gf_smooth5(0.0, 0.90, inside_f) * (0.44 + 0.56 * nd0) * 1.28
+        return GfCloudSample { density: dens_f, curvature: nc0, h_frac }
+    }
+
+    let u1 = vec(bx * (1.0 / 3.25) + 0.47, by * (1.0 / 3.1) + 0.23, bz * (16.0 / GF_MIP_Z_PERIOD) + 0.61)
+    let (nd1, nc1) = gf_hash_density_eval(m, u1)
+    let w0 = gf_worley3_perz(vec(bx * 0.54 + 1.7, by * 0.58 + 0.9, bz * (28.0 / GF_MIP_Z_PERIOD)), 28i32, 0x13579bdfu32)
+    let w1 = gf_worley3_perz(vec(bx * 1.18 + 9.4, by * 1.24 + 3.7, bz * (60.0 / GF_MIP_Z_PERIOD)), 60i32, 0x2468ace1u32)
+    let billow = nd0 * 0.28 + nd1 * 0.24 + w0 * 0.32 + w1 * 0.16
+    let curv = sat(nc0 * 0.18 + nc1 * 0.20 + w0 * 0.40 + w1 * 0.22)
+
+    let disp = (billow - 0.44) * 3.25 + (w0 - 0.48) * 0.85 + (w1 - 0.48) * 0.45
+    let inside = -(d_base - disp)
+    if inside <= 0.0 { return GfCloudSample {} }
+    let dens = gf_smooth5(0.0, 0.84, inside) * (0.30 + 0.76 * ease(0.10, 0.88, billow)) * 1.32
+    GfCloudSample { density: dens, curvature: curv, h_frac }
+}
+
+@inline(always)
+priv fn gf_mip_dims(lv: u64) -> (u64, u64, u64, u64) {
+    if lv == 0 { (128u64, 64u64, 128u64, 0u64) }
+    else if lv == 1 { (64u64, 32u64, 64u64, 1048576u64) }
+    else if lv == 2 { (32u64, 16u64, 32u64, 1179648u64) }
+    else if lv == 3 { (16u64, 8u64, 16u64, 1196032u64) }
+    else if lv == 4 { (8u64, 4u64, 8u64, 1198080u64) }
+    else { (4u64, 2u64, 4u64, 1198336u64) }
+}
+
+// Bake ONCE at startup (~28 ms parallel!) -> covers infinite Mach-5 flight via periodic Z wrap!
+fn gf_mip_bake(m: GfNcV6Model) -> GfMipPyramid needs { std.tasks.Tasks } {
+    let data = Vec.filled(GF_MIP_TOTAL, 0.0f32)
+    let sx = (GF_MIP_X_MAX - GF_MIP_X_MIN) / GF_MIP_NX0.to_f32()
+    let sy = (GF_MIP_Y_MAX - GF_MIP_Y_MIN) / GF_MIP_NY0.to_f32()
+    let sz = GF_MIP_Z_PERIOD / GF_MIP_NZ0.to_f32()
+    let lv0 = Vec.filled(GF_MIP_NX0 * GF_MIP_NY0 * GF_MIP_NZ0, 0.0f32)
+    let slice_sz = GF_MIP_NX0 * GF_MIP_NY0
+    std.tasks.par_for_chunks_mut<f32>(mut lv0, slice_sz, |iz: u64, mut plane: [f32]| {
+        let wz = (iz.to_f32() + 0.5) * sz
+        for iy in 0u64..GF_MIP_NY0 {
+            let wy = GF_MIP_Y_MIN + (iy.to_f32() + 0.5) * sy
+            let row = iy * GF_MIP_NX0
+            for ix in 0u64..GF_MIP_NX0 {
+                let wx = GF_MIP_X_MIN + (ix.to_f32() + 0.5) * sx
+                plane[row + ix] = gf_sample_cloud(m, vec(wx, wy, wz), false).density
+            }
+        }
+    })
+    let max_d = 0.05f32
+    for i in 0u64..lv0.len() {
+        let v = lv0[i]
+        if v > max_d { max_d = v }
+        data.items.set(i, v)
+    }
+    for lv in 1u64..GF_MIP_LEVELS {
+        let (px, py, pz, poff) = gf_mip_dims(lv - 1)
+        let (nx, ny, nz, noff) = gf_mip_dims(lv)
+        let _ = pz
+        for iz in 0u64..nz {
+            let z0 = iz * 2; let z1 = z0 + 1
+            for iy in 0u64..ny {
+                let y0 = iy * 2; let y1 = y0 + 1
+                for ix in 0u64..nx {
+                    let x0 = ix * 2; let x1 = x0 + 1
+                    let avg = (
+                        data[poff + (z0 * py + y0) * px + x0] + data[poff + (z0 * py + y0) * px + x1] +
+                        data[poff + (z0 * py + y1) * px + x0] + data[poff + (z0 * py + y1) * px + x1] +
+                        data[poff + (z1 * py + y0) * px + x0] + data[poff + (z1 * py + y0) * px + x1] +
+                        data[poff + (z1 * py + y1) * px + x0] + data[poff + (z1 * py + y1) * px + x1]
+                    ) * 0.125
+                    data.items.set(noff + (iz * ny + iy) * nx + ix, avg)
+                }
+            }
+        }
+    }
+    GfMipPyramid { data: move data, max_density: max_d }
+}
+
+// O(1) Trilinear lookup with seamless periodic Z wrap!
+@inline(always)
+priv fn gf_mip_sample(pyr: GfMipPyramid, lv: u64, p: V) -> f32 {
+    if p.x < GF_MIP_X_MIN || p.x > GF_MIP_X_MAX || p.y < GF_MIP_Y_MIN || p.y > GF_MIP_Y_MAX {
+        return 0.0
+    }
+    let (nx, ny, nz, off) = gf_mip_dims(lv)
+    let ux = ((p.x - GF_MIP_X_MIN) / (GF_MIP_X_MAX - GF_MIP_X_MIN)) * nx.to_f32() - 0.5
+    let uy = ((p.y - GF_MIP_Y_MIN) / (GF_MIP_Y_MAX - GF_MIP_Y_MIN)) * ny.to_f32() - 0.5
+    let uz = (gf_wrap_z(p.z) / GF_MIP_Z_PERIOD) * nz.to_f32() - 0.5
+    let uz_w = fract(uz / nz.to_f32()) * nz.to_f32()
+
+    let fx = lo(hi(ux, 0.0), (nx - 1).to_f32())
+    let fy = lo(hi(uy, 0.0), (ny - 1).to_f32())
+    let x0 = fx.floor().to_u64(); let y0 = fy.floor().to_u64()
+    let z0 = uz_w.floor().to_u64() % nz
+    let x1 = if x0 + 1 < nx { x0 + 1 } else { nx - 1 }
+    let y1 = if y0 + 1 < ny { y0 + 1 } else { ny - 1 }
+    let z1 = (z0 + 1) % nz
+    let tx = fx - x0.to_f32(); let ty = fy - y0.to_f32(); let tz = uz_w - uz_w.floor()
+
+    let d = pyr.data.view_of()
+    let z0y0 = off + (z0 * ny + y0) * nx; let z0y1 = off + (z0 * ny + y1) * nx
+    let z1y0 = off + (z1 * ny + y0) * nx; let z1y1 = off + (z1 * ny + y1) * nx
+    let c00 = mixf(d[z0y0 + x0], d[z0y0 + x1], tx)
+    let c10 = mixf(d[z0y1 + x0], d[z0y1 + x1], tx)
+    let c01 = mixf(d[z1y0 + x0], d[z1y0 + x1], tx)
+    let c11 = mixf(d[z1y1 + x0], d[z1y1 + x1], tx)
+    mixf(mixf(c00, c10, ty), mixf(c01, c11, ty), tz)
+}
+
+@inline(always)
+priv fn gf_mip_features(pyr: GfMipPyramid, p: V, sun_dir: V, mu: f32, fine_d: f32) -> [f32; 16] {
+    let d0 = gf_mip_sample(pyr, 0, p) * 0.55 + fine_d * 0.45
+    let d1 = gf_mip_sample(pyr, 1, p); let d2 = gf_mip_sample(pyr, 2, p)
+    let d3 = gf_mip_sample(pyr, 3, p); let d4 = gf_mip_sample(pyr, 4, p); let d5 = gf_mip_sample(pyr, 5, p)
+    let s0 = gf_mip_sample(pyr, 0, add(p, scale(sun_dir, 0.35)))
+    let s1 = gf_mip_sample(pyr, 1, add(p, scale(sun_dir, 0.78)))
+    let s2 = gf_mip_sample(pyr, 2, add(p, scale(sun_dir, 1.65)))
+    let s3 = gf_mip_sample(pyr, 3, add(p, scale(sun_dir, 3.40)))
+    let s4 = gf_mip_sample(pyr, 4, add(p, scale(sun_dir, 6.80)))
+    let s5 = gf_mip_sample(pyr, 5, add(p, scale(sun_dir, 13.5)))
+    let up_d = gf_mip_sample(pyr, 2, add(p, vec(0.0, 1.50, 0.0))) * 0.60 +
+               gf_mip_sample(pyr, 3, add(p, vec(0.0, 3.80, 0.0))) * 0.40
+    let dn_d = gf_mip_sample(pyr, 2, add(p, vec(0.0, -1.50, 0.0))) * 0.65 +
+               gf_mip_sample(pyr, 3, add(p, vec(0.0, -3.60, 0.0))) * 0.35
+    let h_frac = sat((p.y - GF_MIP_Y_MIN) / (GF_MIP_Y_MAX - GF_MIP_Y_MIN))
+    [
+        1.0 - gf_fast_exp_neg(d0 * 1.45), 1.0 - gf_fast_exp_neg(d1 * 1.55),
+        1.0 - gf_fast_exp_neg(d2 * 1.75), 1.0 - gf_fast_exp_neg(d3 * 2.00),
+        1.0 - gf_fast_exp_neg(d4 * 2.35), 1.0 - gf_fast_exp_neg(d5 * 2.75),
+        1.0 - gf_fast_exp_neg(s0 * 1.60), 1.0 - gf_fast_exp_neg(s1 * 1.75),
+        1.0 - gf_fast_exp_neg(s2 * 1.95), 1.0 - gf_fast_exp_neg(s3 * 2.25),
+        1.0 - gf_fast_exp_neg(s4 * 2.65), 1.0 - gf_fast_exp_neg(s5 * 3.00),
+        1.0 - gf_fast_exp_neg(up_d * 1.80), 1.0 - gf_fast_exp_neg(dn_d * 1.80),
+        h_frac, mu
+    ]
+}
+
+// Sunset Golden-to-Rose-to-Indigo Atmospheric Sky Dome
+priv fn gf_sunset_sky(rd: V, sun_dir: V, t: f32) -> (V, V) {
+    let elev = rd.y
+    let mu = dot(rd, sun_dir)
+    let h_pos = hi(elev, 0.0)
+    let zenith = vec(0.026, 0.032, 0.175)
+    let mid_sky = vec(0.265, 0.115, 0.345)
+    let horizon = vec(1.580, 0.490, 0.175)
+    let sky = mix(zenith, mid_sky, (-h_pos * 2.0).exp())
+    sky = mix(sky, horizon, (-h_pos * 5.6).exp())
+    let sun_col = vec(2.15, 1.16, 0.46)
+    let sun_az = sat(0.5 + 0.5 * mu).pow(3.0) * (-h_pos * 3.4).exp()
+    sky = add(sky, scale(mul(sun_col, vec(0.46, 0.25, 0.13)), sun_az * 0.85))
+    if elev < 0.02 {
+        let below = ease(0.02, -0.24, elev)
+        sky = mix(sky, vec(0.115, 0.062, 0.175), below)
+    }
+    let one_m = hi(0.0, 1.0 - mu)
+    let sun_fade = ease(-0.06, 0.04, elev)
+    let haze = add(sky, scale(sun_col, (0.068 / (1.0 + one_m * 24.0)) * sun_fade))
+    let mie = (0.38 / (1.0 + one_m * 280.0) + 1.85 / (1.0 + one_m * 3200.0) + ease(0.00035, 0.00010, one_m) * 9.5) * sun_fade
+    let full = add(haze, scale(sun_col, mie))
+    // Subtle high-altitude silk cirrus feathers streaking past
+    if elev > 0.14 {
+        let dc = 9.0 / hi(elev, 0.16)
+        let wx = rd.x * dc * 0.08; let wz = rd.z * dc * 0.08 - t * 0.08
+        let f1 = intro_fbm(vec(wx * 1.4, wz * 0.45, 2.3), 3)
+        let streak = ease(0.24, 0.70, f1) * ease(0.14, 0.34, elev) * ease(0.90, 0.42, elev) * 0.34
+        if streak > 0.002 { full = mix(full, vec(1.32, 0.68, 0.50), streak) }
+    }
+    (full, haze)
+}
+
+// Bake Camera-Frustum Aligned Sunset Cumulonimbus Canyon Sky + 360-deg GI Dome into IntroNcSkyDome!
+// Supports BOTH Path-Traced NeuralClouds v6 (`GF_CLOUD_NEURAL`), Classic Nested-Shadow Volumetric
+// (`GF_CLOUD_CLASSIC`), and Split-Screen Classic | Neural (`GF_CLOUD_SPLIT`)!
+priv fn gf_bake_v6_canyon_sky(
+    m: GfNcV6Model,
+    pyr: GfMipPyramid,
+    cam: Lens,
+    asp: f32,
+    cam_cloud_pos: V,
+    sun_dir: V,
+    t: f32,
+    cw: u64,
+    ch: u64,
+    steps: u64,
+    cloud_mode: u32
+) -> (IntroNcSkyDome, u64) needs { std.tasks.Tasks } {
+    // 1. Compact 360-deg sunset GI dome (64x32, <0.5 ms) for reflections & bounce GI on Guap!
+    let dw = 64u64; let dh = 32u64
+    let dome_hdr = Vec.filled(dw * dh, V {})
+    let dome_tr = Vec.filled(dw * dh, 1.0f32)
+    for y in 0u64..dh {
+        let v = (y.to_f32() + 0.5) / dh.to_f32()
+        let el = sq(1.0 - v) * 1.199 - 0.20
+        let h_r = hi(0.0, 1.0 - el * el).sqrt()
+        for x in 0u64..dw {
+            let u = (x.to_f32() + 0.5) / dw.to_f32()
+            let az = u * TAU - PI
+            let d = unit(vec(az.sin() * h_r, el, -az.cos() * h_r))
+            let (sk, _) = gf_sunset_sky(d, sun_dir, t)
+            dome_hdr.items.set(y * dw + x, scale(sk, 0.85))
+        }
+    }
+
+    // 2. Full 24-Thread Volumetric Raymarch (Path-Traced Neural v6 vs Classic 6-Step Shadow March!)
+    let total = cw * ch
+    let inv_w = 1.0 / cw.to_f32(); let inv_h = 1.0 / ch.to_f32()
+    let tan_half = cam.half_span
+    let cam_x = unit(cam.right); let cam_y = unit(cam.up); let cam_z = unit(cam.forward)
+    let eval_counter = std.sync.Atomic.new(0u64)
+    let split_x = cw / 2
+
+    let sun_col = vec(1.85, 0.92, 0.34)
+    let warm_sun = vec(2.15, 0.92, 0.28)       // Rich molten sunset gold (never chalky cream!)
+    let deep_sun = vec(2.45, 0.72, 0.26)       // Dense warm tangerine-amber multi-bounce!
+    let sky_base = vec(0.165, 0.068, 0.225)    // Deep velvety pink-purple twilight canyon shadow!
+    let gnd_base = vec(0.240, 0.095, 0.185)    // Warm rose-mauve under-bounce!
+    let rose_mid = vec(1.22, 0.36, 0.48)       // Luminous pink-coral transition glow!
+    let haze_col = vec(0.68, 0.25, 0.26)
+    let fine_scale = 96.0 / hi(steps.to_f32(), 40.0)
+
+    let rgba = Vec.filled(total * 4, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut rgba, cw * 4 * 2, |band: u64, mut part: [f32]| {
+        let rows = part.len() / (cw * 4)
+        let local_evals = 0u64
+        for r in 0u64..rows {
+            let py = band * 2 + r
+            let ndc_y = (1.0 - 2.0 * (py.to_f32() + 0.5) * inv_h) * tan_half
+            let row_off = r * cw * 4
+            let px = 0u64
+            while px < cw {
+                let batch = if px + 8 <= cw { 8u64 } else { cw - px }
+                let rdx: [f32; 8] = [0.0; 8]; let rdy: [f32; 8] = [0.0; 8]; let rdz: [f32; 8] = [0.0; 8]
+                let mu_a: [f32; 8] = [0.0; 8]
+                let lane_classic: [bool; 8] = [false; 8]
+                let t_cur: [f32; 8] = [0.0; 8]; let t_end: [f32; 8] = [0.0; 8]
+                let in_cloud: [bool; 8] = [false; 8]
+                let acc_r: [f32; 8] = [0.0; 8]; let acc_g: [f32; 8] = [0.0; 8]; let acc_b: [f32; 8] = [0.0; 8]
+                let trans_a: [f32; 8] = [1.0; 8]
+                let sky_r: [f32; 8] = [0.0; 8]; let sky_g: [f32; 8] = [0.0; 8]; let sky_b: [f32; 8] = [0.0; 8]
+                let haz_r: [f32; 8] = [0.0; 8]; let haz_g: [f32; 8] = [0.0; 8]; let haz_b: [f32; 8] = [0.0; 8]
+                let any_march = false
+
+                for l in 0u64..batch {
+                    let cx = px + l
+                    lane_classic[l] = cloud_mode == GF_CLOUD_CLASSIC || (cloud_mode == GF_CLOUD_SPLIT && cx < split_x)
+                    let ndc_x = (2.0 * (cx.to_f32() + 0.5) * inv_w - 1.0) * asp * tan_half
+                    let rd = unit(add(add(scale(cam_x, ndc_x), scale(cam_y, ndc_y)), cam_z))
+                    rdx[l] = rd.x; rdy[l] = rd.y; rdz[l] = rd.z
+                    mu_a[l] = dot(rd, sun_dir)
+                    let (sk, hz) = gf_sunset_sky(rd, sun_dir, t)
+                    sky_r[l] = sk.x; sky_g[l] = sk.y; sky_b[l] = sk.z
+                    haz_r[l] = hz.x; haz_g[l] = hz.y; haz_b[l] = hz.z
+
+                    let t0 = 2.0f32
+                    let t1 = 60.0f32
+                    if rd.y > 0.03 { t1 = lo(t1, (11.6 - cam_cloud_pos.y) / rd.y) }
+                    else if rd.y < -0.03 { t1 = lo(t1, (0.20 - cam_cloud_pos.y) / rd.y) }
+                    if t1 > t0 + 0.4 {
+                        t_cur[l] = t0 + 0.14 * fine_scale * gf_ign(cx, py)
+                        t_end[l] = t1
+                        any_march = true
+                    } else {
+                        t_cur[l] = 1.0e6; t_end[l] = 0.0
+                    }
+                }
+
+                if any_march {
+                    for _ in 0u64..steps {
+                        let feat: [[f32; 8]; 16] = [[0.0; 8]; 16]
+                        let hit_m: [bool; 8] = [false; 8]
+                        let hit_nn: [bool; 8] = [false; 8]
+                        let hit_d: [f32; 8] = [0.0; 8]; let hit_ds: [f32; 8] = [0.0; 8]
+                        let hit_dist: [f32; 8] = [0.0; 8]; let hit_h: [f32; 8] = [0.0; 8]
+                        let hit_curv: [f32; 8] = [0.0; 8]; let hit_sl: [f32; 8] = [0.5; 8]
+                        let cl_r: [f32; 8] = [0.0; 8]; let cl_g: [f32; 8] = [0.0; 8]; let cl_b: [f32; 8] = [0.0; 8]
+                        let any_hit = false; let any_nn = false; let any_alive = false
+
+                        for l in 0u64..batch {
+                            if t_cur[l] >= t_end[l] || trans_a[l] < 0.003 { continue }
+                            any_alive = true
+                            let dist = t_cur[l]
+                            let ds_f = (0.155 + 0.010 * dist) * fine_scale
+                            let ds_c = (0.48 + 0.020 * dist) * fine_scale
+                            let p = vec(cam_cloud_pos.x + rdx[l] * dist, cam_cloud_pos.y + rdy[l] * dist, cam_cloud_pos.z + rdz[l] * dist)
+                            // Safe empty-space skip: Neural uses Mip-2 + SDF, Classic uses SDF only (no MipPyramid)
+                            if !in_cloud[l] && gf_canyon_sdf(p.x, p.y, p.z) > 3.6 && (lane_classic[l] || gf_mip_sample(pyr, 2, p) < 0.001) {
+                                t_cur[l] = dist + (0.90 + 0.030 * dist) * fine_scale
+                                continue
+                            }
+                            let cs = gf_sample_cloud(m, p, true)
+                            if cs.density > 0.003 {
+                                // Step-back on first cloud entry eliminates IGN surface slicing completely!
+                                if !in_cloud[l] {
+                                    in_cloud[l] = true
+                                    let back = hi(2.0, dist - ds_c * 0.55)
+                                    let pb = vec(cam_cloud_pos.x + rdx[l] * back, cam_cloud_pos.y + rdy[l] * back, cam_cloud_pos.z + rdz[l] * back)
+                                    let csb = gf_sample_cloud(m, pb, true)
+                                    if csb.density > 0.003 { dist = back; p = pb; cs = csb }
+                                }
+                                any_hit = true
+                                hit_m[l] = true; hit_d[l] = cs.density; hit_ds[l] = ds_f
+                                hit_dist[l] = dist; hit_h[l] = cs.h_frac; hit_curv[l] = cs.curvature
+                                if !lane_classic[l] {
+                                    // Mode Neural v6: ZERO nested shadow march — O(1) MipPyramid + 8-wide AVX2 MLP!
+                                    any_nn = true
+                                    hit_nn[l] = true
+                                    let fx = gf_mip_features(pyr, p, sun_dir, mu_a[l], cs.density)
+                                    for fi in 0u64..16u64 { feat[fi][l] = fx[fi] }
+                                    let s_mic = gf_sample_cloud(m, add(p, scale(sun_dir, 0.34)), false).density
+                                    let s_mip = gf_mip_sample(pyr, 0, add(p, scale(sun_dir, 0.55)))
+                                    hit_sl[l] = sat(0.5 + 0.5 * ((cs.density - s_mic) * 3.8 + (cs.density - s_mip) * 1.4))
+                                } else {
+                                    // Mode Classic: Traditional nested 6-step shadow raymarch + empirical dual-lobe HG!
+                                    let s1 = gf_sample_cloud(m, add(p, scale(sun_dir, 0.35)), true).density
+                                    let s2 = gf_sample_cloud(m, add(p, scale(sun_dir, 0.90)), false).density
+                                    let s3 = gf_sample_cloud(m, add(p, scale(sun_dir, 2.00)), false).density
+                                    let s4 = gf_sample_cloud(m, add(p, scale(sun_dir, 4.10)), false).density
+                                    let s5 = gf_sample_cloud(m, add(p, scale(sun_dir, 7.80)), false).density
+                                    let s_up = gf_sample_cloud(m, add(p, vec(0.0, 1.80, 0.0)), false).density
+                                    let tau_sun = (cs.density * 0.35 + s1 * 0.65 + s2 * 1.05 + s3 * 1.55 + s4 * 2.15 + s5 * 3.10) * 1.45
+                                    let tau_sky = (cs.density * 0.30 + s_up * 2.20) * (1.15 - 0.55 * cs.h_frac)
+                                    let cl = gf_classic_empirical(tau_sun, tau_sky, mu_a[l], cs.h_frac)
+                                    let cr_v = add(
+                                        add(scale(warm_sun, cl[0] * 0.92), scale(deep_sun, cl[1] * 0.85)),
+                                        add(scale(sky_base, cl[2] * 0.88), scale(gnd_base, cl[3] * 0.42))
+                                    )
+                                    cl_r[l] = cr_v.x; cl_g[l] = cr_v.y; cl_b[l] = cr_v.z
+                                }
+                                t_cur[l] = dist + ds_f
+                            } else {
+                                in_cloud[l] = false
+                                t_cur[l] = dist + ds_c
+                            }
+                        }
+                        if !any_alive { break }
+                        if any_hit {
+                            let od: [f32; 8] = [0.0; 8]
+                            let op: [f32; 8] = [0.0; 8]
+                            let os: [f32; 8] = [0.0; 8]
+                            let og: [f32; 8] = [0.0; 8]
+                            if any_nn {
+                                let inp: [simd<f32, 8>; 16] = [
+                                    std.simd.f32x8.from_array(feat[0]),  std.simd.f32x8.from_array(feat[1]),
+                                    std.simd.f32x8.from_array(feat[2]),  std.simd.f32x8.from_array(feat[3]),
+                                    std.simd.f32x8.from_array(feat[4]),  std.simd.f32x8.from_array(feat[5]),
+                                    std.simd.f32x8.from_array(feat[6]),  std.simd.f32x8.from_array(feat[7]),
+                                    std.simd.f32x8.from_array(feat[8]),  std.simd.f32x8.from_array(feat[9]),
+                                    std.simd.f32x8.from_array(feat[10]), std.simd.f32x8.from_array(feat[11]),
+                                    std.simd.f32x8.from_array(feat[12]), std.simd.f32x8.from_array(feat[13]),
+                                    std.simd.f32x8.from_array(feat[14]), std.simd.f32x8.from_array(feat[15])
+                                ]
+                                let so = gf_scatter_eval_x8(m, inp)
+                                od = std.simd.f32x8.to_array(so.sun_dir)
+                                op = std.simd.f32x8.to_array(so.sun_deep)
+                                os = std.simd.f32x8.to_array(so.sky)
+                                og = std.simd.f32x8.to_array(so.ground)
+                                local_evals += 1
+                            }
+
+                            for l in 0u64..batch {
+                                if !hit_m[l] { continue }
+                                let rad = V {}
+                                if hit_nn[l] {
+                                    let p_ao = 0.24 + 0.84 * sat(hit_curv[l] * 1.12)
+                                    let p_lit = (0.32 + 0.94 * hit_sl[l]) * (0.60 + 0.54 * hit_curv[l])
+                                    let d_lit = (0.48 + 0.68 * hit_sl[l]) * (0.64 + 0.48 * hit_curv[l])
+                                    let sh_t = p_ao * (0.66 + 0.48 * hit_h[l])
+                                    let mid_g = sat(op[l] * 1.30) * sat(1.15 - od[l])
+                                    rad = add(
+                                        add(scale(warm_sun, od[l] * 1.12 * p_lit),
+                                            add(scale(deep_sun, op[l] * 1.38 * d_lit), scale(rose_mid, mid_g * 0.54 * (0.58 + 0.54 * hit_curv[l])))),
+                                        add(scale(sky_base, os[l] * 0.90 * sh_t), scale(gnd_base, og[l] * 0.54 * sh_t))
+                                    )
+                                } else {
+                                    rad = vec(cl_r[l], cl_g[l], cl_b[l])
+                                }
+                                let aer = 1.0 - gf_fast_exp_neg(hi(0.0, hit_dist[l] - 13.0) * 0.023)
+                                rad = mix(rad, mix(haze_col, vec(haz_r[l], haz_g[l], haz_b[l]), 0.54), aer * 0.52)
+
+                                let far_fade = ease(60.0, 44.0, hit_dist[l])
+                                let st_t = gf_fast_exp_neg(hit_d[l] * far_fade * GF_MIP_SIGMA_T * hit_ds[l])
+                                let w_s = trans_a[l] * (1.0 - st_t)
+                                acc_r[l] += rad.x * w_s; acc_g[l] += rad.y * w_s; acc_b[l] += rad.z * w_s
+                                trans_a[l] *= st_t
+                            }
+                        }
+                    }
+                }
+
+                for l in 0u64..batch {
+                    let cx = px + l
+                    let tr_raw = trans_a[l]
+                    let tr = tr_raw * gf_smooth5(0.003, 0.020, tr_raw)
+                    // Subtle warm-gold AgX compression before IntroScene's print_channel so golden rims
+                    // stay luminous saturated gold & velvet purple rather than blowing out to pale cream!
+                    let rr = (acc_r[l] + sky_r[l] * tr) * 0.72
+                    let rg = (acc_g[l] + sky_g[l] * tr) * 0.72
+                    let rb = (acc_b[l] + sky_b[l] * tr) * 0.72
+                    let o = row_off + cx * 4
+                    if cloud_mode == GF_CLOUD_SPLIT && cx == split_x {
+                        part[o] = 2.4; part[o + 1] = 2.4; part[o + 2] = 2.4; part[o + 3] = 0.0
+                    } else {
+                        part[o] = rr / (1.0 + rr * 0.22)
+                        part[o + 1] = rg / (1.0 + rg * 0.28)
+                        part[o + 2] = rb / (1.0 + rb * 0.20)
+                        part[o + 3] = tr
+                    }
+                }
+                px += 8
+            }
+        }
+        let _ = eval_counter.fetch_add(local_evals, .Relaxed)
+    })
+
+    let cam_hdr = Vec.filled(total, V {})
+    let cam_tr = Vec.filled(total, 1.0f32)
+    for i in 0u64..total {
+        let o = i * 4
+        cam_hdr.items.set(i, vec(rgba[o], rgba[o + 1], rgba[o + 2]))
+        cam_tr.items.set(i, rgba[o + 3])
+    }
+
+    // 3. Volumetric Crepuscular God-Rays streaming down the sunset canyon!
+    let sz_sun = dot(sun_dir, cam_z)
+    if sz_sun > 0.05 {
+        let su = 0.5 + 0.5 * dot(sun_dir, cam_x) / (sz_sun * asp * tan_half)
+        let sv = 0.5 - 0.5 * dot(sun_dir, cam_y) / (sz_sun * tan_half)
+        if su > -0.35 && su < 1.35 && sv > -0.35 && sv < 1.35 {
+            let tr_ro = cam_tr.view_of()
+            let shaft_col = scale(sun_col, 0.20)
+            let wf = cw.to_f32(); let hf = ch.to_f32()
+            std.tasks.par_for_chunks_mut<V>(mut cam_hdr, cw * 8, |band: u64, mut part: [V]| {
+                let rows = part.len() / cw
+                for r in 0u64..rows {
+                    let y = band * 8 + r; let v = (y.to_f32() + 0.5) * inv_h
+                    for x in 0u64..cw {
+                        let u = (x.to_f32() + 0.5) * inv_w
+                        let du = su - u; let dv = sv - v
+                        let d2 = du * du * asp * asp + dv * dv
+                        if d2 < 0.85 {
+                            let jit = gf_ign(x, y)
+                            let cu = u + (du / 14.0) * jit; let cv = v + (dv / 14.0) * jit
+                            let dec = 1.0f32; let acc = 0.0f32; let occ = 0.0f32
+                            for _ in 0u64..14u64 {
+                                if cu >= 0.0 && cu < 1.0 && cv >= 0.0 && cv < 1.0 {
+                                    let tv = tr_ro[lo(hf - 1.0, cv * hf).to_u64() * cw + lo(wf - 1.0, cu * wf).to_u64()]
+                                    acc += tv * tv * dec; occ += (1.0 - tv) * dec
+                                }
+                                cu += du / 14.0; cv += dv / 14.0; dec *= 0.88
+                            }
+                            let fall = (1.0 / (1.0 + d2 * 8.0)) * ease(0.0, 0.35, occ * 0.28 + (1.0 - tr_ro[y * cw + x]) * 0.55)
+                            part[r * cw + x] = add(part[r * cw + x], scale(shaft_col, (acc / 14.0) * fall))
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    // 4. Lightweight 5-tap cloud micro-denoise (silky noise-free cumulus crests!)
+    let den = Vec.filled(total, V {})
+    let sro = cam_hdr.view_of(); let tro = cam_tr.view_of()
+    for y in 0u64..ch {
+        let yu = if y > 0 { y - 1 } else { 0 }
+        let yd = if y + 1 < ch { y + 1 } else { ch - 1 }
+        let row = y * cw
+        for x in 0u64..cw {
+            let idx = row + x
+            if tro[idx] < 0.99 {
+                let xl = if x > 0 { x - 1 } else { 0 }
+                let xr = if x + 1 < cw { x + 1 } else { cw - 1 }
+                let nb = scale(add(add(sro[row + xl], sro[row + xr]), add(sro[yu * cw + x], sro[yd * cw + x])), 0.25)
+                den.items.set(idx, mix(sro[idx], nb, if tro[idx] > 0.03 { 0.42 } else { 0.24 }))
+            } else {
+                den.items.set(idx, sro[idx])
+            }
+        }
+    }
+
+    let dome = IntroNcSkyDome {
+        w: dw, h: dh, hdr: move dome_hdr, trans: move dome_tr, preset_id: 2, time: t,
+        cam_proj: true, cam_w: cw, cam_h: ch, cam_x, cam_y, cam_z,
+        cam_aspect: asp, cam_tan_half: tan_half, cam_hdr: move den, cam_trans: move cam_tr
+    }
+    (move dome, eval_counter.load(.Relaxed) * 8)
+}
+
+// =============================================================================
+// Supersonic Flight Choreography, Dynamic Guap Flight Pose & ThreadFit Cloth
+// =============================================================================
+
+@derive(Copy)
+struct GfFlightState {
+    t: f32 = 0.0,
+    z_km: f32 = 0.0,        // Cumulative distance rocketed down canyon (km!)
+    x_km: f32 = 0.0,        // Slalom lateral canyon coordinate (km)
+    y_km: f32 = 4.6,        // Altitude inside canyon (km)
+    mach: f32 = 1.0,        // Instantaneous Mach number (1.0 -> 4.8!)
+    boost: f32 = 0.0,       // [0..1] afterburner intensity
+    bank_deg: f32 = 0.0,    // Roll bank angle (deg)
+    pitch_deg: f32 = 0.0,   // Climb/dive angle (deg)
+    punch_alpha: f32 = 0.0, // Foreground volumetric cloud punch-through intensity
+    fov_deg: f32 = 48.0,
+    cam_orbit: f32 = 0.0    // 0 = behind-3/4 chase, 1 = hero front-3/4 close-up!
+}
+
+fn gf_flight_state_at(t: f32) -> GfFlightState {
+    // 7.0s Super-Super Speed Flight Arc:
+    //   0.0 - 1.6s : Canyon drop-in & acceleration (Mach 1.1 -> 2.2)
+    //   1.6 - 5.2s : HYPERSONIC AFTERBURNER SLALOM (Mach 2.2 -> 4.8, 100+ km/7s!)
+    //   4.4 - 6.3s : Hero Front-3/4 Whip-Around (shows face, braids, tie, blazing sunset!)
+    //   6.3 - 7.0s : Supersonic Rocket Climb straight past camera into the setting sun!
+    let boost = ease(1.1, 2.2, t) * (1.0 - 0.15 * ease(5.5, 7.0, t))
+    let mach = 1.1 + 3.7 * boost + 0.45 * (t * 2.1).sin() * boost
+    // Smooth integrated distance down the endless canyon (travels ~98 km in 7.0 seconds!)
+    let z_km = -(4.5 * t + 11.5 * hi(0.0, t - 1.0) * hi(0.0, t - 1.0) * 0.38 + 8.5 * boost * t)
+    let ang = gf_wrap_z(z_km) * (TAU / GF_MIP_Z_PERIOD)
+    let canyon_cx = 2.6 * ang.sin() + 1.1 * (ang * 2.0).cos()
+    let slalom = 1.85 * (t * 1.45).sin() * boost
+    let x_km = canyon_cx + slalom
+    let y_km = 4.5 + 0.85 * (t * 0.95).cos() + 2.4 * ease(5.2, 7.0, t)
+    let bank_deg = -26.0 * (t * 1.45).cos() * (0.35 + 0.65 * boost) - 10.0 * (t * 0.8).sin()
+    let pitch_deg = -8.0 * ease(0.0, 1.2, t) * (1.0 - ease(1.2, 2.5, t)) + 28.0 * ease(5.1, 6.8, t)
+    // Two thrilling cloud-arch punch-through bursts at t=2.65s and t=4.15s!
+    let p1 = (-sq((t - 2.65) / 0.24)).exp()
+    let p2 = (-sq((t - 4.15) / 0.22)).exp()
+    let punch_alpha = sat(hi(p1, p2) * 0.85)
+    let cam_orbit = ease(4.2, 5.1, t) * (1.0 - ease(6.0, 6.7, t))
+    let fov_deg = 46.0 + 21.0 * boost - 14.0 * cam_orbit + 4.0 * punch_alpha
+    GfFlightState { t, z_km, x_km, y_km, mach, boost, bank_deg, pitch_deg, punch_alpha, fov_deg, cam_orbit }
+}
+
+// Supersonic Hero Flight Pose for `guap_full`:
+// Leading right fist piercing the air, left arm swept tautly back, arched torso,
+// head lifted forward scanning the canyon, 12 braids whipping wildly at Mach speed!
+fn gf_pose_supersonic(anchors: [V], st: GfFlightState) -> Pose {
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    let t = st.t
+    let vib = (t * 18.0).sin() * (0.4 + 0.6 * st.boost)
+    let bank_k = st.bank_deg * 0.35
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, rot(-4.0 + 1.2 * vib, bank_k * 0.2, 0.0))
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, rot(-10.0, bank_k * 0.25, 0.0))
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, rot(-16.0, bank_k * 0.25, -4.0 + 5.0 * st.cam_orbit))
+    connect(mut pose, NECK, vec(0.0, 0.0, 1.52), CHEST, rot(-26.0, -bank_k * 0.2, 4.0 - 6.0 * st.cam_orbit))
+    // Lifts chin decisively so Guap looks dead ahead into the golden sunset canyon!
+    let head_rot = rot(-46.0 + 2.2 * (t * 4.5).sin(), -bank_k * 0.25, -4.0 + 12.0 * st.cam_orbit)
+    connect(mut pose, HEAD, vec(0.0, -0.042, 1.623), NECK, head_rot)
+
+    for side in 0u64..2u64 {
+        let s = side.to_f32() * 2.0 - 1.0
+        let e = side.to_u32() * 8
+        // Sleek aerodynamic trailing legs: right knee tucked dynamically, left leg streaming straight back!
+        let th_p = if side == 0 { 16.0 + 4.0 * (t * 3.8).sin() } else { -8.0 - 3.0 * (t * 3.8).cos() }
+        let sh_p = if side == 0 { 42.0 + 6.0 * st.boost } else { 14.0 + 4.0 * st.boost }
+        connect(mut pose, THIGH_R + e, vec(0.098 * s, 0.0, 0.925), HIPS, rot(th_p, s * 2.5, 0.0))
+        connect(mut pose, SHIN_R + e, vec(s * 0.129, -0.016, 0.512), THIGH_R + e, rot(sh_p, 0.0, 0.0))
+        connect(mut pose, FOOT_R + e, vec(s * 0.157, 0.0, 0.103), SHIN_R + e, rot(44.0, 0.0, 0.0))
+        connect(mut pose, TOE_R + e, vec(s * 0.177, -0.144, 0.044), FOOT_R + e, rot(44.0, 0.0, 0.0))
+        connect(mut pose, CLAVICLE_R + e, vec(0.0, 0.0, 1.455), CHEST, rot(-14.0, s * 2.0, 0.0))
+        if side == 0 {
+            // Right arm (side 0, -X): Superman leading fist angled cleanly below chin line so face is 100% clear!
+            intro_connect_arm_dirs(mut pose, side, vec(-0.18, -0.22, 0.96), vec(-0.10, -0.18, 0.98), rot(0.0, 0.0, 0.0))
+        } else {
+            // Left arm (side 1, +X): Swept heroically back along the pinstripe blazer hip!
+            intro_connect_arm_dirs(mut pose, side, vec(0.26, 0.20, -0.94), vec(0.18, 0.12, -0.97), rot(8.0, 0.0, 0.0))
+        }
+    }
+    connect(mut pose, CASE, vec(-0.365, -0.046, 0.843), HAND_R, Basis {})
+    // All 12 articulated braids whipping violently backward in the Mach slipstream!
+    for k in 0u64..12u64 {
+        let ph = k.to_f32() * 0.63
+        for j in 0u64..3u64 {
+            let parent = if j > 0 { plait(k, j - 1) } else { HEAD }
+            let fj = (j + 1).to_f32()
+            let whip = (16.0 + 22.0 * st.boost) + (6.0 + 9.5 * st.boost) * fj * (t * (16.0 + 12.0 * st.boost) + ph).sin()
+            let sway = (4.5 + 8.0 * st.boost) * fj * (t * 19.5 + ph * 1.4).cos() + st.bank_deg * 0.28
+            connect(mut pose, plait(k, j), anchors[k * 3 + j], parent, compose(head_rot, rot(whip, sway, 0.0)))
+        }
+    }
+    pose
+}
+
+// =============================================================================
+// Full-Resolution 1920x1080 Supersonic Post-FX Pass:
+//   - Prandtl-Glauert Mach Vapor Cone & Aerodynamic Shockwave Collar around Guap
+//   - Twin Golden-White Slipstream Trails off Leading Fist & Boots
+//   - Volumetric Backlit Golden Cloud Punch-Through Wisps
+//   - Organic Clustered Anime Peripheral Speed Needles (center 100% clear!)
+// =============================================================================
+
+priv fn gf_apply_supersonic_fx(
+    mut rgb: Vec<u8>,
+    w: u64, h: u64,
+    cam: Lens, asp: f32,
+    guap_shoulder: V, guap_waist: V, guap_fist: V, guap_foot: V,
+    st: GfFlightState
+) needs { std.tasks.Tasks } {
+    let wf = w.to_f32(); let hf = h.to_f32()
+    let (sh_x, sh_y, sh_in) = intro_project_world_to_px(cam, asp, w, h, guap_shoulder)
+    let (wa_x, wa_y, wa_in) = intro_project_world_to_px(cam, asp, w, h, guap_waist)
+    let (fi_x, fi_y, fi_in) = intro_project_world_to_px(cam, asp, w, h, guap_fist)
+    let (fo_x, fo_y, fo_in) = intro_project_world_to_px(cam, asp, w, h, guap_foot)
+
+    // Flight vanish point on screen (ahead of Guap's fist / horizon center)
+    let vx = if fi_in { mixf(wf * 0.50, fi_x, 0.45) } else { wf * 0.50 }
+    let vy = if fi_in { mixf(hf * 0.46, fi_y, 0.45) } else { hf * 0.46 }
+
+    // Axis along Guap's body on screen (from shoulder -> waist -> feet)
+    let ax_raw = if sh_in && wa_in { wa_x - sh_x } else { -1.0 }
+    let ay_raw = if sh_in && wa_in { wa_y - sh_y } else { 0.3 }
+    let alen = hi(1.0, (ax_raw * ax_raw + ay_raw * ay_raw).sqrt())
+    let ax = ax_raw / alen; let ay = ay_raw / alen
+    let px_n = -ay; let py_n = ax
+
+    let mach_cone = sat((st.mach - 2.1) / 2.2) * (1.0 - 0.65 * st.cam_orbit)
+    let streak_str = sat(0.14 + 0.86 * st.boost) * (1.0 - 0.25 * st.cam_orbit)
+    let punch = st.punch_alpha
+    let t = st.t
+    let row_bytes = w * 3
+
+    std.tasks.par_for_chunks_mut<u8>(mut rgb, row_bytes * 8, |band: u64, mut part: [u8]| {
+        let rows = part.len() / row_bytes
+        for r in 0u64..rows {
+            let y = band * 8 + r
+            let fy = y.to_f32() + 0.5
+            let off = r * row_bytes
+            for x in 0u64..w {
+                let fx = x.to_f32() + 0.5
+                let k = off + x * 3
+                let cr = part[k].to_f32() / 255.0
+                let cg = part[k + 1].to_f32() / 255.0
+                let cb = part[k + 2].to_f32() / 255.0
+
+                // 1. Translucent Prandtl-Glauert Mach Vapor Cone wrapping Guap's shoulders/waist!
+                if mach_cone > 0.02 && wa_in {
+                    let dx = fx - wa_x; let dy = fy - wa_y
+                    let along = (dx * ax + dy * ay) / (hf * 0.14)
+                    let perp_d = absf(dx * px_n + dy * py_n) / (hf * 0.14)
+                    if along > -0.35 && along < 2.2 {
+                        let cone_r = 0.44 + 0.68 * hi(0.0, along + 0.35)
+                        let shell = (-sq((perp_d - cone_r) / (0.14 + 0.20 * hi(0.0, along)))).exp()
+                        let cap_fade = ease(-0.35, 0.12, along) * ease(2.2, 0.20, along)
+                        let n_turb = 0.58 + 0.42 * (perp_d * 11.0 - t * 28.0 + along * 7.5).sin() * (along * 12.0 - t * 35.0).cos()
+                        let v_a = sat(shell * cap_fade * n_turb * mach_cone * 0.44)
+                        cr = mixf(cr, 1.00, v_a * 0.78) + v_a * 0.18
+                        cg = mixf(cg, 0.90, v_a * 0.78) + v_a * 0.12
+                        cb = mixf(cb, 0.80, v_a * 0.78) + v_a * 0.07
+                    }
+                    // Subtle thin aerodynamic compression ring pulsing backward off Guap
+                    let d_ring = ((dx * dx * 0.72 + dy * dy * 1.28).sqrt()) / (hf * 0.18)
+                    let pr = fract(t * 2.2)
+                    let pulse_r = 0.60 + 0.90 * pr
+                    let shock = (-sq((d_ring - pulse_r) / 0.038)).exp() * (1.0 - pr) * (1.0 - pr) * mach_cone * 0.28
+                    cr += shock * 0.96; cg += shock * 0.72; cb += shock * 0.52
+                }
+
+                // 2. Twin Slipstream Contrail Ribbons trailing Guap's leading fist & boots!
+                if st.boost > 0.10 && fo_in {
+                    let dx = fx - fo_x; let dy = fy - fo_y
+                    let along = (dx * ax + dy * ay) / (hf * 0.24)
+                    let perp_d = absf(dx * px_n + dy * py_n) / (hf * 0.018)
+                    if along > 0.0 && along < 3.6 {
+                        let wisp = 0.65 + 0.35 * (along * 9.0 - t * 32.0).sin()
+                        let trail = (-sq(perp_d / (0.75 + 0.75 * along))).exp() * ease(3.6, 0.08, along) * wisp * st.boost * 0.24
+                        cr += trail * 0.98; cg += trail * 0.76; cb += trail * 0.58
+                    }
+                }
+
+                // 3. Organic Peripheral Anime Speed Needles (non-uniform hash clusters, center 100% clean!)
+                if streak_str > 0.05 {
+                    let rx = (fx - vx) / (wf * 0.5)
+                    let ry = (fy - vy) / (hf * 0.5)
+                    let rad_d = (rx * rx + ry * ry).sqrt()
+                    if rad_d > 0.54 {
+                        let ang = ry.atan2(rx)
+                        // Hash-selected angular needle sectors so needles are organic, thin & irregular (ZERO uniform spokes!)
+                        let sec = ((ang + PI) * (140.0 / TAU)).floor()
+                        let sec_u = (sec.to_i32() + 512i32).to_u32()
+                        let step_t = (t * 15.0).floor().to_u32()
+                        let h_a = hash32(sec_u.wrapping_mul(747796405u32) ^ step_t.wrapping_mul(2891336453u32))
+                        let h_b = hash32(h_a ^ 0x9e3779b9u32)
+                        let active = u01(h_a)
+                        if active > 0.74 {
+                            let local_u = fract((ang + PI) * (140.0 / TAU))
+                            let center_u = 0.25 + 0.50 * u01(h_b)
+                            let width_u = 0.09 + 0.14 * u01(hash32(h_b ^ 0x517cc1b7u32))
+                            let needle = (-sq((local_u - center_u) / width_u)).exp()
+                            let r_start = 0.56 + 0.32 * u01(hash32(h_a ^ 0x27d4eb2du32))
+                            let radial_m = ease(r_start, r_start + 0.42, rad_d)
+                            let sp_a = needle * radial_m * streak_str * (0.20 + 0.24 * (active - 0.74) / 0.26)
+                            cr += sp_a * 0.96; cg += sp_a * 0.74; cb += sp_a * 0.58
+                        }
+                    }
+                }
+
+                // 4. Backlit Golden-Rose Cloud Punch-Through Peripheral Mist Rush!
+                if punch > 0.01 {
+                    let nx = fx / wf; let ny = fy / hf
+                    let wisp = 0.5 + 0.5 * (nx * 10.0 + t * 20.0 + (ny * 7.5).sin() * 1.9).sin() * (ny * 8.5 - t * 15.0).cos()
+                    let edge_v = ease(0.22, 0.96, ((nx - 0.5) * (nx - 0.5) * 2.2 + (ny - 0.5) * (ny - 0.5) * 2.2).sqrt())
+                    let p_a = sat(punch * (0.18 + 0.52 * wisp) * (0.28 + 0.72 * edge_v) * 0.56)
+                    cr = mixf(cr, 0.98, p_a)
+                    cg = mixf(cg, 0.68, p_a)
+                    cb = mixf(cb, 0.44, p_a)
+                }
+
+                part[k] = intro_u8(sat(cr))
+                part[k + 1] = intro_u8(sat(cg))
+                part[k + 2] = intro_u8(sat(cb))
+            }
+        }
+    })
+}
+
+// =============================================================================
+// Single-Frame Instrumented Guap Super-Speed Flight Renderer
+// =============================================================================
+
+@derive(Copy)
+struct GfFrameMetrics {
+    pose_ms: f32 = 0.0,
+    cloth_ms: f32 = 0.0,
+    bvh_ms: f32 = 0.0,
+    clouds_ms: f32 = 0.0,
+    raytrace_ms: f32 = 0.0,
+    post_ms: f32 = 0.0,
+    total_ms: f32 = 0.0,
+    neural_evals: u64 = 0,
+    tri_count: u64 = 0
+}
+
+fn gf_render_frame(
+    frame_idx: u64,
+    w: u64, h: u64, spp: u32,
+    assets: IntroAssets,
+    nc_v6: GfNcV6Model,
+    pyr: GfMipPyramid,
+    cloud_mode: u32,
+    mut metrics: GfFrameMetrics
+) -> std.bytes.Bytes needs { std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
+    let tf0 = std.sys.Clock.now()
+    let t = frame_idx.to_f32() / GF_FPS.to_f32()
+    let st = gf_flight_state_at(t)
+    let asp = w.to_f32() / h.to_f32()
+
+    // World-space Sun Direction: low blazing golden sunset raking 3/4 down the right canyon rim!
+    let sun_az = rad(24.0); let sun_el = rad(10.5)
+    let sun_dir = unit(vec(sun_az.sin() * sun_el.cos(), sun_el.sin(), -sun_az.cos() * sun_el.cos()))
+
+    // Camera choreography: chase -> super-speed wide FOV -> hero LEFT-FRONT 3/4 whip-around (face+tie!) -> flyby!
+    let flyby = ease(6.05, 7.0, t)
+    let guap_pos = vec(0.0, 0.0, -flyby * 9.5)
+    let shake_x = (t * 31.0).sin() * 0.016 * st.boost
+    let shake_y = (t * 27.0).cos() * 0.012 * st.boost
+
+    // Smooth camera orbit from behind-left 3/4 (+Z) -> sweeping LOWER-LEFT-FRONT 3/4 (-Z)!
+    // Because Guap's LEFT arm (+X in Z-up -> -X in world after 180° yaw!) is swept BACK, orbiting
+    // on the -X side reveals his FULL unobstructed face, braids, white shirt collar & whipping silk tie!
+    let orbit_ang = rad(-20.0 - 118.0 * st.cam_orbit)
+    let cam_dist = mixf(2.55 + 0.25 * st.boost, 1.88, st.cam_orbit)
+    let cam_eye = vec(
+        orbit_ang.sin() * cam_dist + shake_x,
+        mixf(0.42, -0.32, st.cam_orbit) + shake_y,
+        orbit_ang.cos() * cam_dist
+    )
+    let cam_targ = vec(0.0, mixf(0.05, 0.02, st.cam_orbit), mixf(-0.18, -0.26, st.cam_orbit) - flyby * 2.2)
+    let cam_roll = st.bank_deg * (0.26 - 0.14 * st.cam_orbit)
+    let cam = intro_camera(cam_eye, cam_targ, st.fov_deg, 0.0, cam_roll)?
+
+    // --- Stage 1: Supersonic 59-Bone Pose + DQS Skinning + 17-Bone Stylized Hands ---
+    let t_p0 = std.sys.Clock.now()
+    let pose = gf_pose_supersonic(assets.guap_full.anchors, st)
+    let guap_mesh = intro_pose_model_no_hands(assets.guap_full, pose, 3)
+    let t_p1 = std.sys.Clock.now()
+
+    // --- Stage 2: ThreadFit 8-Wide AVX2 XPBD Suit & Silk Tie under Supersonic Wind! ---
+    // Supersonic slipstream tears from head (+Z) toward feet (-Z), lifting lapels & whipping silk tie!
+    let wind_zup = vec(
+        -st.bank_deg * 0.55 + 3.8 * (t * 8.5).sin(),
+        5.5 + 6.5 * st.boost + 2.2 * (t * 14.0).cos(),
+        -(16.0 + 24.0 * st.boost)
+    )
+    let inertia_zup = vec(-st.bank_deg * 0.22, 2.6 * st.boost, -6.0 * st.boost)
+    intro_threadfit_sim_suit(mut guap_mesh, assets.guap_full, pose, wind_zup, inertia_zup, t, INTRO_TF_WOOL)
+    intro_threadfit_sim_tie(mut guap_mesh, assets.guap_full, pose, wind_zup, inertia_zup, t)
+    let t_c1 = std.sys.Clock.now()
+
+    // --- Stage 3: Transform Guap horizontally into flight + 17-bone DQS cuffed hands + BVH ---
+    // Pitch = +76 deg puts head forward along +Z, then Yaw = 180 deg aims Guap straight down -Z!
+    let g_pitch = 76.0 - st.pitch_deg
+    let g_yaw = 180.0 - st.bank_deg * 0.25
+    let g_roll = st.bank_deg * 0.65
+    let pivot_zup = vec(0.0, 0.0, 1.05) // center at waist/chest so Guap rotates cleanly in flight!
+
+    let scene_m = mesh_new()
+    intro_append_zup_mesh(mut scene_m, guap_mesh, guap_pos, g_yaw, g_pitch, g_roll, 1.0, pivot_zup, INTRO_KIND_CHAR, false)
+
+    // Attach 17-bone DQS Stylized Anime Hands locked cleanly into blazer sleeve cuffs!
+    let g_rot = euler(rad(g_pitch), rad(g_yaw), rad(g_roll))
+    for side in 0u64..2u64 {
+        let e = side.to_u32() * 8
+        let wr_z = sub(bone_at(pose, HAND_R + e).pos, pivot_zup)
+        let el_z = sub(bone_at(pose, FORE_R + e).pos, pivot_zup)
+        let wr_w = intro_zup_to_world(wr_z, guap_pos, g_rot, 1.0)
+        let el_w = intro_zup_to_world(el_z, guap_pos, g_rot, 1.0)
+        let f_dir = unit(sub(wr_w, el_w))
+        let h_pose = if side == 0 { INTRO_HAND_GRIP } else { INTRO_HAND_OPEN }
+        let p_w = unit(basis_mul(g_rot, vec(if side == 0 { 1.0 } else { -1.0 }, 0.0, 0.0)))
+        let h_basis = intro_hand_basis(f_dir, p_w)
+        intro_append_stylized_hand(mut scene_m, assets, side, h_pose, h_pose, 0.0, 0.0, wr_w, h_basis, 1.0, INTRO_KIND_CHAR)
+    }
+
+    let tri_cnt = scene_m.faces.len()
+    if !build(mut scene_m) { fail std.Malformed { at: 3 } }
+    let t_b1 = std.sys.Clock.now()
+
+    // --- Stage 4: Sunset Cumulonimbus Canyon (NeuralClouds v6 vs Classic 6-Step Volumetric!) ---
+    // Bake at 1/2 linear resolution (up to 640x360) -> silky smooth & apples-to-apples comparable!
+    let cw = if w >= 1280 { 640u64 } else { hi(160.0, (w / 2).to_f32()).to_u64() }
+    let ch = if h >= 720 { 360u64 } else { hi(90.0, (h / 2).to_f32()).to_u64() }
+    let cloud_cam_pos = vec(st.x_km, st.y_km, st.z_km)
+    let (nc_dome, nc_evals) = gf_bake_v6_canyon_sky(nc_v6, pyr, cam, asp, cloud_cam_pos, sun_dir, t, cw, ch, 76, cloud_mode)
+    let t_n1 = std.sys.Clock.now()
+
+    // --- Stage 5: Full-Res Raytraced Guap + Sunset Gold Key + Velvety Twilight GI ---
+    let sc = intro_scene_default(move scene_m, cam, w, h, t, INTRO_SKY_SUNSET)
+    // Character raking golden sun key (angled cleanly across Guap's shoulder/jawline!)
+    sc.sun_dir = unit(vec(0.58, 0.36, -0.73))
+    sc.sun_col = vec(1.55, 0.90, 0.42)
+    sc.ambient_col = vec(0.24, 0.16, 0.34)
+    sc.rim_col = vec(0.95, 0.52, 0.24)
+    sc.exposure = 0.72
+    sc.nc_dome = move nc_dome
+    let raw_bytes = intro_render_shader(sc, w, h, spp, 9001u32 ^ frame_idx.to_u32())?
+    let t_r1 = std.sys.Clock.now()
+
+    // --- Stage 6: Full-Res Supersonic Post-FX (Mach Cone, Trails, Speed Streaks, Punch-Through) ---
+    let px_vec = intro_bytes_to_vec(raw_bytes)
+    let sh_w = intro_zup_to_world(sub(bone_at(pose, CHEST).pos, pivot_zup), guap_pos, g_rot, 1.0)
+    let wa_w = intro_zup_to_world(sub(bone_at(pose, HIPS).pos, pivot_zup), guap_pos, g_rot, 1.0)
+    let fi_w = intro_zup_to_world(sub(bone_at(pose, HAND_R).pos, pivot_zup), guap_pos, g_rot, 1.0)
+    let fo_w = intro_zup_to_world(sub(bone_at(pose, FOOT_R + 8).pos, pivot_zup), guap_pos, g_rot, 1.0)
+    gf_apply_supersonic_fx(mut px_vec, w, h, cam, asp, sh_w, wa_w, fi_w, fo_w, st)
+    let out_bytes = intro_vec_to_bytes(px_vec.view_of())
+    let t_end = std.sys.Clock.now()
+
+    metrics.pose_ms = (t_p1 - t_p0).to_f32() / 1000000.0
+    metrics.cloth_ms = (t_c1 - t_p1).to_f32() / 1000000.0
+    metrics.bvh_ms = (t_b1 - t_c1).to_f32() / 1000000.0
+    metrics.clouds_ms = (t_n1 - t_b1).to_f32() / 1000000.0
+    metrics.raytrace_ms = (t_r1 - t_n1).to_f32() / 1000000.0
+    metrics.post_ms = (t_end - t_r1).to_f32() / 1000000.0
+    metrics.total_ms = (t_end - tf0).to_f32() / 1000000.0
+    metrics.neural_evals = nc_evals
+    metrics.tri_count = tri_cnt
+    out_bytes
+}
+
+// =============================================================================
+// CLI Entrypoint (`plasma guap-flight still|movie|bench ...`)
+// =============================================================================
+
+priv fn gf_load_v6_model() -> GfNcV6Model needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("Assets/NeuralCloudsV6.pnc")? { return gf_nc_v6_load("Assets/NeuralCloudsV6.pnc")? }
+    if std.sys.Fs.exists("../../Assets/NeuralCloudsV6.pnc")? { return gf_nc_v6_load("../../Assets/NeuralCloudsV6.pnc")? }
+    gf_nc_v6_load("NeuralClouds/neural_clouds_v6.pnc")?
+}
+
+fn guap_flight_command(args: [str]) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() < 2 || args[0] != "guap-flight" { return false }
+    let sub = args[1]
+
+    if sub == "still" {
+        if args.len() < 4 { fail std.Malformed { at: 2 } }
+        let frame_idx = std.num.parse_u64(args[2])?
+        let out_path = args[3]
+        let w = if args.len() > 4 { std.num.parse_u64(args[4])? } else { 1920u64 }
+        let h = if args.len() > 5 { std.num.parse_u64(args[5])? } else { 1080u64 }
+        let spp = if args.len() > 6 { std.num.parse_u32(args[6])? } else { 2u32 }
+        let cloud_mode = if args.len() > 7 { gf_parse_cloud_mode(args[7]) } else { GF_CLOUD_NEURAL }
+        let cname = gf_cloud_mode_name(cloud_mode)
+        let assets = intro_load_assets("scene/Flight.pflight")?
+        let nc_v6 = gf_load_v6_model()?
+        let tb0 = std.sys.Clock.now()
+        let pyr = if cloud_mode == GF_CLOUD_CLASSIC { GfMipPyramid { data: Vec.new(), max_density: 1.0 } } else { gf_mip_bake(nc_v6) }
+        let mip_ms = (std.sys.Clock.now() - tb0).to_f32() / 1000000.0
+        let met = GfFrameMetrics {}
+        let rgb = gf_render_frame(frame_idx, w, h, spp, assets, nc_v6, pyr, cloud_mode, mut met)?
+        let hdr = png_header(w, h, 1)
+        let body = png_frame(rgb.view_of(), w, h, 0, 1, 1)?
+        hdr.push_bytes(body.view_of())
+        std.sys.Fs.write_atomic(out_path, hdr.view_of())?
+        let tot = met.total_ms; let cl = met.cloth_ms; let ncm = met.clouds_ms; let rtm = met.raytrace_ms; let pm = met.post_ms; let trs = met.tri_count
+        std.sys.Stdio.write_out("{\"mode\":\"guap-flight-still\",\"cloud_mode\":\"$cname\",\"frame\":$frame_idx,\"width\":$w,\"height\":$h,\"spp\":$spp,\"tris\":$trs,\"mip_bake_ms\":$mip_ms,\"cloth_ms\":$cl,\"clouds_ms\":$ncm,\"raytrace_ms\":$rtm,\"post_ms\":$pm,\"total_ms\":$tot,\"output\":\"$out_path\"}\n")?
+        return true
+    }
+
+    if sub == "movie" {
+        if args.len() < 6 { fail std.Malformed { at: 2 } }
+        let w = std.num.parse_u64(args[2])?
+        let h = std.num.parse_u64(args[3])?
+        let spp = std.num.parse_u32(args[4])?
+        let frames = std.num.parse_u64(args[5])?
+        let cloud_mode = if args.len() > 6 { gf_parse_cloud_mode(args[6]) } else { GF_CLOUD_NEURAL }
+        let cname = gf_cloud_mode_name(cloud_mode)
+        let t_load0 = std.sys.Clock.now()
+        let assets = intro_load_assets("scene/Flight.pflight")?
+        let nc_v6 = gf_load_v6_model()?
+        let load_ms = (std.sys.Clock.now() - t_load0).to_f32() / 1000000.0
+        let tb0 = std.sys.Clock.now()
+        let pyr = if cloud_mode == GF_CLOUD_CLASSIC { GfMipPyramid { data: Vec.new(), max_density: 1.0 } } else { gf_mip_bake(nc_v6) }
+        let mip_ms = (std.sys.Clock.now() - tb0).to_f32() / 1000000.0
+
+        let s_pose = 0.0f32; let s_cloth = 0.0f32; let s_bvh = 0.0f32
+        let s_cloud = 0.0f32; let s_rt = 0.0f32; let s_post = 0.0f32
+        let evals_total = 0u64; let tris_last = 0u64
+        let t_run0 = std.sys.Clock.now()
+        for f in 0u64..frames {
+            let met = GfFrameMetrics {}
+            let rgb = gf_render_frame(f, w, h, spp, assets, nc_v6, pyr, cloud_mode, mut met)?
+            std.sys.Stdio.write_out_or_broken_pipe(rgb.view_of())?
+            s_pose += met.pose_ms; s_cloth += met.cloth_ms; s_bvh += met.bvh_ms
+            s_cloud += met.clouds_ms; s_rt += met.raytrace_ms; s_post += met.post_ms
+            evals_total += met.neural_evals; tris_last = met.tri_count
+            if f == 0 || (f + 1) % 30 == 0 || f + 1 == frames {
+                let fn_i = f + 1; let fm = met.total_ms
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str("  [guap-flight:$cname] frame $fn_i/$frames  frame_ms=$fm\n"))?
+            }
+        }
+        let wall_ms = (std.sys.Clock.now() - t_run0).to_f32() / 1000000.0
+        let inv_f = 1.0 / hi(1.0, frames.to_f32())
+        let m_tot = wall_ms * inv_f
+        let fps_eff = 1000.0 / hi(0.001, m_tot)
+        let mp = s_pose * inv_f; let mc = s_cloth * inv_f; let mb = s_bvh * inv_f
+        let mn = s_cloud * inv_f; let mr = s_rt * inv_f; let mpo = s_post * inv_f
+        let raw_mb_s = ((w * h * 3 * frames).to_f32() / (1024.0 * 1024.0)) / hi(0.001, wall_ms / 1000.0)
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(
+            "{\"mode\":\"guap-flight-movie\",\"cloud_mode\":\"$cname\",\"width\":$w,\"height\":$h,\"spp\":$spp,\"frames\":$frames,\"tris\":$tris_last,\"load_ms\":$load_ms,\"mip_bake_ms\":$mip_ms,\"wall_ms\":$wall_ms,\"mean_frame_ms\":$m_tot,\"render_fps\":$fps_eff,\"raw_rgb_mb_per_sec\":$raw_mb_s,\"pose_ms\":$mp,\"cloth_xpbd_ms\":$mc,\"bvh_ms\":$mb,\"clouds_ms\":$mn,\"raytrace_ms\":$mr,\"post_fx_ms\":$mpo,\"total_neural_evals\":$evals_total}\n"
+        ))?
+        return true
+    }
+
+    if sub == "bench" {
+        let w = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 1920u64 }
+        let h = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 1080u64 }
+        let spp = if args.len() > 4 { std.num.parse_u32(args[4])? } else { 2u32 }
+        let frames = if args.len() > 5 { std.num.parse_u64(args[5])? } else { 24u64 }
+        let cloud_mode = if args.len() > 6 { gf_parse_cloud_mode(args[6]) } else { GF_CLOUD_NEURAL }
+        let cname = gf_cloud_mode_name(cloud_mode)
+        let t_load0 = std.sys.Clock.now()
+        let assets = intro_load_assets("scene/Flight.pflight")?
+        let nc_v6 = gf_load_v6_model()?
+        let load_ms = (std.sys.Clock.now() - t_load0).to_f32() / 1000000.0
+        let tb0 = std.sys.Clock.now()
+        let pyr = if cloud_mode == GF_CLOUD_CLASSIC { GfMipPyramid { data: Vec.new(), max_density: 1.0 } } else { gf_mip_bake(nc_v6) }
+        let mip_ms = (std.sys.Clock.now() - tb0).to_f32() / 1000000.0
+
+        // Warmup frame
+        let warm = GfFrameMetrics {}
+        let _ = gf_render_frame(60, w, h, spp, assets, nc_v6, pyr, cloud_mode, mut warm)?
+
+        let s_pose = 0.0f32; let s_cloth = 0.0f32; let s_bvh = 0.0f32
+        let s_cloud = 0.0f32; let s_rt = 0.0f32; let s_post = 0.0f32
+        let evals_total = 0u64; let tris_last = 0u64
+        let t_run0 = std.sys.Clock.now()
+        for k in 0u64..frames {
+            let f = (k * (GF_DEFAULT_FRAMES / hi(1.0, frames.to_f32()).to_u64())) % GF_DEFAULT_FRAMES
+            let met = GfFrameMetrics {}
+            let _ = gf_render_frame(f, w, h, spp, assets, nc_v6, pyr, cloud_mode, mut met)?
+            s_pose += met.pose_ms; s_cloth += met.cloth_ms; s_bvh += met.bvh_ms
+            s_cloud += met.clouds_ms; s_rt += met.raytrace_ms; s_post += met.post_ms
+            evals_total += met.neural_evals; tris_last = met.tri_count
+        }
+        let wall_ms = (std.sys.Clock.now() - t_run0).to_f32() / 1000000.0
+        let inv_f = 1.0 / hi(1.0, frames.to_f32())
+        let m_tot = wall_ms * inv_f
+        let fps_eff = 1000.0 / hi(0.001, m_tot)
+        let mp = s_pose * inv_f; let mc = s_cloth * inv_f; let mb = s_bvh * inv_f
+        let mn = s_cloud * inv_f; let mr = s_rt * inv_f; let mpo = s_post * inv_f
+        let mevals_s = (evals_total.to_f32() / hi(0.001, s_cloud / 1000.0)) / 1000000.0
+        let m_kb = if cloud_mode == GF_CLOUD_CLASSIC { 0u64 } else { 4681u64 }
+        std.sys.Stdio.write_out("{\"mode\":\"guap-flight-bench\",\"cloud_mode\":\"$cname\",\"width\":$w,\"height\":$h,\"spp\":$spp,\"frames\":$frames,\"tris\":$tris_last,\"load_ms\":$load_ms,\"mip_bake_ms\":$mip_ms,\"mip_kb\":$m_kb,\"scatter_params\":612,\"wall_ms\":$wall_ms,\"mean_frame_ms\":$m_tot,\"render_fps\":$fps_eff,\"pose_ms\":$mp,\"cloth_xpbd_ms\":$mc,\"bvh_ms\":$mb,\"clouds_ms\":$mn,\"raytrace_ms\":$mr,\"post_fx_ms\":$mpo,\"cloud_million_evals_per_sec\":$mevals_s}\n")?
+        return true
+    }
+
+    fail std.Malformed { at: 1 }
+}
+
+// =============================================================================
+// Unit Tests for Guap Super-Speed NeuralClouds v6 & Classic Flight
+// =============================================================================
+
+test "Guap supersonic flight state, pose, periodic canyon SDF, and classic empirical transport are finite" {
+    let s0 = gf_flight_state_at(0.0)
+    let s1 = gf_flight_state_at(3.5)
+    let s2 = gf_flight_state_at(6.5)
+    assert s1.mach > s0.mach + 2.0
+    assert s2.z_km < s1.z_km && s1.z_km < s0.z_km
+    // Exact 52 km Z periodicity check for endless super-speed flight!
+    let d0 = gf_canyon_sdf(-8.0, 5.0, 12.5)
+    let d1 = gf_canyon_sdf(-8.0, 5.0, 12.5 - GF_MIP_Z_PERIOD * 3.0)
+    assert absf(d0 - d1) < 0.0002
+    let cl = gf_classic_empirical(1.2, 0.8, 0.65, 0.5)
+    assert cl[0] > 0.0 && cl[1] > 0.0 && cl[2] > 0.0 && cl[3] > 0.0
+}

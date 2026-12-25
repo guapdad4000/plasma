@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p Engine/bin
+cd Engine/src
+blood check
+blood lint
+blood build --release --opt 3 --lto full -o ../bin/plasma
+../bin/plasma --self-check

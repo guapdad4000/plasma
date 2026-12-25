@@ -1,0 +1,13 @@
+# 4 columns. The same file drives individual stills and the contact sheet.
+still pinstripe Portrait.png --pose -1 --yaw -27 --lens bust --size 384 --spp 24
+still perfume Parfum.png --label PLASMA --yaw 19 --size 384 --spp 24
+still strawberry Strawberry.png --size 384 --spp 24
+still nectar Nectar.png --size 384 --spp 24
+still knot Knot.png --size 384 --spp 24
+still water Impact.png --time 10 --size 384 --spp 12
+still velvet Velvet.png --size 384 --spp 24
+still alloy Alloy.png --size 384 --spp 24
+still raspberry Raspberry.png --size 384 --spp 24
+still marine Marine.png --label GUAP.DAD --yaw -21 --size 384 --spp 24
+still flow Flow.png --time 12 --size 384
+still strip Dispersion.png --size 384 --spp 24

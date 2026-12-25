@@ -1,0 +1,97 @@
+namespace plasma
+
+fn rig4_invalid(m:Mesh,text:str) -> bool {
+    try {let r=rig4_custom(m,text)?; r.rest.len()==0} catch {std.Malformed {..} => true}
+}
+test "rig four rejects invalid dimensions names hierarchy and anchors" {
+    let m=rig4_dummy()
+    assert rig4_invalid(m,"")
+    assert rig4_invalid(m,"bad unknown 1 0 0")
+    assert rig4_invalid(m,"base - 0 0 0\nbase base 0 0 1")
+    assert rig4_invalid(m,"base - 0 0 0\nroot - 0 0 1")
+    assert rig4_invalid(m,"base - 0 0 0\nchild base 0 0 0")
+    assert rig4_invalid(m,"base - 0 NaN 0")
+    assert rig4_invalid(m,"bad/name - 0 0 0")
+}
+test "rig four FK rotates descendants and skin with a custom four node chain" {
+    let m=mesh_new()
+    let _=put(mut m,Vertex {p:V {z:3.0},n:V {x:1.0}})
+    let _=put(mut m,Vertex {p:V {z:0.0},n:V {x:1.0}})
+    let rig=rig4_custom(m,"Base - 0 0 0\nPivot Base 0 0 1\nArm Pivot 0 0 2\nEnd Arm 0 0 3")?
+    let pose=rig4_pose(rig,1.0,[V {},V {y:90.0}])
+    assert length(sub(pose[3].pos,vec(2.0,0.0,1.0)))<0.00001
+    let moved=m.points.clone()
+    rig4_skin(rig,pose,m.points,mut moved)
+    assert length(sub(moved[0].p,vec(2.0,0.0,1.0)))<0.00001
+    assert length(sub(moved[0].n,V {z: -1.0}))<0.00001
+    assert length(moved[1].p)<0.00001
+}
+test "rig four auto fits a second character and round trips normalized weights" {
+    let m=rig4_dummy()
+    let rig=rig4_auto(m)?
+    let copy=rig4_custom(m,rig4_text(rig))?
+    assert rig.rest.len()==22 && rig.kind==1 && copy.kind==1
+    assert rig.weights.len()==m.points.len() && copy.weights.len()==m.points.len()
+    assert rig.rest[13].origin.x< -0.45 && rig.rest[21].origin.x>0.45
+    for i in 0u64..rig.weights.len() {
+        let w=rig.weights[i]
+        let sum:f32=0.0
+        for k in 0u64..4u64 {
+            assert w.ids[k]<22 && w.weights[k]>=0.0
+            assert w.ids[k]==copy.weights[i].ids[k] && w.weights[k]==copy.weights[i].weights[k]
+            sum+=w.weights[k]
+        }
+        assert absf(sum-1.0)<0.00001
+    }
+    let rest=rig4_pose(rig,-1.0,[])
+    let moved=m.points.clone()
+    rig4_skin(rig,rest,m.points,mut moved)
+    for i in 0u64..moved.len() {assert length(sub(moved[i].p,m.points[i].p))<0.00001}
+    for i in 0u64..32u64 {
+        let pose=rig4_pose(rig,i.to_f32(),[])
+        rig4_skin(rig,pose,m.points,mut moved)
+        for j in 2u64..22u64 {
+            let p=pose[j].parent.to_u64()
+            let desired=length(sub(rest[j].pos,rest[p].pos))
+            assert absf(length(sub(pose[j].pos,pose[p].pos))-desired)<0.00001
+        }
+        for v in moved {assert valid_v(v.p) && valid_v(v.n)}
+    }
+}
+test "rig four reproduces original 59 joint gait and IK handles targets under parent rotations" {
+    let model=pinstripe()
+    let rig=rig4_pin(std.mem.replace(mut model.binds,[]),model.anchors)
+    let angles=Vec.filled(59,V {})
+    let base=walk_pose(model.anchors,9.0)
+    let pose=rig4_pose(rig,9.0,angles)
+    assert pose.len()==59
+    for i in 0u64..59u64 {
+        assert length(sub(base.joints[i].pos,pose[i].pos))==0.0
+        assert length(sub(base.joints[i].rotation.y,pose[i].rotation.y))==0.0
+    }
+    angles.items.set(0,vec(16.0,11.0,-34.0))
+    angles.items.set(12,vec(37.0,-5.0,10.0))
+    assert !rig4_ik(rig,9.0,mut angles,0,V {})
+    for tip in [13u64,21u64,8u64,16u64] {
+        let pre=rig4_pose(rig,9.0,angles)
+        let a=pre[tip-2].pos
+        let target=add(a,vec(-0.04,-0.31,0.09))
+        assert rig4_ik(rig,9.0,mut angles,tip,target)
+        let anim=rig4_pose(rig,9.0,angles)
+        assert length(sub(anim[tip].pos,target))<0.0001
+        assert rig4_ik(rig,9.0,mut angles,tip,add(a,vec(0.0,0.0,54.0)))
+        let far=rig4_pose(rig,9.0,angles)
+        let reach=length(sub(pre[tip-1].pos,a))+length(sub(pre[tip].pos,pre[tip-1].pos))
+        assert absf(length(sub(far[tip].pos,a))-reach)<0.0001
+    }
+}
+test "rig four Euler gimbal and antiparallel handling" {
+    let ref=vec(63.0,-21.0,41.0)
+    for y in [89.0f32,-90.0f32,90.0f32,175.0f32] {
+        let r=rot(37.0,y,143.0)
+        let s=rig4_rot(rig4_euler(r,ref))
+        assert length(sub(r.x,s.x))+length(sub(r.y,s.y))+length(sub(r.z,s.z))<0.0001
+    }
+    let a=unit(vec(1.0,2.0,3.0))
+    assert length(add(a,basis_mul(rig4_aim(a,neg(a)),a)))<0.00001
+}

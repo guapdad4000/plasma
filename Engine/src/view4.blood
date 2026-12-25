@@ -1,0 +1,257 @@
+namespace plasma
+
+struct Deck4 {
+    accelerated:bool=false,level8:u32=0,triangles8:u64=0,
+    facePanel:bool=false,
+    lens:bool=false,aim:bool=false,proof:Proof7=Proof7 {},
+    mixer:bool=false,part:u64=0,clock:u64=0,
+    picker:Picker4=Picker4 {},pending:u32=0,
+    smooth:bool=true,spin:bool=false,sweep:bool=false,rate:u64=60,phase:u64=0,
+    mode:u32=0,menu:u32=0,scroll:u64=0,offset:u64=0,
+    input:str="",prompt:u32=0,notice:str="",expires:u64=0,
+    path:str="",modified:bool=false,fullscreen:bool=false,
+    tool:u32=0,hover:u32=0,over:i32= -1,fps:u64=0
+}
+// The backdrop depends on dimensions and UI offsets only. Grid lines,
+// floor contact, shaded geometry, controls and selection remain live.
+struct Backdrop5 {
+    w:i32=0,h:i32=0,ox:f32=0.0,oy:f32=0.0,
+    still:View4=View4 {width:0,height:0,center:V {}},has_grid:bool=false,
+    sky:Vec<u32> = [],scratch:Vec<u32> = []
+}
+struct Editor {
+    lod:Lod8=Lod8 {},gpu:Device8=Device8 {},capture8:u32=0,
+    camera:Camera5=Camera5 {},back:Backdrop5=Backdrop5 {},
+    subtick:u64=0,trial:u64=0,slot:u64=0,
+    world:World4,pad:Pad4,ui:Deck4=Deck4 {},
+    width:u64=1120,height:u64=760,pixels:Vec<u32> = [],ids:Vec<u32> = [],depth:Vec<f32> = [],
+    dirty:bool=true,playing:bool=false,quit:bool=false,
+    prev:Vec<str> = [],next:Vec<str> = [],drag:u32=0,mx:i32=0,my:i32=0,
+    dragged:bool=false,origin:V=V {},start:u64=0,first:u64=0,now:u64=0,frames:u64=0,measure:u64=0
+}
+fn editor4(move w:World4,path:str) -> Editor fails {std.Malformed} {
+    Editor {world:move w,pad:pad4_init()?,ui:Deck4 {path:path.clone()}}
+}
+fn camera4(w:World4,width:u64,height:u64,hud:bool) -> View4 {
+    let vertical=lo(0.94,1.16*(height.to_f32()-201.0)/height.to_f32())
+    let horizontal=hi(0.15,(width.to_f32()-456.0)/height.to_f32())
+    let f=if w.objects.len()>1 {lo(vertical,horizontal)} else {vertical}
+    View4 {width,height,center:w.center,zoom:w.zoom*(if hud {f} else {1.0}),
+        yaw:w.yaw,pitch:w.pitch,ox:if hud {-18.0} else {0.0},oy:if hud {-48.0} else {0.0}}
+}
+fn main_cam4(app:Editor) -> View4 {live_cam5(app,!app.ui.fullscreen)}
+fn init_frame4(mut app:Editor) {
+    let n=app.width*app.height
+    if n!=app.pixels.len() {
+        app.pixels=Vec.filled(n,0u32)
+        app.depth=Vec.filled(n,-1.0e20f32)
+        app.ids=Vec.filled(n,0u32)
+    } else {
+        for z in mut app.depth {z= -1.0e20}
+        for id in mut app.ids {id=0}
+    }
+    app.pad.w=app.width.to_i32()
+    app.pad.h=app.height.to_i32()
+    std.mem.swap(mut app.pad.pixels,mut app.pixels)
+    app.pad.tools.clear()
+    app.pad.hover=app.ui.hover
+}
+
+fn sky5(mut p:Pad4,cam:View4) {
+    let cx=p.w.to_f32()*0.5+cam.ox
+    let cy=p.h.to_f32()*0.49+cam.oy
+    let sx=1.64f32/p.w.to_f32()
+    let sy=1.35f32/p.h.to_f32()
+    for y in 0i32..p.h {
+        let dy=sq((y.to_f32()-cy)*sy)
+        let base=y*p.w
+        for x in 0i32..p.w {
+            let d=sat(1.0-sq((x.to_f32()-cx)*sx)-dy)
+            let shade=d*d
+            let col=if cam.oy!=0.0 {mix4(0x100a0d,0x56383f,(shade*221.0).to_u32())} else {mix4(0x13141b,0x636172,(shade*256.0).to_u32())}
+            p.pixels.items.set((base+x).to_u64(),col)
+        }
+    }
+}
+fn stage_back5(mut p:Pad4,mut back:Backdrop5,cam:View4,grid:bool) {
+    let b=back.still
+    let fixed=grid && absf(rad(cam.pitch).sin())>=0.008
+    if back.w==p.w && back.h==p.h && back.ox==cam.ox && back.oy==cam.oy && p.pixels.len()==back.sky.len() &&
+       live_mode8(b)==live_mode8(cam) && back.has_grid==fixed && (!fixed || (b.yaw==cam.yaw && b.pitch==cam.pitch && b.zoom==cam.zoom &&
+       b.center.x==cam.center.x && b.center.y==cam.center.y && b.center.z==cam.center.z)) {
+        let n=back.sky.len()
+        p.pixels.items.copy_from_slice(0,back.sky,0,n)
+        return
+    } else {
+        back.w=p.w
+        back.h=p.h
+        back.ox=cam.ox
+        back.oy=cam.oy
+        if live_mode8(cam) {sky8(mut p,cam)} else {sky5(mut p,cam)}
+        back.still=cam
+        back.has_grid=fixed
+    }
+    if !fixed {back.sky=p.pixels.clone();return}
+    let pitch=absf(rad(cam.pitch).sin())
+    let dist=if cam.zoom<0.4 {1.0f32} else if cam.zoom>3.0 {0.05f32} else {0.25f32}
+    let pos=vec((cam.center.x/dist).round()*dist,(cam.center.y/dist).round()*dist,0.0)
+    let bound=dist*18.0
+    for i in -17i32..18i32 {
+        let d=i.to_f32()*dist
+        let fade=1.0-absf(d)/bound
+        let alpha=(fade*(if i%4==0 {52.0} else {22.0})*sat(9.0*pitch)).to_u32()
+        for dir in 0u64..2u64 {
+            let mid=if dir==0 {vec(d,0.0,0.0)} else {vec(0.0,d,0.0)}
+            let span=if dir==0 {vec(0.0,bound,0.0)} else {vec(bound,0.0,0.0)}
+            let a=screen4(cam,sub(add(pos,mid),span))
+            let b=screen4(cam,add(add(pos,mid),span))
+            line4(mut p,a.x,a.y,b.x,b.y,0.84,0xe2959b,alpha)
+        }
+    }
+    // Cache the static grid too. When a camera moves avoid allocating a
+    // second background before releasing the previous one.
+    let n=p.pixels.len()
+    if back.sky.len()==n {back.sky.items.copy_from_slice(0,p.pixels,0,n)}
+    else {back.sky=p.pixels.clone()}
+}
+fn ground4(mut p:Pad4,cam:View4,a:Actor4,selected:bool) {
+    let o=scene_world4(a,vec(0.0,0.0,0.0))
+    let c=screen4(cam,o)
+    let r=lo(p.w.to_f32()*1.7,hi(3.0,raster_scale(cam)*a.size*a.radius))
+    let ry=hi(3.0,r*hi(0.065,absf(rad(cam.pitch).sin())))
+    if absf(c.x)>p.w.to_f32()+2.0*r || absf(c.y)>p.h.to_f32()+2.0*ry {return}
+    let x0=hi(0.0,c.x-2.0*r).to_i32()
+    let y0=hi(0.0,c.y-2.0*ry).to_i32()
+    let x1=lo(p.w.to_f32(),c.x+2.0*r).to_i32()
+    let y1=lo(p.h.to_f32(),c.y+2.0*ry).to_i32()
+    if x1<x0 || y1<y0 {return}
+    for y in y0..y1 {
+        let dy=sq((y.to_f32()-c.y)/ry)
+        for x in x0..x1 {
+            let d=dy+sq((x.to_f32()-c.x)/r)
+            let fade=sq(sat(1.0-d*0.25))
+            dot4(mut p,x,y,0x090813,(fade*151.0).to_u32())
+        }
+    }
+    if selected {
+        let last=vec(c.x+r*1.24,c.y,0.0)
+        for j in 1u64..97u64 {
+            let t=j.to_f32()*TAU/96.0
+            let next=vec(c.x+1.24*r*t.cos(),c.y+1.24*ry*t.sin(),0.0)
+            line4(mut p,last.x,last.y,next.x,next.y,1.0,BLUSH6,if j<=48 {195} else {89})
+            last=next
+        }
+    }
+}
+fn paint_actor4(a:Actor4,i:u64,light:f32,wire:bool) -> Paint4 {
+    let n=a.source
+    let style:u32=if pop_name(n) || ruby_name(n) || n=="nectar" {1}
+        else if n=="alloy" || n=="lens" || coin_name(n) {2} else if n=="perfume" {3}
+        else if n=="knot" || n=="glass" {4} else if n=="marine" {5} else {0}
+    Paint4 {look6:copy_look6(a.look),atelier6:n=="pinstripe",id:i.to_u32()+1,pin:n=="pinstripe" || n=="mannequin",wire,look:style,light,
+             position:a.position,angles:a.rotation,size:a.size,tint:a.tint}
+}
+fn prep4(mut w:World4) {
+    let t=w.frame
+    for a in mut w.objects {
+        if a.visible {actor_refresh4(mut a,t)}
+    }
+}
+fn joint_pos4(a:Actor4,i:u64,cam:View4) -> V {
+    screen4(cam,scene_world4(a,a.joints[i].pos))
+}
+fn visible_bone4(a:Actor4,i:u64,current:u64) -> bool {
+    a.source!="pinstripe" || i<23 || current>=23 && (current-23)/3==(i-23)/3
+}
+fn pick_bone4(a:Actor4,cam:View4,x:f32,y:f32,current:u64) -> i32 {
+    let best=144.0f32
+    let id:i32= -1
+    for i in 0u64..a.joints.len() {
+        if !visible_bone4(a,i,current) {continue}
+        let q=joint_pos4(a,i,cam)
+        let d=sq(x-q.x)+sq(y-q.y)
+        if d<best {id=i.to_i32();best=d}
+    }
+    id
+}
+fn draw_bones4(mut p:Pad4,cam:View4,a:Actor4,id:u64,hover:i32) {
+    if !a.visible || id>=a.joints.len() {return}
+    for i in 0u64..a.joints.len() {
+        let parent=a.joints[i].parent.to_u64()
+        if parent==255 || !visible_bone4(a,i,id) {continue}
+        let x=joint_pos4(a,parent,cam)
+        let y=joint_pos4(a,i,cam)
+        let c=if i==id || parent==id {ROSE6} else {0xffb9af}
+        line4(mut p,x.x,x.y,y.x,y.y,4.4,0x200912,145)
+        line4(mut p,x.x,x.y,y.x,y.y,1.65,c,230)
+    }
+    for i in 0u64..a.joints.len() {
+        if !visible_bone4(a,i,id) {continue}
+        let q=joint_pos4(a,i,cam)
+        let selected=i==id || i.to_i32()==hover
+        let color=if selected {ROSE6} else {0xffe1dd}
+        let r=if selected {6.0f32} else {4.0f32}
+        disc4(mut p,q.x,q.y,r+1.5,0x211013,236)
+        disc4(mut p,q.x,q.y,r,color,256)
+        disc4(mut p,q.x,q.y,r-2.0,if selected {0x540f23} else {0x903049},255)
+    }
+    let i=if hover>=0 && hover.to_u64()<a.joints.len() {hover.to_u64()} else {id}
+    let q=joint_pos4(a,i,cam)
+    if q.x<0.0 || q.y<0.0 || q.x>=p.w.to_f32() || q.y>=p.h.to_f32() {return}
+    let x=q.x.round().to_i32()+(if a.rig.kind!=0 && i==5 {44} else {12})
+    let y=q.y.round().to_i32()-13
+    let title=short4(a.rig.names[i],18)
+    let width=text_width4(p,2,title)
+    tile4(mut p,x,y-15,width+18,21,6,ROSE6)
+    label4(mut p,x+9,y,2,INK4,title)
+}
+fn draw_world4(mut app:Editor,hud:bool) needs {std.tasks.Tasks} {
+    let cam=live_cam5(app,hud)
+    let hits=paint8(mut app,hud,mut cam)
+    finish8(mut app,cam,hits,false)
+}
+struct Layer8 {bounds:Box,hits:Vec<Footfalls7>}
+fn paint8(mut app:Editor,hud:bool,mut cam:View4) -> Layer8 needs {std.tasks.Tasks} {
+    init_frame4(mut app)
+    let tick=app.world.frame*12+app.subtick
+    set_live8(mut cam,app.world.live8)
+    stage_back5(mut app.pad,mut app.back,cam,app.world.grid && hud)
+    if hud {veins6(mut app.pad,app.ui)}
+    let hits=contacts7(app.world,tick)
+    if app.world.director.water {water6(mut app.pad,cam,app.world,hits)}
+    for i in 0u64..app.world.objects.len() {
+        let a=app.world.objects[i]
+        if a.visible {ground4(mut app.pad,cam,a,hud && app.world.selected==i)}
+    }
+    let dirty=draw_cast7(mut app,mut cam,tick,app.ui.tool==3 && hud)
+    Layer8 {bounds:dirty,hits:move hits}
+}
+fn finish8(mut app:Editor,cam:View4,layer:Layer8,accelerated:bool) needs {std.tasks.Tasks} {
+    let tick=app.world.frame*12+app.subtick
+    app.ui.accelerated=accelerated
+    if app.world.shadow8!=0 && !app.world.wire {
+        if accelerated {shadow8(mut app.pad.pixels,app.depth,app.ids,app.gpu.depth,cam,app.world.light)}
+        else {shadow8(mut app.pad.pixels,app.depth,app.ids,[],cam,app.world.light)}
+    }
+    if !app.world.wire {smooth6(mut app.pad.pixels,app.depth,app.ids,cam,layer.bounds,mut app.back.scratch)}
+    if app.world.director.water {reflection6(mut app.pad,cam,app.world,tick,app.depth,app.ids)}
+    if app.world.director.particles {particles6(mut app.pad,cam,app.world,tick,app.depth,layer.hits)}
+    if app.world.bones && !app.ui.fullscreen {
+        draw_bones4(mut app.pad,cam,app.world.objects[app.world.selected],app.world.joint,app.ui.over)
+    }
+}
+fn shot_rgb4(mut app:Editor,hud:bool) -> std.bytes.Bytes needs {std.tasks.Tasks} {
+    draw_world4(mut app,hud)
+    if hud {interface4(mut app.pad,app.world,app.ui,app.playing)}
+    std.mem.swap(mut app.pixels,mut app.pad.pixels)
+    rgb8(app.pixels)
+}
+fn rgb8(pixels:[u32]) -> std.bytes.Bytes {
+    let rgb=std.bytes.Bytes.with_capacity(pixels.len()*3)
+    for x in pixels {
+        rgb.push_byte(((x>>16)&255).to_u8())
+        rgb.push_byte(((x>>8)&255).to_u8())
+        rgb.push_byte((x&255).to_u8())
+    }
+    rgb
+}

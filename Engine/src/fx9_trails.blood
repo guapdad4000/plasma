@@ -1,0 +1,167 @@
+namespace plasma
+
+// Interpolate neighbouring camera records to sample the short optical shutter
+// and emitter histories without carrying a second version of the animator.
+fn sample_lens9(track:[f32],clock:f32) -> [f32;84] {
+    let end=track.len()/84-1
+    let index=lo(end.to_f32(),hi(0.0,clock*24.0))
+    let a=index.to_u64()
+    let b=if a<end {a+1} else {a}
+    let q:[f32;84]=[0.0;84]
+    for i in 0u64..84 {q[i]=mixf(track[a*84+i],track[b*84+i],index-a.to_f32())}
+    q
+}
+fn pretrail9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],track:[f32],child:bool) {
+    let t=q[0]
+    let start=if child {9.58f32} else {7.34f32}
+    if t<=start || (!child && f.clock>8.47 && f.clock<10.76) {return}
+    let life=if child {mixf(0.79,1.46,ease(11.7,13.56,t))} else {mixf(0.67,1.48,ease(7.6,8.83,t))}
+    let last=ease(15.39,14.88,f.clock)
+    if last<=0.0 {return}
+    let intensity=if child {ease(start,start+0.57,t)*last} else {
+        ease(7.32,7.71,t)*(0.17+0.84*ease(9.51,7.96,t)+0.36*ease(13.5,15.18,t))*last*
+        (1.0-smooth(8.08,8.47,f.clock)*smooth(11.57,10.76,f.clock))
+    }
+    let gold=vec(1.0,0.527,0.031)
+    let hot=vec(1.0,0.918,0.609)
+    let colors=[hot,vec(0.257,0.618,1.0),gold,vec(0.5,0.359,1.0),vec(1.0,0.453,0.11),vec(0.82,0.93,1.0)]
+    let prev:[V;6]=[V {};6]
+    let seed=Stream {state:1744}
+    for k in 0u64..154 {
+        let frac=k.to_f32()/153.0
+        let dt=frac*life
+        if f.clock-dt<start {break}
+        let hist=sample_lens9(track,f.clock-dt)
+        let a=hist[0]
+        if a<start {break}
+        let size=if child {hist[39]} else {hist[37]}
+        let core=if child {sub(triplet9(hist,31),scale(triplet9(hist,74),6.0*size))} else {
+            sub(triplet9(hist,25),scale(triplet9(hist,47),770.0*size))
+        }
+        let width=hi(size,if child {0.23} else {0.12})
+        let fade=(1.0-frac).pow(1.54)*intensity*ease(start,start+0.23,a)
+        if child {fade*=0.67+0.33*ease(12.45,13.78,t)}
+        for j in 0u64..6 {
+            let s=if j==0 {0.0f32} else if j%2==1 {1.0f32} else {-1.0f32}
+            let offset=if child {
+                if j==5 {76.0f32} else if j>2 {180.0f32} else {123.0f32}
+            } else if j>2 {75.0f32} else {36.0f32}
+            let wing=if child {turn(V {x:s*offset},rad(hist[79]))} else {scale(triplet9(hist,41),s*offset)}
+            let twist=vec(17.0*(8.0*a+1.6*j.to_f32()).sin(),0.0,32.0*(7.0*a+1.75*j.to_f32()).cos())
+            let v=add(core,add(scale(wing,width*(1.0+0.31*frac)),scale(twist,width*frac)))
+            if !child && j==5 {
+                if a<7.66 {continue}
+                v=triplet9(hist,7)
+            }
+            let p=mix(fx_stage9(f,q,v),fx_stage9(f,hist,v),if child {0.89} else {0.74})
+            p.z=v.y+hi(5.0,size*5.0)
+            if j==0 {p.z+=160.0*width}
+            let ink=if child || j==0 {colors[j]} else {gold}
+            if k>0 {
+                let radius=f.d*(1.15+width*1.6)
+                let sharp=if j==0 {1.23f32} else if j<3 {0.88f32} else {0.63f32}
+                stroke9(mut ops,prev[j],p,radius*sharp,scale(ink,fade*sharp))
+                if j<3 {
+                    let halo=if j==0 {11.0f32} else {5.8f32}
+                    stroke9(mut ops,prev[j],p,radius*halo,scale(ink,fade*(if j==0 {0.164} else {0.099})))
+                }
+            }
+            prev[j]=p
+            if k%2==0 && j>0 {
+                let spark=add(p,scale(mul(sub(seed.rnd(),splat(0.5)),vec(148.0,1.0,106.0)),f.d*frac.sqrt()))
+                let shine=fade*seed.next()*(0.87+0.62*(a*23.0+j.to_f32()).cos())
+                dab9(mut ops,spark,1.43*f.d+0.53,0.9*f.d+0.58,scale(ink,shine),true)
+            }
+        }
+    }
+    if !child {
+        let tail=(0.6+0.36*(12.0*t).sin())*ease(8.04,8.82,t)*last
+        dab9(mut ops,fx_stage9(f,q,triplet9(q,25)),f.d*17.0,f.d*17.0,scale(gold,tail*0.46))
+    }
+}
+
+// Undo the stage projection of each historical emitter. During the fly-by
+// the stage depth is clipped, so use the source lens's signed distances.
+fn emitter9(q:[f32],id:u64,offset:V) -> V {
+    let pos=if id==0 {31u64} else if id==1 {7u64} else {25u64}
+    let axis_id=if id==0 {59u64} else if id==1 {50u64} else {41u64}
+    let p=sub(triplet9(q,pos),triplet9(q,1))
+    let depth=if id==0 {q[80]} else if id==1 {q[82]} else {q[81]}
+    let z=p.y/930.0
+    let b=vec((p.x*q[5]+p.z*q[6])*z*q[15]/q[4],depth,(p.z*q[5]-p.x*q[6])*z*q[15]/q[4])
+    add(triplet9(q,12),orient9(q,16,add(b,orient9(q,axis_id,offset))))
+}
+fn airborne9(f:Optics9,p:V) -> bool {
+    p.z>175.0 && absf(p.x/f.w-0.5)<1.28 && absf(p.y/f.h-0.5)<1.62
+}
+fn currents9(mut ops:Vec<Flare9>,f:Optics9,q:[f32],track:[f32],power:f32,closing:bool) {
+    let t=f.clock
+    if power<0.0001 || t>=32.49 {return}
+    let fire=smooth(31.23,31.415,t)
+    let portrait=smooth(28.25,29.41,t)*smooth(30.91,30.45,t)
+    let colors=[vec(0.197,0.658,1.23),vec(0.662,0.27,1.0),vec(1.0,0.919,0.765),vec(1.0,0.287,0.174),
+        vec(1.0,0.807,0.245),vec(0.386,1.0,1.27),vec(1.0,0.483,0.028),vec(1.0,0.807,0.245),
+        vec(1.0,0.919,0.765),vec(0.59,0.74,1.0)]
+    let prev:[V;10]=[V {};10]
+    let seed=Stream {state:134204}
+    let count=if closing {116u64} else {54u64}
+    for i in 0u64..(count+1) {
+        let u=i.to_f32()/count.to_f32()
+        let dt=if closing {(0.21+fire*0.42)*u*(0.34+0.66*u)} else {u*0.078}
+        let hist=sample_lens9(track,t-dt)
+        let older=sample_lens9(track,t-u*0.325)
+        for j in 0u64..10 {
+            let cd=j<6
+            let luggage=j==6 || j==7
+            let side=if (cd && j<3) || (!cd && j%2>0) {-1.0f32} else {1.0f32}
+            let z=0.083*(14.0*dt+3.64*t+j.to_f32()).sin()*u
+            let expand=dt*(0.51+0.87*fire)
+            let n=(j%3).to_f32()-1.0
+            let point=V {}
+            if closing {
+                if cd {
+                    point=emitter9(hist,0,vec(side*(0.18+0.022*n+expand),0.057,z-0.011+u*0.098*n))
+                } else if luggage {
+                    point=emitter9(hist,1,vec(side*(0.266+expand),0.062,-0.173+z))
+                } else {
+                    point=emitter9(hist,2,vec(side*(0.232+expand),0.08+z,-0.395))
+                }
+            } else if cd {
+                let off=vec(side*(0.184+0.023*n+u*0.152),0.039,-0.011+u*(0.031*n+0.019*(t*12.0+6.0*u+side).cos()))
+                point=emitter9(hist,0,off)
+            } else {
+                let off=vec(side*((if luggage {0.145} else {0.22})+u*0.19),-0.27,-0.245+u*0.09*(8.0*t+j.to_f32()).sin())
+                point=emitter9(older,if luggage {1} else {2},off)
+            }
+            let b=lens9(f,q,point)
+            let a=prev[j]
+            prev[j]=b
+            if i==0 || !airborne9(f,b) || !airborne9(f,a) {continue}
+            let intensity=power*sq(1.0-u)*(if cd {0.49} else if luggage {0.72} else {0.41})*ease(0.55,0.15,u*portrait)
+            let radius=f.d*(1.04+0.72*ease(7.0,1.0,b.z/930.0)+u*2.06)
+            if closing {
+                a.z+=540.0
+                b.z+=540.0
+            } else if cd {
+                if b.z>=4000.0 {continue}
+                intensity=(if j%3==1 {0.94} else {0.52})*power*ease(15.18,15.52,t)*(1.0-0.86*u)*0.71
+                radius=f.d*(1.16+u*3.9)
+                a.z=hi(a.z,1450.0)
+                b.z=hi(b.z,1450.0)
+            } else {
+                if lo(a.z,b.z)<1500.0 {continue}
+                intensity=power*sq(1.0-u)*ease(15.32,15.55,t)*(if luggage {0.64} else {0.35})
+                radius=f.d*(0.78+0.9*ease(8.0,2.0,b.z/930.0))
+                a.z+=715.0
+                b.z+=715.0
+            }
+            let ink=scale(colors[j],intensity)
+            stroke9(mut ops,a,b,radius,ink)
+            stroke9(mut ops,a,b,radius*5.2,scale(ink,0.123))
+            if i%4==1 {
+                let off=scale(mul(sub(seed.rnd(),splat(0.5)),vec(116.0,91.0,0.0)),f.d*u.sqrt())
+                dab9(mut ops,add(b,off),1.24*f.d,1.97*f.d,scale(ink,1.63),true)
+            }
+        }
+    }
+}

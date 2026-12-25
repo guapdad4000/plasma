@@ -1,0 +1,143 @@
+namespace plasma
+
+// Local X11 wire protocol for Linux and XWayland. One connection owns all
+// server-side resources. No network display, external toolkit or shell.
+fn nx_align(n:u64) -> u64 { (n+3)/4*4 }
+fn nx_display_number(display:str) -> str fails {std.Malformed} {
+    let parts=std.text.split(display,":")
+    if parts.len()!=2 || (parts[0]!="" && parts[0]!="unix") {fail std.Malformed {at:0}}
+    let pieces=std.text.split(parts[1],".")
+    if pieces.len()==0 || pieces.len()>2 || (pieces.len()==2 && pieces[1]!="0") {fail std.Malformed {at:0}}
+    let n=pieces[0]
+    if n.len()==0 || n.len()>6 {fail std.Malformed {at:0}}
+    for byte in std.bytes.of_str(n) {if byte<'0' || byte>'9' {fail std.Malformed {at:0}}}
+    "$n"
+}
+
+// Xauthority stores all lengths and families in big-endian byte order.
+// Only use local records matching this server's display number. Never log
+// or persist authentication bytes.
+fn nx_cookie(d:[u8],num:str,hostname:str) -> std.bytes.Bytes {
+    let result=std.bytes.Bytes.with_capacity(16)
+    let i:u64=0
+    let target=std.bytes.of_str(num)
+    let host=std.bytes.of_str(hostname)
+    while i+2<=d.len() {
+        let family=std.bytes.load_u16_be(d,i)
+        i+=2
+        let valid=family==256 || family==65535
+        let local=false
+        for j in 0u64..4u64 {
+            if i+2>d.len() {return result}
+            let n=std.bytes.load_u16_be(d,i).to_u64()
+            i+=2
+            if i+n>d.len() {return result}
+            let s=d[i..i+n]
+            if j==0 {local=family==256 && std.bytes.eq(s,host)}
+            if j==1 && n>0 && !std.bytes.eq(s,target) {valid=false}
+            if j==2 && !std.bytes.eq(s,b"MIT-MAGIC-COOKIE-1") {valid=false}
+            if j==3 && valid && n==16 && (local || result.len()==0) {
+                result.clear()
+                result.push_bytes(s)
+                if local {return result}
+            }
+            i+=n
+        }
+    }
+    result
+}
+fn nx_auth(num:str) -> std.bytes.Bytes
+    needs {std.sys.Fs,std.sys.Env} fails {std.sys.IoError} {
+    let home=std.sys.Env.var("HOME") ?? ""
+    let path=std.sys.Env.var_non_empty("XAUTHORITY") ?? "$home/.Xauthority"
+    if !std.sys.Fs.exists(path)? {return std.bytes.Bytes.with_capacity(0)}
+    let bytes=std.sys.Fs.read_regular_bounded(path,1048576)?
+    defer bytes.zeroize()
+    nx_cookie(bytes.view_of(),num,std.sys.Env.hostname()?)
+}
+fn nx_read(fd:std.os.Fd,n:u64) -> std.bytes.Bytes
+    needs {std.sys.Net} fails {std.Malformed,std.sys.IoError} {
+    let data=std.bytes.Bytes.with_capacity(n)
+    while data.len()<n {
+        let left=n-data.len()
+        if std.sys.Net.recv_upto(fd,mut data,left)?==0 {fail std.Malformed {at:0}}
+    }
+    data
+}
+fn nx_handshake(fd:std.os.Fd,cookie:[u8])
+    needs {std.sys.Net} fails {std.sys.IoError} {
+    let msg=std.bytes.Bytes.with_capacity(48)
+    defer msg.zeroize()
+    msg.push_u16_le(108)
+    msg.push_u16_le(11)
+    msg.push_u16_le(0)
+    msg.push_u16_le(if cookie.len()==16 {18} else {0})
+    msg.push_u16_le(if cookie.len()==16 {16} else {0})
+    msg.push_u16_le(0)
+    if cookie.len()==16 {
+        msg.push_str("MIT-MAGIC-COOKIE-1")
+        msg.push_u16_le(0)
+        msg.push_bytes(cookie)
+    }
+    std.sys.Net.send(fd,msg.view_of())?
+}
+@derive(Copy)
+struct NxWindow {
+    root:u32,win:u32,gc:u32,pix:u32,depth:u8,limit:u64,
+    first_key:u8,last_key:u8,
+    close_atom:u32=0,protocols:u32=0,
+    screen_w:u64,screen_h:u64
+}
+fn nx_parse_screen(setup:[u8]) -> NxWindow fails {std.Malformed} {
+    if setup.len()<32 || setup[20]==0 || setup[22]!=0 {fail std.Malformed {at:1}}
+    let base=std.bytes.load_u32_le(setup,4)
+    let mask=std.bytes.load_u32_le(setup,8)
+    if mask&3!=3 || base&mask!=0 {fail std.Malformed {at:2}}
+    let limit=std.bytes.load_u16_le(setup,18).to_u64()
+    let formats=32+nx_align(std.bytes.load_u16_le(setup,16).to_u64())
+    let root_at=formats+8*setup[21].to_u64()
+    if root_at+40>setup.len() || setup[26]<1 || setup[27]<setup[26] {fail std.Malformed {at:3}}
+    let depth=setup[root_at+38]
+    let packed=false
+    for j in 0u64..setup[21].to_u64() {
+        let i=formats+8*j
+        if setup[i]==depth && setup[i+1]==32 && setup[i+2]==32 {packed=true}
+    }
+    if !packed || (depth!=24 && depth!=32) {fail std.Malformed {at:4}}
+    let root_visual=std.bytes.load_u32_le(setup,root_at+32)
+    let offset=root_at+40
+    let fullcolor=false
+    for _k in 0u64..setup[root_at+39].to_u64() {
+        if offset+8>setup.len() {fail std.Malformed {at:5}}
+        let count=std.bytes.load_u16_le(setup,offset+2).to_u64()
+        offset+=8
+        if offset+24*count>setup.len() {fail std.Malformed {at:6}}
+        for _z in 0u64..count {
+            if std.bytes.load_u32_le(setup,offset)==root_visual && setup[offset+4]==4 &&
+               std.bytes.load_u32_le(setup,offset+8)==0xff0000 &&
+               std.bytes.load_u32_le(setup,offset+12)==0xff00 &&
+               std.bytes.load_u32_le(setup,offset+16)==0xff {fullcolor=true}
+            offset+=24
+        }
+    }
+    if !fullcolor {fail std.Malformed {at:7}}
+    NxWindow {root:std.bytes.load_u32_le(setup,root_at),win:base|1,gc:base|2,pix:base|3,depth,limit,
+              first_key:setup[26],last_key:setup[27],
+              screen_w:std.bytes.load_u16_le(setup,root_at+20).to_u64(),
+              screen_h:std.bytes.load_u16_le(setup,root_at+22).to_u64()}
+}
+fn nx_negotiate(fd:std.os.Fd,num:str) -> NxWindow
+    needs {std.sys.Net,std.sys.Fs,std.sys.Env,std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+    let auth=nx_auth(num)?
+    nx_handshake(fd,auth.view_of())?
+    auth.zeroize()
+    let data=nx_read(fd,8)?
+    let pre=data.view_of()
+    if pre[0]!=1 {
+        std.sys.Stdio.write_err_bytes(b"Plasma cannot open this display. Check XAUTHORITY for the active local X server.\n")?
+        fail std.Malformed {at:0}
+    }
+    let size=4*std.bytes.load_u16_le(pre,6).to_u64()
+    let setup=nx_read(fd,size)?
+    nx_parse_screen(setup.view_of())?
+}

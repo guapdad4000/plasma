@@ -1,0 +1,158 @@
+namespace plasma
+
+// Keep View4 copyable in 64 bytes. Bits 0..32 of upper7 are used by
+// IDs 64..96. Bit 63 is outside the ID range and is reserved for Live.
+const LIVE_MASK8:u64=1u64<<63
+fn live_mode8(cam:View4) -> bool {(cam.upper7&LIVE_MASK8)!=0}
+fn set_live8(mut cam:View4,enabled:bool) {
+    if live_mode8(cam)!=enabled {cam.upper7=cam.upper7^LIVE_MASK8}
+}
+
+// The centre directions of the three Cinema lamps, held in camera space.
+// Bake the expensive basis terms once per object rather than per sample.
+@derive(Copy)
+struct Light8 {
+    edge:V=V {},overhead:V=V {},half_edge:V=V {},detail:f32=0.0
+}
+fn key8(light:f32) -> V {turn(unit(vec(-1.65,1.71,2.07)),rad(light))}
+fn rig_light8(light:f32,pixels:f32) -> Light8 {
+    let a=rad(light)
+    let edge=turn(unit(vec(1.64,1.02,-1.75)),a)
+    let overhead=turn(unit(vec(-0.33,2.23,-1.03)),a)
+    Light8 {edge,overhead,half_edge:unit(add(edge,V {z:1.0})),detail:ease(350.0,1540.0,pixels)}
+}
+
+fn backdrop_pixel8(tx:f32,ty:f32) -> u32 {
+    let shade=1.0-0.41*ease(0.04,0.70,sq(tx*0.76)+sq(ty))
+    let col=add(scale(cyc_wall7(tx,ty),shade),vec(0.0015,0.0011,0.0016))
+    raster_rgb(col)
+}
+
+// The studio wall has no scene dependence. It needs just one evaluation
+// on a grid of sparse samples on resize, then the editor caches the image.
+fn sky8(mut p:Pad4,cam:View4) {
+    if p.w<=0 || p.h<=0 || p.pixels.len()!=p.w.to_u64()*p.h.to_u64() {return}
+    let inv=1.0/p.h.to_f32()
+    let ox=p.w.to_f32()*0.5+cam.ox
+    let oy=p.h.to_f32()*0.5+cam.oy
+    let cols=(p.w.to_u64()+3)/4+1
+    let buf=Vec.filled(2*cols,0u32)
+    for y in 0i32..p.h {
+        let k=(y/4).to_u64()
+        let lo_y=k%2*cols
+        let hi_y=cols-lo_y
+        if y%4==0 {
+            let from=if y==0 {0u64} else {1u64}
+            for j in from..2u64 {
+                let ty=(oy-(y.to_f32()+4.0*j.to_f32()+0.5))*inv
+                let row=if j==0 {lo_y} else {hi_y}
+                for i in 0u64..cols {
+                    let tx=(i.to_f32()*4.0+0.5-ox)*inv
+                    buf.items.set(row+i,backdrop_pixel8(tx,ty))
+                }
+            }
+        }
+        let weight=(y%4).to_u32()*64
+        let left=mix4(buf[lo_y],buf[hi_y],weight)
+        let row=(y*p.w).to_u64()
+        for i in 1u64..cols {
+            let right=mix4(buf[lo_y+i],buf[hi_y+i],weight)
+            for j in 0u64..4u64 {
+                let x=(i-1)*4+j
+                if x<p.w.to_u64() {p.pixels.items.set(row+x,mix4(left,right,j.to_u32()*64))}
+            }
+            left=right
+        }
+    }
+    // Resolve the small aperture rings at native pixel spacing. Keep the
+    // soft surrounds and wall on the coarse grid.
+    for bulb in [vec(-0.32,-0.102,0.020),vec(-0.333,-0.177,0.021),vec(-0.344,-0.253,0.023),
+                 vec(-0.423,0.208,0.016),vec(0.396,0.110,0.027),vec(0.467,0.115,0.027),vec(0.346,0.154,0.013)] {
+        let r=bulb.z*p.h.to_f32()*1.20+4.0
+        let x=ox+bulb.x*p.h.to_f32()
+        let y=oy-bulb.y*p.h.to_f32()
+        let x0=hi(0.0,x-r).to_i32()
+        let x1=lo(p.w.to_f32(),x+r).to_i32()
+        let y0=hi(0.0,y-r).to_i32()
+        let y1=lo(p.h.to_f32(),y+r).to_i32()
+        for j in y0..y1 {
+            let ty=(oy-j.to_f32()-0.5)*inv
+            for i in x0..x1 {
+                let tx=(i.to_f32()+0.5-ox)*inv
+                p.pixels.items.set((j*p.w+i).to_u64(),backdrop_pixel8(tx,ty))
+            }
+        }
+    }
+
+}
+
+// Pigment and yarn coordinates come from the bind pose. A single smooth
+// noise octave and its analytic derivative supply a motion-stable grain.
+// Rotating the perturbation into the projection keeps highlights responsive
+// when the key or the camera moves. No normal-map assets are required.
+fn stage_light8(pass:RasterPass,mat:Finish4,normal:V,face:Face,a:Vertex,b:Vertex,c:Vertex,
+                hit:Hit,rest:[Vertex]) -> V {
+    let k=a.attr.z.to_u32()
+    let base=mat.color
+    if k==MAT_GLINT {return scale(base,3.4)}
+    let skin=k==MAT_SKIN || k==MAT_LIP
+    let hair=k==MAT_HAIR
+    let eye=k==MAT_EYE || k==MAT_IRIS
+    let cloth=mat.kind==1 || (k>=MAT_CLOTH && k<=MAT_TIE)
+    let satin=k==MAT_SATIN || k==MAT_TIE
+    let ink=k==MAT_INK || k==MAT_TATTOO
+    let detail=pass.rig.detail*sat(1.45*normal.z)
+    let n=normal
+    let rough=if mat.kind==1 {mat.rough} else if satin {0.37f32} else {0.62f32}
+    let gloss=if cloth {0.081*(1.0-rough)} else {mat.gloss}
+    if skin {
+        base=mul(base,if k==MAT_LIP {vec(0.98,0.83,0.93)} else {vec(1.0,0.915,0.87)})
+        gloss=if k==MAT_LIP {0.049} else {0.016}
+    } else if hair {
+        base=scale(base,0.54)
+        gloss=0.011
+    } else if ink {gloss=0.0008}
+    if (detail>0.0 || eye) && face.a.to_u64()<rest.len() && face.b.to_u64()<rest.len() && face.c.to_u64()<rest.len() {
+        let p=mesh_interpolate(hit,rest[face.a.to_u64()].p,rest[face.b.to_u64()].p,rest[face.c.to_u64()].p)
+        if eye {
+            let wet=cornea7(base,p,pass.paint.look6.head,detail)
+            base=wet.color
+            gloss=0.046
+        } else if skin || hair {
+            let grain=field(if hair {mul(p,vec(1430.0,1140.0,301.0))} else {scale(p,1076.0)})
+            base=scale(base,1.0+grain.value*detail*(if hair {0.40f32} else {0.079f32}))
+            let bump=raster_dot(pass.axes,grain.grad)
+            n=unit(add(normal,scale(bump,detail*(if hair {0.098f32} else {0.047f32}))))
+        } else if cloth {
+            let phase=if k==MAT_STRIPE {mesh_interpolate(hit,a.attr,b.attr,c.attr)} else {vec(p.x*70.0+p.y*47.0,p.z,0.0)}
+            let yarn=fract(8.5*(phase.x+phase.y*72.0))
+            let lint=fract(7.0*(phase.x-phase.y*72.0))
+            let thread=0.21*absf(yarn-0.5)+0.17*absf(lint-0.5)-0.095
+            base=scale(base,1.0+detail*thread)
+        }
+    }
+    let nl=dot(n,pass.key)
+    let fill=sat(n.y*0.64+0.38)
+    let facing=if skin || eye {sat(0.17+0.83*nl)*ease(-0.19,0.21,nl)} else {sat(nl)}
+    let key=1.67*facing
+    let rim=sat(dot(n,pass.rig.edge))
+    let hairlight=sat(dot(n,pass.rig.overhead))
+    let edge=1.0-sat(n.z)
+    let silk=sq(edge)*sq(rim)
+    let reflection=sq(sq(sq(sq(sat(dot(n,pass.half))))))
+    let spec=gloss*reflection*(if eye || k==MAT_LIP {sq(reflection)*4.0} else {1.0f32})
+    let direction=add(scale(vec(1.0,0.813,0.654),key),scale(vec(0.38,0.772,1.0),rim*1.25))
+    let surface=add(direction,scale(vec(1.0,0.581,0.298),hairlight*1.02))
+    let bounce=add(vec(0.086,0.078,0.099),scale(vec(0.091,0.101,0.152),fill))
+    if skin {
+        let thin=sq(edge)*sat(-nl*1.7)
+        surface=add(surface,scale(vec(0.30,0.088,0.035),thin))
+    }
+    let shine=if ink {0.0f32} else if hair {0.29f32} else if cloth {0.14f32} else {0.18f32}
+    let strip=sq(sq(sq(sq(sat(dot(n,pass.rig.half_edge))))))
+    let cool=shine*(0.66*silk+0.57*strip)
+    let accent=add(scale(vec(1.0,0.89,0.79),spec+sq(hairlight)*edge*shine*0.39),scale(vec(0.38,0.772,1.0),cool))
+    let c8=add(mul(base,add(surface,bounce)),accent)
+    if pass.paint.hdr {return add(c8,scale(vec(1.0,0.96,0.88),sq(reflection)*(if ink {0.0f32} else {0.008f32})))}
+    c8
+}

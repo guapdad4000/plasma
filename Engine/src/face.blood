@@ -1,0 +1,360 @@
+namespace plasma
+
+// Cross sections are measured in half-face widths. Convert only at emission
+// so that the orbital surface, beard, neck, and cornrows share one skull.
+fn face_origin(p:V) -> V { add(vec(0.0,-0.051,1.693),scale(p,0.075)) }
+
+@derive(Copy)
+struct FaceKnot { h:f32, p:V }
+fn face_sec(path:[FaceKnot],i:u64) -> V {
+    over(sub(path[i+1].p,path[i].p),path[i+1].h-path[i].h)
+}
+fn face_join(a:f32,b:f32) -> f32 {
+    if a*b <= 0.0 { 0.0 } else { 2.0*a*b/(a+b) }
+}
+fn face_slope(path:[FaceKnot],i:u64) -> V {
+    if i == 0 { return face_sec(path,0) }
+    if i+1 == path.len() { return face_sec(path,i-1) }
+    let p = face_sec(path,i-1)
+    let q = face_sec(path,i)
+    vec(face_join(p.x,q.x),face_join(p.y,q.y),face_join(p.z,q.z))
+}
+fn face_profile(t:f32,path:[FaceKnot]) -> V {
+    if t <= path[0].h { return path[0].p }
+    let last = path.len()-1
+    if t >= path[last].h { return path[last].p }
+    let i:u64 = 0
+    while i+1 < last && path[i+1].h < t { i += 1 }
+    let dx = path[i+1].h-path[i].h
+    let u = (t-path[i].h)/dx
+    let tangents = sub(scale(face_slope(path,i),1.0-u),scale(face_slope(path,i+1),u))
+    add(mix(path[i].p,path[i+1].p,u*u*(3.0-2.0*u)),scale(tangents,dx*u*(1.0-u)))
+}
+fn face_section(z:f32) -> V {
+    face_profile(z,[
+        FaceKnot { h:-1.545, p:vec(0.003,-0.937,-0.934) },
+        FaceKnot { h:-1.532, p:vec(0.149,-1.049,-0.756) },
+        FaceKnot { h:-1.47, p:vec(0.277,-1.142,-0.502) },
+        FaceKnot { h:-1.33, p:vec(0.427,-1.157,-0.152) },
+        FaceKnot { h:-1.125, p:vec(0.635,-1.146,0.166) },
+        FaceKnot { h:-0.893, p:vec(0.807,-1.214,0.439) },
+        FaceKnot { h:-0.67, p:vec(0.858,-1.228,0.831) },
+        FaceKnot { h:-0.37, p:vec(0.942,-1.208,1.165) },
+        FaceKnot { h:-0.186, p:vec(0.993,-1.211,1.355) },
+        FaceKnot { h:0.025, p:vec(1.0,-1.188,1.508) },
+        FaceKnot { h:0.233, p:vec(0.998,-1.263,1.574) },
+        FaceKnot { h:0.43, p:vec(1.009,-1.245,1.605) },
+        FaceKnot { h:0.81, p:vec(1.037,-1.158,1.584) },
+        FaceKnot { h:1.043, p:vec(1.015,-1.089,1.514) },
+        FaceKnot { h:1.284, p:vec(0.948,-0.953,1.383) },
+        FaceKnot { h:1.5, p:vec(0.788,-0.701,1.163) },
+        FaceKnot { h:1.69, p:vec(0.531,-0.404,0.888) },
+        FaceKnot { h:1.79, p:vec(0.303,-0.127,0.61) },
+        FaceKnot { h:1.838, p:vec(0.092,0.122,0.373) },
+        FaceKnot { h:1.842, p:vec(0.001,0.236,0.239) }
+    ])
+}
+
+fn face_anterior(x:f32,z:f32,cut:V) -> f32 {
+    let a = absf(x)
+    let q = sat(a/cut.x)
+    let pw = 2.34+0.41*bell((z-0.15)/0.75)+0.18*bell((z+0.82)/0.38)
+    let y = 0.5*((cut.y+cut.z)-(cut.z-cut.y)*hi(0.0,1.0-q.pow(pw)).sqrt())
+    if z > 0.9 || q == 1.0 { return y }
+    let ridge = curve(z,[vec(-0.683,0.0,0.0), vec(-0.598,0.024,0.0), vec(-0.54,0.102,0.0), vec(-0.421,0.163,0.0), vec(-0.21,0.126,0.0), vec(0.035,0.043,0.0), vec(0.149,0.051,0.0), vec(0.3,0.006,0.0), vec(0.46,0.0,0.0)])
+    let nose = ridge*bell(x/(0.143+0.046*bell((z+0.31)/0.21)))
+    nose += 0.14*(-(absf(z+0.434)/0.151).pow(2.75)-(a/0.223).pow(2.55)).exp()
+    nose += 0.158*bell((a-0.224)/0.123)*bell((z+0.523)/0.112)
+    nose += 0.109*bell((z+0.581)/0.13)*bell(x/0.122)
+    nose -= 0.035*bell((a-0.188)/0.082)*bell((z+0.592)/0.041)
+    nose -= 0.017*bell((a-0.326)/0.043)*bell((z+0.497)/0.088)
+    let mouth = 0.151*bell((z+0.89)/0.121)*bell(x/0.367)+0.157*bell((z+1.072)/0.112)*bell(x/0.357)
+    mouth += 0.076*bell((z+0.74)/0.108)*bell(x/0.235)
+    mouth -= 0.047*bell((z+0.96)/0.044)*bell(x/0.277)
+    mouth += 0.021*bell((z+0.795)/0.112)*bell((a-0.078)/0.043)
+    let chin = 0.127*bell((z+1.364)/0.211)*bell(x/0.34)
+    let cheek = 0.059*bell((a-0.546)/0.326)*bell((z+0.232)/0.207)
+    cheek -= 0.024*bell((a-0.672)/0.14)*bell((z+0.574)/0.20)
+    cheek += 0.088*bell((z-0.183-0.08*(a-0.34))/0.132)*bell((a-0.42)/0.336)
+    cheek -= 0.044*bell((z-0.011)/0.123)*bell((a-0.485)/0.269)
+    y-(nose+mouth+chin+cheek)*ease(1.0,0.8333333,q)*ease(-1.545,-1.48944,z)
+}
+fn face_surface(x:f32,z:f32,rise:f32) -> V {
+    vec(x,face_anterior(x,z,face_section(z))-rise,z)
+}
+fn face_skull(angle:f32,z:f32) -> V {
+    let s=face_section(z)
+    let x=s.x*angle.sin()
+    let c=angle.cos()
+    vec(x,if c >= 0.0 { face_anterior(x,z,s) } else { 0.5*((s.z+s.y)-(s.z-s.y)*c) },z)
+}
+fn face_skin(p:V,ang:f32) -> V {
+    let a=absf(p.x)
+    let z=p.z
+    let mask=ease(1.64,1.30,absf(ang))
+    let paint=srgb(0xb47853)
+    paint=mix(paint,srgb(0x743d2c),mask*(0.39*bell((a-0.45)/0.35)*bell((z-0.065)/0.15)))
+    paint=mix(paint,srgb(0x7c4031),mask*(0.39*bell((a-0.38)/0.29)*bell((z+0.104)/0.096)))
+    paint=mix(paint,srgb(0xa5513d),mask*(0.33*bell((a-0.60)/0.23)*bell((z+0.288)/0.185)))
+    paint=mix(paint,srgb(0x793f2b),mask*(0.30*bell((a-0.69)/0.17)*bell((z+0.58)/0.24)))
+    paint=mix(paint,srgb(0x55271d),mask*(0.59*bell((z+0.60)/0.072)*bell(a/0.286)))
+    paint=mix(paint,srgb(0x55281c),mask*(0.52*bell((z+1.168)/0.06)*bell(a/0.284)))
+    paint=mix(paint,srgb(0xd49568),mask*(0.21*bell(a/0.11)*bell((z+0.268)/0.29)))
+    paint=mix(paint,srgb(0x58291f),mask*(0.29*ease(-1.21,-1.54,z)))
+    mix(paint,srgb(0x67341f),mask*(0.40*ease(0.87,1.10,z)))
+}
+
+// Interpolate linework in the x/z plane, then drape it over the sculpt.
+fn face_knot(path:[V],side:f32,i:u64) -> V {
+    let point=path[i]
+    vec(side*point.x,0.0,point.y)
+}
+fn face_contour(mut m:Model,s:f32,path:[V],radius:f32,color:u32,lift:f32,steps:u64) {
+    let points:Vec<V> = Vec.with_capacity(steps+1)
+    let n=path.len()
+    for i in 0..(steps+1) {
+        let t=i.to_f32()/steps.to_f32()*(n-1).to_f32()
+        let k=t.to_u64()
+        if k > n-2 { k=n-2 }
+        t-=k.to_f32()
+        let a=face_knot(path,s,if k > 0 { k-1 } else { 0 })
+        let b=face_knot(path,s,k)
+        let g=face_knot(path,s,k+1)
+        let d=face_knot(path,s,if k+2 < n { k+2 } else { n-1 })
+        let c3=add(sub(sub(scale(b,3.0),a),scale(g,3.0)),d)
+        let c2=add(sub(add(sub(scale(a,2.0),scale(b,5.0)),scale(g,4.0)),d),scale(c3,t))
+        let p=add(b,scale(add(sub(g,a),scale(c2,t)),0.5*t))
+        points.push(face_origin(face_surface(p.x,p.z,lift)))
+    }
+    tube(mut m,MAT_INK,bind(HEAD),points,0.075*radius,srgb(color),5,0.58)
+}
+fn face_ear_shell(s:f32,a:f32,r:f32,depth:f32) -> V {
+    let q=r*a.sin()
+    let v=r*a.cos()
+    let z=-0.091+0.402*v+0.076*q
+    let x=1.038+0.069*v+0.139*q+0.051*bell((r-0.823)/0.122)-0.05*bell(r/0.47)
+    let y=-0.028+0.271*q+0.024*v+0.029*bell((r-0.56)/0.17)-0.027*bell((r-0.8)/0.13)
+    vec(s*(x+depth),y-depth*0.45,z)
+}
+fn face_concha(s:f32,t:f32) -> V {
+    let p=face_profile(t,[
+        FaceKnot { h:0.0, p:vec(1.005,-0.112,-0.273) },
+        FaceKnot { h:0.23, p:vec(1.020,-0.060,-0.213) },
+        FaceKnot { h:0.43, p:vec(1.025, 0.011,-0.171) },
+        FaceKnot { h:0.57, p:vec(1.020, 0.015,-0.112) },
+        FaceKnot { h:0.82, p:vec(1.015,-0.068,-0.056) },
+        FaceKnot { h:1.0, p:vec(1.049,0.024,0.007) }
+    ])
+    p.x*=s
+    p
+}
+fn face_ear(mut m:Model,s:f32) {
+    let head=bind(HEAD)
+    part(mut m,MAT_SKIN,45,31,true,s<0.0)
+    for j in 0u64..32u64 {
+        let v=j.to_f32()/31.0
+        let r=0.001+0.999*(PI*v).sin()
+        for i in 0u64..46u64 {
+            if stage_skip6(mut m) {continue}
+            let a=i.to_f32()/45.0*TAU-PI
+            let c=mix(srgb(0x743928),srgb(0xb57955),sat(0.33+0.57*bell((r-0.796)/0.196)+0.35*ease(-0.42,-0.85,a.cos())))
+            if v > 0.5 { c=mix(c,srgb(0xaa6946),ease(0.49,0.59,v)) }
+            emit(mut m,face_origin(face_ear_shell(s,a,r,-0.100*ease(0.41,0.63,v))),c,V {},head)
+        }
+    }
+    let counts:[u64;5]=[34,33,26,24,16]
+    let colors:[u32;5]=[0xbe815b,0x6b3122,0xc7835a,0x632c20,0xb07350]
+    let widths:[f32;5]=[0.021,0.010,0.030,0.022,0.039]
+    for j in 0u64..5u64 {
+        let count=counts[j]
+        let points:Vec<V> = Vec.with_capacity(count+1)
+        for i in 0..(count+1) {
+            let t=i.to_f32()/count.to_f32()
+            let p=if j==0 { face_ear_shell(s,-2.59+t*5.36,0.808,-0.014) }
+                else if j==1 { face_ear_shell(s,-1.63+t*3.74,0.578,0.003) }
+                else if j==2 { face_ear_shell(s,-0.62+t*2.65,0.437,0.004) }
+                else if j==3 { face_concha(s,t) }
+                else { vec(s*(0.985+0.021*(PI*t).sin()),-0.170+0.062*t,-0.035-0.166*t) }
+            points.push(face_origin(p))
+        }
+        tube(mut m,if j==1 || j==3 { MAT_INK } else { MAT_SKIN },head,points,0.075*widths[j],srgb(colors[j]),6,0.58)
+    }
+}
+
+// Sculpt the lid and lash curves in the same orbital coordinates as the iris.
+fn face_lens(s:f32,u:f32,v:f32,rise:f32) -> V {
+    let f=sat(1.0-u*u)
+    let x=s*(0.472+0.253*u)
+    let top=0.007+0.024*u+0.038*f.pow(0.64)-0.009*f*u
+    let bot=0.007+0.024*u-0.089*f.pow(0.84)-0.017*f*u
+    face_surface(x,mixf(bot,top,v)+rise,0.009+0.025*f*(PI*v).sin())
+}
+fn face_eye(mut m:Model,s:f32) {
+    let head=bind(HEAD)
+    part(mut m,MAT_EYE,94,24,false,s<0.0)
+    for j in 0u64..25u64 {
+        let b=j.to_f32()/24.0
+        for i in 0u64..95u64 {
+            if stage_skip6(mut m) {continue}
+            let a=i.to_f32()/94.0
+            let p=face_lens(s,1.9998*a-0.9999,b,0.0)
+            let x=p.x-0.46*s
+            let z=p.z-0.011
+            let r=x.hypot(z)
+            let phi=z.atan2(x)
+            let iris=mix(srgb(0x52220e),srgb(0xd08024),ease(0.029,-0.074,z)*(0.85+0.15*(phi*26.0).cos()))
+            iris=mix(iris,srgb(0x231010),ease(0.076,0.091,r))
+            iris=mix(srgb(0x130c0b),iris,ease(0.041,0.049,r))
+            let white=mix(srgb(0xfff5e9),srgb(0xaf8576),0.55*ease(0.48,0.92,b)+0.28*ease(0.6,1.0,absf(2.0*a-1.0)))
+            emit(mut m,face_origin(p),mix(iris,white,ease(0.096,0.101,r)),V {},head)
+        }
+    }
+    for i in 0u64..2u64 {
+        let x=0.46*s+(if i>0 {0.039} else {-0.036})
+        let z:f32=if i>0 {-0.029} else {0.010}
+        let bias=(x*s-0.472)/0.253
+        let v=rangef(face_lens(s,bias,0.0,0.0).z,face_lens(s,bias,1.0,0.0).z,z)
+        let center=face_origin(add(face_lens(s,bias,v,0.0),vec(0.0,-0.004,0.0)))
+        let radius:f32=if i>0 {0.00047} else {0.00091}
+        ball(mut m,MAT_GLINT,head,center,vec(radius,radius*0.79,radius),
+             srgb(if i>0 {0xffc870} else {0xfff8ea}),Basis {})
+    }
+    let colors:[u32;3]=[0x1d1010,0x49251b,0x773c27]
+    let widths:[f32;3]=[0.023,0.010,0.007]
+    for i in 0u64..3u64 {
+        let points:Vec<V> = Vec.with_capacity(38)
+        for j in 0u64..38u64 {
+            let t=j.to_f32()/37.0
+            let u=if i>0 {2.0*t-1.0} else {2.32*t-1.07}
+            let lift=if i==0 {0.044*ease(0.935,1.25,u)} else if i==1 {0.0} else {0.07*sat(1.0-u*u).pow(0.6)}
+            let p=face_lens(s,u,if i==1 {0.0} else {1.0},lift)
+            p.y-=if i>0 {0.002} else {0.008}
+            points.push(face_origin(p))
+        }
+        tube(mut m,MAT_INK,head,points,0.075*widths[i],srgb(colors[i]),6,0.58)
+    }
+    part(mut m,MAT_HAIR,54,8,false,s<0.0)
+    for j in 0u64..9u64 {
+        let v=j.to_f32()/8.0
+        for i in 0u64..55u64 {
+            let u=i.to_f32()/54.0
+            let x=s*(0.148+0.705*u)
+            let arch=curve(u,[vec(0.0,0.093,0.0), vec(0.15,0.117,0.0), vec(0.48,0.213,0.0), vec(0.712,0.244,0.0), vec(1.0,0.212,0.0)])
+            let depth=curve(u,[vec(0.0,0.012,0.0), vec(0.088,0.084,0.0), vec(0.307,0.079,0.0), vec(0.651,0.062,0.0), vec(0.79,0.038,0.0), vec(1.0,0.002,0.0)])
+            let z=arch+(v-0.51)*depth
+            let p=face_surface(x,z,0.005+0.014*(v*PI).sin()*(u*PI).sin())
+            let paint=mix(srgb(0x1c1415),srgb(0x3b2720),v*0.51+sq(sq(u))*0.22)
+            emit(mut m,face_origin(p),paint,V {},head)
+        }
+    }
+    face_contour(mut m,s,[vec(0.114,0.253,0.0), vec(0.078,0.152,0.0), vec(0.101,0.074,0.0), vec(0.154,0.065,0.0)],0.008,0x743723,0.007,20)
+    face_contour(mut m,s,[vec(0.146,0.19,0.0), vec(0.124,0.067,0.0), vec(0.208,0.008,0.0), vec(0.244,-0.037,0.0)],0.010,0x733c27,0.007,20)
+    face_contour(mut m,s,[vec(0.178,-0.144,0.0), vec(0.295,-0.088,0.0), vec(0.411,-0.134,0.0)],0.008,0x86452d,0.007,20)
+    face_contour(mut m,s,[vec(0.627,-0.056,0.0), vec(0.744,0.043,0.0), vec(0.835,0.103,0.0)],0.007,0x60311f,0.007,20)
+}
+
+fn face_lip(u:f32,v:f32,top:bool) -> V {
+    let f=sat(1.0-u*u)
+    let z=-0.949+0.007*f-0.021*bell(u/0.183)-0.014*absf(u)
+    if top { z+=v*(0.122-0.026*bell(u/0.17))*f.pow(0.81) }
+    else { z-=(1.0-v)*(0.174-0.018*bell(u/0.21))*f.pow(0.84) }
+    let roll=(if top {0.012} else {0.016})*(PI*v).sin()*f.pow(1.2)
+    face_surface(0.412*u,z,0.009+0.011*f+roll)
+}
+fn face_beard(x:f32) -> f32 { curve(absf(x),[vec(0.0,-1.538,0.0), vec(0.13,-1.523,0.0), vec(0.246,-1.47,0.0), vec(0.32,-1.415,0.0), vec(0.42,-1.316,0.0)]) }
+fn face_mouth(mut m:Model) {
+    let head=bind(HEAD)
+    for layer in 0u64..2u64 {
+        let top=layer==0
+        part(mut m,MAT_LIP,68,13,false,false)
+        for j in 0u64..14u64 {
+            let v=j.to_f32()/13.0
+            for i in 0u64..69u64 {
+                let u=1.9998*(i.to_f32()/68.0)-0.9999
+                let col=if top { mix(srgb(0x733728),srgb(0xa85d47),v.pow(0.78)) }
+                    else { mix(srgb(0x904532),srgb(0xca8062),0.83*(v*PI*0.89).sin()+0.13*bell(u/0.53)) }
+                emit(mut m,face_origin(face_lip(u,v,top)),col,V {},head)
+            }
+        }
+    }
+    for layer in 0u64..2u64 {
+        let top=layer==0
+        let steps:u64=if top {66} else {57}
+        let points:Vec<V> = Vec.with_capacity(steps+1)
+        for i in 0..(steps+1) {
+            let t=i.to_f32()/steps.to_f32()
+            let p=face_lip(2.0*t-1.0,0.0,top)
+            p.y-=if top {0.008} else {0.003}
+            points.push(face_origin(p))
+        }
+        tube(mut m,MAT_INK,head,points,0.075*(if top {0.013} else {0.005}),srgb(if top {0x381813} else {0x713622}),6,0.58)
+    }
+    face_contour(mut m,1.0,[vec(-0.264,-1.113,0.0), vec(-0.144,-1.171,0.0), vec(0.0,-1.18,0.0), vec(0.144,-1.171,0.0), vec(0.264,-1.113,0.0)],0.012,0x673823,0.002,20)
+    let rng=Stream { state:803 }
+    for side in 0u64..2u64 {
+        let s:f32=if side==0 {-1.0} else {1.0}
+        face_contour(mut m,s,[vec(0.031,-0.785,0.0), vec(0.118,-0.759,0.0), vec(0.258,-0.798,0.0), vec(0.392,-0.854,0.0), vec(0.469,-0.91,0.0)],0.014,0x503123,0.007,20)
+        for i in 0u64..27u64 {
+            let x=0.056+0.384*i.to_f32()/26.0
+            let z=-0.752-0.182*(x/0.49).pow(1.66)
+            // Keep the original draw order of the radius and start point.
+            let width=rng.between(0.005,0.008)
+            let h=rng.between(0.011,0.036)
+            face_contour(mut m,s,[vec(x-0.022,z+h,0.0),vec(x+0.019,z-0.008,0.0),vec(x+0.035,z-0.017,0.0)],width,0x412720,0.009,4)
+        }
+        face_contour(mut m,s,[vec(0.366,-0.964,0.0), vec(0.412,-0.962,0.0), vec(0.407,-0.939,0.0)],0.011,0x4f271b,0.007,20)
+    }
+    part(mut m,MAT_HAIR,74,8,false,false)
+    for j in 0u64..9u64 {
+        let v=j.to_f32()/8.0
+        for i in 0u64..75u64 {
+            let x=0.796*(i.to_f32()/74.0-0.5)
+            let z=face_beard(x)+0.083*v*(1.0-sq(x/0.4))
+            let col=mix(srgb(0x161418),srgb(0x452e24),v*v*v)
+            emit(mut m,face_origin(face_surface(x,z,0.012)),col,V {},head)
+        }
+    }
+    if m.crowd {return}
+    for i in 0u64..97u64 {
+        let x=0.828*(i.to_f32()/96.0-0.5)
+        let z=face_beard(x)
+        let top=z+rng.between(0.061,0.141)*(1.0-sq(x/0.44)).pow(0.56)
+        let lean=x*0.041+rng.between(-0.015,0.015)
+        let points:Vec<V> = Vec.with_capacity(6)
+        for j in 0u64..6u64 {
+            let t=j.to_f32()/5.0
+            points.push(face_origin(face_surface(x+t*t*lean,mixf(z+0.008,top,t),0.016)))
+        }
+        tube(mut m,MAT_HAIR,head,points,0.075*rng.between(0.006,0.011),srgb(if i%3==0 {0x32201d} else {0x21191b}),4,0.58)
+    }
+}
+
+fn face(mut m:Model) {
+    // Allocate more longitude samples to the front silhouette.
+    part(mut m,MAT_SKIN,184,182,true,false)
+    for j in 0u64..183u64 {
+        let v=j.to_f32()/182.0
+        let z=mixf(-1.545,1.842,0.59*v+0.41*v*v)
+        let cut=face_section(z)
+        for i in 0u64..185u64 {
+            if stage_skip6(mut m) {continue}
+            let t=TAU*(i.to_f32()/184.0)-PI
+            let a=t-0.4*t.sin()
+            let x=cut.x*a.sin()
+            let c=a.cos()
+            let p=vec(x,if c>=0.0 { face_anterior(x,z,cut) } else { 0.5*((cut.z+cut.y)-(cut.z-cut.y)*c) },z)
+            p.z+=0.126*ease(-0.78,-1.19,z)*ease(-1.02,-0.21,p.y)
+            emit(mut m,face_origin(p),face_skin(p,a),V {},bind(HEAD))
+        }
+    }
+    for side in 0u64..2u64 {
+        let s:f32=if side==0 {-1.0} else {1.0}
+        face_contour(mut m,s,[vec(0.078,-0.635,0.0), vec(0.144,-0.599,0.0), vec(0.207,-0.58,0.0), vec(0.249,-0.584,0.0), vec(0.274,-0.58,0.0)],0.020,0x3b2019,0.007,20)
+        face_contour(mut m,s,[vec(0.208,-0.598,0.0), vec(0.29,-0.575,0.0), vec(0.315,-0.532,0.0), vec(0.306,-0.472,0.0), vec(0.269,-0.431,0.0)],0.010,0x572919,0.007,20)
+        face_contour(mut m,s,[vec(0.729,0.583,0.0), vec(0.714,0.467,0.0), vec(0.798,0.361,0.0)],0.012,0x915634,0.001,20)
+        face_contour(mut m,s,[vec(0.914,-0.339,0.0), vec(0.817,-0.453,0.0), vec(0.744,-0.597,0.0)],0.008,0x8b4c33,0.001,20)
+        face_ear(mut m,s)
+        face_eye(mut m,s)
+    }
+    face_mouth(mut m)
+}

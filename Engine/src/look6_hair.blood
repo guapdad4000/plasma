@@ -1,0 +1,58 @@
+namespace plasma
+
+// Pinstripe is emitted face first, then clothes, hands, neck and scalp.
+// The final contiguous MAT_HAIR run after the neck contains the braids
+// and scalp only. Preserve the eyebrows and beard earlier in the stream.
+// Both resolutions use the same landmark, independent of vertex indices.
+fn haircut6(mut a:Actor4,cut:u32) {
+    let first=a.rest.len()
+    while first>0 && a.rest[first-1].attr.z==3.0 {first-=1}
+    if first==0 || first==a.rest.len() || a.rest[first-1].attr.z!=0.0 {return}
+    let faces=a.mesh.faces.len()
+    while faces>0 && a.mesh.faces[faces-1].a.to_u64()>=first {faces-=1}
+    a.mesh.faces.truncate(faces)
+    a.mesh.points.truncate(first)
+    a.rest.truncate(first)
+    a.rig.weights.truncate(first)
+
+    let ucount=if a.crowd {32u64} else if a.stage {108u64} else {236u64}
+    let vcount=if a.crowd {10u64} else if a.stage {36u64} else {84u64}
+    let start=a.rest.len()
+    let base=srgb(0x161116)
+    let high=srgb(0x413438)
+    let fade=cut==2
+    for j in 0u64..(vcount+1) {
+        let t=j.to_f32()/vcount.to_f32()
+        let v=(t*PI*0.5).sin()
+        for i in 0u64..(ucount+1) {
+            let theta=TAU*(i.to_f32()/ucount.to_f32()-0.5)
+            let side=ease(0.75,1.33,absf(theta))
+            let edge=hair_edge(theta)
+            let line=if fade {edge+(1.10-edge)*0.50*side} else {edge}
+            let z=mixf(line,1.842,v)
+            let p=face_skull(theta,z)
+            let density=if fade {ease(0.98,1.44,z)*side+(1.0-side)} else {1.0f32}
+            let ring=1.0-ease(1.67,1.841,z)
+            let grain=(0.4*(p.x*101.0+3.1*(p.y*35.0).sin()).sin()+0.36*(p.y*90.0+p.z*78.0).cos()+
+                      0.22*(p.z*65.0+p.x*31.0).sin())*ring
+            let shade=sat(0.38+grain*0.61)
+            let ink=mix(base,high,shade)
+            let envelope=ease(0.0,0.11,t)
+            // Carry the exposed scalp fraction through skinning. The
+            // transition follows both the live skin dye and the hair dye.
+            let exposed=if fade {0.78*(1.0-density)} else {0.0f32}
+            let lift=if fade {0.015+0.023*envelope*density} else {0.019+0.105*envelope}
+            let surface=hair_shell(theta,z,lift+grain*0.014*envelope*density)
+            if fade {
+                // Sharper temples, high crown and a slightly squared silhouette.
+                let top=ease(1.09,1.68,z)
+                surface.x*=1.0+0.14*top
+                surface.z+=top*(0.185+grain*0.024)
+            }
+            a.mesh.points.push(Vertex {p:face_origin(surface),local:ink,attr:V {x:exposed}})
+            a.rig.weights.push(bind(HEAD))
+        }
+    }
+    mesh_surface(mut a.mesh,[Part {start,nu:ucount,nv:vcount,looped:true,flip:false,mat:MAT_HAIR}])
+    for i in start..a.mesh.points.len() {a.rest.push(a.mesh.points[i])}
+}

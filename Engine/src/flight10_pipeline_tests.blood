@@ -1,0 +1,129 @@
+namespace plasma
+
+// Self-contained pure-Blood unit tests for Plasma 1.0 real-time Flight pipeline:
+// - HUD layout, SIMD glass drawing, hit-testing, chapters, silk dyes, and .pflight round-trip
+// - Tile-guided shutter blur (active & disabled), quarter-res bloom, and AVX2 sqrt-LUT tonemap
+// - Continuous 60 Hz cue interpolation, basis re-orthonormalization, camera pan/zoom, and group culling
+
+test "flight10 HUD layout, hit-testing, chapters, dyes, and .pflight round-trip" {
+    let pad=pad4_init()?
+    pad.w=1280;pad.h=720
+    pad.pixels=Vec.filled(1280*720,0u32)
+    let ui=FlightUi10 {
+        path:"scene/Flight.pflight",fullscreen:false,panel:true,clouds:true,
+        full_mesh:false,playing:true,fps:60,frame_ms:12.5,tris:328280,fx_ops:265,
+        cloth_rms:0.044,cloth_contacts:12,cloth_steps:100
+    }
+    let prefs=Settings9 {
+        exposure:1.15,shutter:0.42,bloom:1.25,wind:0.75,stiffness:1.65,
+        cloth:true,tie:false,fx:true,dye:flight_dye_preset10(2),pan:V {x:0.05,y:-0.02,z:1.1}
+    }
+    draw_flight_hud10(mut pad,ui,prefs,0.5)
+    assert pad.tools.len()>=34
+    let found_heart=false;let found_auto=false;let found_nodes=false
+    let found_cloth=false;let found_ch7=false;let found_scrub=false
+    for tool in pad.tools {
+        let cx=tool.x+tool.w/2
+        let cy=tool.y+tool.h/2
+        let hit=hit_pad4(pad,cx,cy)
+        if tool.id==1 && hit==1 {found_heart=true}
+        if tool.id==10 && hit==10 {found_auto=true}
+        if tool.id==11 && hit==11 {found_nodes=true}
+        if tool.id==20 && hit==20 {found_cloth=true}
+        if tool.id==46 && hit==46 {found_ch7=true}
+        if tool.id==50 && hit==50 {found_scrub=true}
+    }
+    assert found_heart && found_auto && found_nodes && found_cloth && found_ch7 && found_scrub
+    // Exercise paused vascular HUD + active mid-surge blood transfer between floating bento pills
+    ui.playing=false;ui.anim_sec=1.25;ui.prev_click_id=14;ui.click_id=10;ui.click_sec=1.05
+    draw_flight_hud10(mut pad,ui,prefs,19.8)
+    assert hit_pad4(pad,60,656)==1
+    // Verify monotonic chapter timestamps and distinct dye presets/swatches
+    let prev=-1.0f32
+    for ch in 0u64..7 {
+        let tc=flight_chapter_time10(ch)
+        assert tc>prev && tc<FLIGHT10_DURATION
+        prev=tc
+    }
+    assert flight_dye_swatch10(0)!=flight_dye_swatch10(2)
+    assert fmt_clock10(0.5)=="00.5s" && fmt_clock10(12.34)=="12.3s"
+    // Verify .pflight serialization and parser round-trip
+    let txt=format_pflight10(prefs)
+    let parsed=settings9(txt)?
+    assert absf(parsed.exposure-prefs.exposure)<0.01
+    assert absf(parsed.shutter-prefs.shutter)<0.01
+    assert absf(parsed.bloom-prefs.bloom)<0.01
+    assert absf(parsed.wind-prefs.wind)<0.01
+    assert absf(parsed.stiffness-prefs.stiffness)<0.01
+    assert parsed.cloth==prefs.cloth && parsed.tie==prefs.tie && parsed.fx==prefs.fx
+    assert absf(parsed.dye.x-prefs.dye.x)<0.01 && absf(parsed.dye.z-prefs.dye.z)<0.01
+    assert absf(parsed.pan.x-prefs.pan.x)<0.01 && absf(parsed.pan.z-prefs.pan.z)<0.01
+}
+
+test "flight10 shutter gather, quarter-res bloom, and AVX2 filmic tonemap" {
+    provide {std.tasks.PoolTasks} {
+        let f=Film10 {}
+        ensure_film10(mut f,64,32)
+        // Paint sky background + bright moving foreground stripe in the middle
+        for y in 0u64..32 {
+            for x in 0u64..64 {
+                let idx=y*64+x
+                if x>=24 && x<40 && y>=10 && y<22 {
+                    f.px.items.set(idx,Pixel10 {r:2.4,g:1.8,b:0.6,z:10.0,vx:6.0,vy:0.0,grp:1})
+                } else {
+                    f.px.items.set(idx,Pixel10 {r:0.15,g:0.22,b:0.45,z:1.0e8,vx:0.0,vy:0.0,grp:5})
+                }
+            }
+        }
+        let q:[f32;84]=[0.0;84]
+        q[0]=6.0;q[4]=930.0;q[5]=1.0;q[15]=1.0;q[16]=1.0;q[20]=1.0;q[24]=1.0
+        q[37]=1.0;q[38]=1.0;q[39]=1.0;q[40]=1.0;q[75]=1.0
+        // 1. Shutter OFF -> exact copy into work
+        shutter10(mut f,6.0,q,q,0.0)
+        assert absf(f.work[16*64+32].x-2.4)<0.0001
+        assert absf(f.work[2*64+2].z-0.45)<0.0001
+        // 2. Shutter ON -> moving foreground gathers along horizontal velocity
+        shutter10(mut f,6.0,q,q,0.54)
+        assert f.work[16*64+32].x>0.5 && f.work[16*64+32].x<=2.45
+        // 3. Bloom + AVX2 sqrt-LUT tonemap -> valid non-zero RGB + bloom halo outside box
+        let lut=build_print_lut10()
+        let prefs=Settings9 {exposure:1.0,bloom:1.0}
+        bloom_and_print10(mut f,lut,6.0,6.0,prefs,7)
+        let center_px=f.pixels[16*64+32]
+        let bg_px=f.pixels[2*64+2]
+        let halo_px=f.pixels[16*64+20]
+        assert ((center_px>>16)&255)>200
+        assert ((halo_px>>16)&255)>((bg_px>>16)&255)
+        // 4. Late-film turn grade + end fade to black
+        bloom_and_print10(mut f,lut,33.44,33.44,prefs,8)
+        let faded=f.pixels[16*64+32]
+        assert ((faded>>16)&255)<20
+    }
+}
+
+test "flight10 continuous 60 Hz cue interpolation keeps orthonormal bases and pan/zoom" {
+    let track=Vec.filled(MOVIE9*STRIDE9,0.0f32)
+    for f in 0u64..MOVIE9 {
+        let base=f*STRIDE9
+        track.items.set(base+0,f.to_f32()/24.0)
+        track.items.set(base+1,f.to_f32()*10.0)
+        track.items.set(base+4,930.0)
+        track.items.set(base+5,1.0)
+        // Rotated basis on keyframe 1 vs identity on keyframe 0
+        let ang=if f==0 {0.0f32} else {0.4f32}
+        let cs=ang.cos();let sn=ang.sin()
+        for off in [16u64,41,50,59,68] {
+            track.items.set(base+off+0,cs);track.items.set(base+off+1,sn)
+            track.items.set(base+off+3,-sn);track.items.set(base+off+4,cs)
+            track.items.set(base+off+8,1.0)
+        }
+    }
+    let q=cue_at10(track,0.5/24.0,V {x:0.1,y:-0.05,z:2.0})
+    assert absf(q[4]-465.0)<0.01
+    let bx=vec(q[16],q[17],q[18])
+    let by=vec(q[19],q[20],q[21])
+    let bz=vec(q[22],q[23],q[24])
+    assert absf(length(bx)-1.0)<0.0001 && absf(length(by)-1.0)<0.0001 && absf(length(bz)-1.0)<0.0001
+    assert absf(dot(bx,by))<0.0001 && absf(dot(bx,bz))<0.0001 && absf(dot(by,bz))<0.0001
+    assert gone_at10(2,9.0,q) && !gone_at10(2,8.95,q)
+}

@@ -1,0 +1,54 @@
+namespace plasma
+
+test "fx9 arbitrarily shaped case masks spread symmetrically across a strip boundary" {
+    provide {std.tasks.PoolTasks} {
+        let w=99u64
+        let h=67u64
+        let group=Vec.filled(w*h,5u8)
+        let rgb=Vec.filled(w*h,V {})
+        let center=w*33+49
+        group[center]=1
+        aura9(mut rgb,group,w,h,1.0)
+        assert rgb[center].x>rgb[center].y && rgb[center].y>rgb[center].z
+        assert rgb[center+1].x>0.0
+        for i in 1u64..30 {
+            assert length(sub(rgb[center-i],rgb[center+i]))<0.00001
+            assert length(sub(rgb[center-i*w],rgb[center+i]))<0.00001
+        }
+    }
+}
+test "fx9 light respects depth, equal depths and the last partial band" {
+    provide {std.tasks.PoolTasks} {
+        let w=65u64
+        let h=35u64
+        let rgb=Vec.filled(w*h,V {})
+        let depth=Vec.filled(w*h,100.0f32)
+        let ops:Vec<Flare9> = []
+        let i=w*33+30
+        depth[i-1]=99.0
+        dab9(mut ops,vec(30.5,33.5,100.0),3.0,3.0,V {x:1.0},true)
+        stroke9(mut ops,vec(15.0,33.5,100.0),vec(45.0,33.5,100.0),1.0,V {y:1.0})
+        composite9(mut rgb,depth,w,ops)
+        assert length(rgb[i-1])==0.0
+        assert absf(rgb[i].x-1.0)<0.00001
+        assert absf(rgb[i].y-1.0)<0.00001
+        assert rgb[w*34+30].x>0.0
+    }
+}
+test "fx9 interleaved camera rows recover the recorded emitter through the lens" {
+    let film=Optics9 {w:1920.0,h:1080.0,d:1.0,clock:25.0}
+    let q:[f32;84]=[0.0;84]
+    q[4]=930.0
+    q[5]=1.0
+    q[15]=1.0
+    q[16]=1.0
+    q[20]=1.0
+    q[24]=1.0
+    q[31]=70.0
+    q[32]=1860.0
+    q[33]=82.0
+    q[80]=2.0
+    let a=fx_stage9(film,q,triplet9(q,31))
+    let b=lens9(film,q,emitter9(q,0,V {}))
+    assert length(sub(a,b))<0.0002
+}

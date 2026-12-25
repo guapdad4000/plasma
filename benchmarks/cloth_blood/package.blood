@@ -1,0 +1,5 @@
+Package {
+    name: "cloth_bench"
+    version: "1.0.0"
+    entry: "cloth_bench.main"
+}

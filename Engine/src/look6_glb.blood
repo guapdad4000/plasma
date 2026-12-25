@@ -1,0 +1,32 @@
+namespace plasma
+
+// Preserve editable finish choices in ordinary glTF metallic-roughness
+// materials and optional Khronos extensions. The native environment and
+// studio rig are scene settings and are deliberately kept out of the skin.
+fn material_glb6(mut g:GlbFile,mat:u32,coat:Coat6) -> u64 {
+    if coat.kind==0 {return glb_material(mut g,mat)}
+    let surfaces:[str;6]=["Original","Fabric","Chrome","Glaze","Gel","Glass"]
+    let name=surfaces[coat.kind.to_u64()]
+    let rough=fmt4(hi(0.02,coat.rough))
+    let metallic=if coat.kind==2 {"1"} else {"0"}
+    let tex=if mat==MAT_STRIPE {",\"baseColorTexture\":{\"index\":0}"} else {""}
+    let ext=""
+    if coat.kind==1 {
+        ext=",\"extensions\":{\"KHR_materials_sheen\":{\"sheenColorFactor\":[0.19,0.17,0.16],\"sheenRoughnessFactor\":$rough}}"
+    } else if coat.kind==3 {
+        ext=",\"extensions\":{\"KHR_materials_clearcoat\":{\"clearcoatFactor\":1,\"clearcoatRoughnessFactor\":$rough}}"
+    } else if coat.kind>=4 {
+        let ior=if coat.kind==4 {"1.455"} else {"1.51"}
+        let transmission=fmt4(window_transmission6(coat.kind,coat.rough,V {z:1.0}))
+        ext=",\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":$transmission},\"KHR_materials_ior\":{\"ior\":$ior}}"
+    }
+    glb_item(mut g.materials,"{\"name\":\"$name $mat\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"metallicFactor\":$metallic,\"roughnessFactor\":$rough$tex}$ext}")
+}
+fn extensions_glb6(materials:str) -> str {
+    let used=GlbList {}
+    for name in ["KHR_materials_sheen","KHR_materials_clearcoat","KHR_materials_transmission","KHR_materials_ior"] {
+        if std.text.contains(materials,name) {let _=glb_item(mut used,"\"$name\"")}
+    }
+    let list=used.items
+    if used.count>0 {"\"extensionsUsed\":[$list],"} else {""}
+}

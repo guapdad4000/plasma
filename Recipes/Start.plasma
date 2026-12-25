@@ -1,0 +1,5 @@
+# Quick first render
+still perfume Bottle.png --label PLASMA --yaw 19 --size 384 --spp 4
+still pinstripe Pinstripe.png --pose -1 --lens bust --yaw -27 --size 384 --spp 4
+still strawberry Berry.png --size 384 --spp 4
+still alloy Alloy.png --size 384 --spp 4

@@ -1,0 +1,59 @@
+namespace plasma
+
+test "orthographic projection unprojects exact offsets and near vertical views" {
+    let cam=View4 {width:1120,height:760,center:vec(0.1,-0.05,0.96),zoom:1.34,ox: -65.0,oy:20.0}
+    let center=screen4(cam,cam.center)
+    assert center.x==495.0 && center.y==400.0
+    assert screen4(cam,vec(0.1,-0.8,0.96)).z>0.0
+    for k in 0u64..11u64 {
+        cam.yaw=k.to_f32()*36.0
+        cam.pitch=k.to_f32()*18.0-90.0
+        let p=vec(0.2,0.1,1.17)
+        let back=world4(cam,screen4(cam,p))
+        assert length(sub(back,p))<0.00001
+    }
+}
+
+test "raster picking tracks geometry through depth, rotation, scale and wire changes" {
+    let c=View4 {width:64,height:64,center:V {}}
+    let pixels=Vec.filled(4096,0u32)
+    let ids=Vec.filled(4096,0u32)
+    let depth=Vec.filled(4096,-1.0e20f32)
+    let triangle=triangle_mesh()
+    let paint=Paint4 {id:1,angles:V {x:90.0}}
+    raster4(mut pixels,mut depth,mut ids,c,triangle,paint)
+    let j=32u64*64+32
+    assert ids[j]==1 && pixels[j]!=0 && ids[0]==0
+    let old=pixels[j]
+    paint.position.y=1.0
+    paint.id=2
+    paint.tint=vec(0.06,0.9,0.09)
+    raster4(mut pixels,mut depth,mut ids,c,triangle,paint)
+    assert ids[j]==1 && pixels[j]==old
+    paint.position.y= -0.27
+    paint.size=0.65
+    paint.wire=true
+    raster4(mut pixels,mut depth,mut ids,c,triangle,paint)
+    assert ids[j]==2 && pixels[j]!=old && absf(depth[j]-0.27)<0.00001
+    let p=world4(c,vec(32.5,32.5,depth[j]))
+    assert absf(p.y+0.27)<0.00001
+    let scratch:Vec<u32> = []
+    smooth5(mut pixels,depth,ids,c,Box {lo:V {},hi:splat(64.0)},mut scratch)
+    assert ids[j]==2 && pixels[0]==0
+}
+
+test "raster meshes clip past the frame and tiny buffers are left alone" {
+    let c=View4 {width:24,height:20,center:V {}}
+    let triangle=triangle_mesh()
+    let paint=Paint4 {id:7,angles:V {x:90.0},position:V {x:0.8}}
+    let pixels=Vec.filled(480,0u32)
+    let ids=Vec.filled(480,0u32)
+    let depth=Vec.filled(480,-1.0e20f32)
+    raster4(mut pixels,mut depth,mut ids,c,triangle,paint)
+    assert ids[10*24+20]==7 && ids[10*24+1]==0
+    let empty:Vec<u32> = []
+    raster4(mut empty,mut depth,mut ids,c,triangle,paint)
+    let scratch:Vec<u32> = []
+    smooth5(mut empty,depth,ids,c,Box {lo:V {},hi:splat(24.0)},mut scratch)
+    assert empty.len()==0
+}

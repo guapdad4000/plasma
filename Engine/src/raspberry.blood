@@ -1,0 +1,125 @@
+namespace plasma
+
+@derive(Copy)
+struct PopCell { center:DPoint,r:f64 }
+fn pop_cell(x:f64,y:f64,z:f64,r:f64) -> PopCell {
+    let extra:f64=if z>130.0 {10.0} else if z>50.0 {6.0} else {0.0}
+    PopCell {center:dp(x-357.0,493.0-y,z),r:r+extra}
+}
+
+// Frontal calibration of the 16 outer, 14 middle and 5 facing cells.
+fn pop_cells() -> Vec<PopCell> {
+    let cells:Vec<PopCell> = []
+    cells.push(pop_cell(387.0,302.0,0.0,63.0))
+    cells.push(pop_cell(457.0,313.0,10.0,71.0))
+    cells.push(pop_cell(524.0,361.0,0.0,71.0))
+    cells.push(pop_cell(559.0,433.0,0.0,67.0))
+    cells.push(pop_cell(550.0,519.0,5.0,72.0))
+    cells.push(pop_cell(545.0,584.0,-6.0,72.0))
+    cells.push(pop_cell(514.0,631.0,0.0,68.0))
+    cells.push(pop_cell(463.0,681.0,0.0,62.0))
+    cells.push(pop_cell(395.0,699.0,4.0,63.0))
+    cells.push(pop_cell(337.0,691.0,2.0,70.0))
+    cells.push(pop_cell(280.0,657.0,6.0,77.0))
+    cells.push(pop_cell(211.0,606.0,0.0,78.0))
+    cells.push(pop_cell(170.0,546.0,0.0,73.0))
+    cells.push(pop_cell(160.0,466.0,2.0,73.0))
+    cells.push(pop_cell(192.0,400.0,0.0,73.0))
+    cells.push(pop_cell(285.0,341.0,0.0,73.0))
+    cells.push(pop_cell(286.0,344.0,121.0,77.0))
+    cells.push(pop_cell(389.0,299.0,113.0,70.0))
+    cells.push(pop_cell(460.0,314.0,104.0,73.0))
+    cells.push(pop_cell(527.0,411.0,116.0,71.0))
+    cells.push(pop_cell(549.0,527.0,103.0,72.0))
+    cells.push(pop_cell(462.0,655.0,105.0,74.0))
+    cells.push(pop_cell(282.0,649.0,114.0,82.0))
+    cells.push(pop_cell(248.0,585.0,161.0,79.0))
+    cells.push(pop_cell(225.0,485.0,155.0,75.0))
+    cells.push(pop_cell(170.0,468.0,84.0,76.0))
+    cells.push(pop_cell(200.0,407.0,93.0,74.0))
+    cells.push(pop_cell(177.0,548.0,84.0,74.0))
+    cells.push(pop_cell(331.0,681.0,97.0,72.0))
+    cells.push(pop_cell(400.0,684.0,97.0,67.0))
+    cells.push(pop_cell(442.0,375.0,167.0,74.0))
+    cells.push(pop_cell(508.0,451.0,164.0,77.0))
+    cells.push(pop_cell(346.0,456.0,205.0,76.0))
+    cells.push(pop_cell(389.0,544.0,208.0,81.0))
+    cells.push(pop_cell(427.0,619.0,164.0,81.0))
+    for i in 16u64..35u64 {
+        let cell=cells[i]
+        cell.center.z= -cell.center.z
+        cells.push(cell)
+    }
+    cells
+}
+
+fn pop_sphere(u:f64,v:f64) -> DPoint {
+    let t=D_PI*v
+    let a=D_TAU*u
+    dp(-a.cos()*t.sin(),t.cos(),a.sin()*t.sin())
+}
+fn pop_round(mut mesh:Mesh,width:u32,height:u32,core:bool) {
+    let stride=width+1
+    let start=mesh.points.len().to_u32()-(height+1)*stride
+    for j in 0u32..height {
+        for i in 0u32..width {
+            let b=start+j*stride+i
+            let a=b+1
+            let c=b+stride
+            let d=c+1
+            if j>0 {
+                if core {mesh_face(mut mesh,a,b,d,GEL)} else {pop_tri(mut mesh,a,b,d,GEL)}
+            }
+            if j+1<height {
+                if core {mesh_face(mut mesh,b,c,d,GEL)} else {pop_tri(mut mesh,b,c,d,GEL)}
+            }
+        }
+    }
+}
+
+// Keep neighboring cells soft where the two spherical skins meet.
+fn raspberry_mesh() -> Mesh {
+    let mesh=mesh_new()
+    let cells=pop_cells()
+    let ball:Vec<V> = []
+    for y in 0u64..53u64 {
+        for x in 0u64..73u64 {ball.push(down(pop_sphere(x.to_f64()/72.0,y.to_f64()/52.0)))}
+    }
+    for i in 0u64..cells.len() {
+        let c=cells[i]
+        let near:Vec<PopCell> = []
+        for p in cells {
+            let d=dsub(p.center,c.center)
+            let dist=ddot(d,d).sqrt()
+            if dist>0.0 && dist<2.1*c.r {
+                near.push(PopCell {center:dunit(d),r:(dist+c.r-p.r)*0.5+12.0})
+            }
+        }
+        for direction in ball {
+            let a=dv(direction)
+            let r=c.r*(1.0+0.019*(a.x*4.0+i.to_f64()).sin()*(a.y*4.0-i.to_f64()).cos()+0.022*a.y*a.x)
+            for q in near {
+                let t=ddot(a,q.center)
+                if t<0.08 {continue}
+                let plane=q.r/t
+                let edge=41.0-(r-plane).abs()
+                r=dmin(r,plane)
+                if edge>0.0 {r-=edge*edge/164.0}
+            }
+            let p=down(dadd(dscale(a,r),c.center))
+            put(mut mesh,Vertex {p,attr:V {x:3.0}})
+        }
+        pop_round(mut mesh,72,52,false)
+    }
+    let core=mesh.points.len()
+    for y in 0u64..41u64 {
+        for x in 0u64..61u64 {
+            let d=pop_sphere(x.to_f64()/60.0,y.to_f64()/40.0)
+            let p=dscale(d,185.0)
+            put(mut mesh,Vertex {p:down(p),n:down(dunit(p)),attr:V {x:3.0}})
+        }
+    }
+    pop_round(mut mesh,60,40,true)
+    pop_finish(mut mesh,false,core)
+    mesh
+}

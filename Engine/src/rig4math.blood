@@ -1,0 +1,46 @@
+namespace plasma
+
+fn rig4_inverse(a:Basis) -> Basis {
+    Basis {x:vec(a.x.x,a.y.x,a.z.x),y:vec(a.x.y,a.y.y,a.z.y),z:vec(a.x.z,a.y.z,a.z.z)}
+}
+
+// Euler convention shared with rot(): Rz * Ry * Rx, degrees. Selecting the
+// closest equivalent triple keeps IK edits continuous across the angle wrap.
+fn rig4_near(x:f32,reference:f32) -> f32 {reference+(x-reference+180.0).rem_euclid(360.0)-180.0}
+fn rig4_continuous(p:V,r:V) -> V {vec(rig4_near(p.x,r.x),rig4_near(p.y,r.y),rig4_near(p.z,r.z))}
+fn rig4_euler(b:Basis,reference:V) -> V {
+    let cy=(sq(b.x.x)+sq(b.x.y)).sqrt()
+    let y=(-b.x.z).atan2(cy)*(180.0/PI)
+    if cy<0.000001 {
+        let a=(-b.z.y).atan2(b.y.y)*(180.0/PI)
+        let x=if y>0.0 {a+reference.z} else {a-reference.z}
+        return rig4_continuous(vec(x,y,reference.z),reference)
+    }
+    let x=b.y.z.atan2(b.z.z)*(180.0/PI)
+    let z=b.x.y.atan2(b.x.x)*(180.0/PI)
+    let p=rig4_continuous(vec(x,y,z),reference)
+    let q=rig4_continuous(vec(x+180.0,180.0-y,z+180.0),reference)
+    if length(sub(p,reference))<=length(sub(q,reference)) {p} else {q}
+}
+
+fn rig4_axes(u:V,p:V) -> Basis {
+    let z=unit(cross(u,p))
+    Basis {x:u,y:cross(z,u),z}
+}
+// Parallel transport the old twist. Use an explicit half turn when the
+// target points the opposite way and the shortest arc is ambiguous.
+fn rig4_aim(from:V,to:V) -> Basis {
+    let a=unit(from)
+    let b=unit(to)
+    let z=cross(a,b)
+    if length(z)<0.000001 {
+        if dot(a,b)>=0.0 { return Basis {} }
+        let p=perp(a)
+        return compose(rig4_axes(b,p),rig4_inverse(rig4_axes(a,p)))
+    }
+    let k=unit(z)
+    let src=Basis {x:a,y:cross(k,a),z:k}
+    let dst=Basis {x:b,y:cross(k,b),z:k}
+    compose(dst,rig4_inverse(src))
+}
+fn rig4_rot(v:V) -> Basis {rot(v.x,v.y,v.z)}

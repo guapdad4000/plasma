@@ -1,0 +1,83 @@
+namespace plasma
+
+fn nx_invalid_number(name:str) -> bool {
+    try {
+        let number=nx_display_number(name)?
+        number.len()==0
+    } catch {std.Malformed {..} => true}
+}
+fn nx_test_window() -> NxWindow {
+    NxWindow {root:15,win:22,gc:23,pix:24,depth:24,limit:65535,first_key:8,last_key:255,
+              close_atom:1234,protocols:1235,screen_w:1920,screen_h:1080}
+}
+test "local X11 display parsing never treats the environment as a socket path" {
+    assert nx_display_number(":0")?=="0"
+    assert nx_display_number("unix:14.0")?=="14"
+    assert nx_invalid_number("")
+    assert nx_invalid_number(":")
+    assert nx_invalid_number("other:500")
+    assert nx_invalid_number(":3.1")
+    assert nx_invalid_number(":../tmp")
+    assert nx_invalid_number(":7/foo")
+}
+fn nx_test_record(mut stream:std.bytes.Bytes,num:str,host:str,c:u8) {
+    stream.push_u16_be(256)
+    stream.push_u16_be(host.len().to_u16())
+    stream.push_str(host)
+    stream.push_u16_be(num.len().to_u16())
+    stream.push_str(num)
+    stream.push_u16_be(18)
+    stream.push_str("MIT-MAGIC-COOKIE-1")
+    stream.push_u16_be(16)
+    stream.resize(stream.len()+16,c)
+}
+test "X11 authority lookup respects display, hostname and truncated records" {
+    let stream=std.bytes.Bytes.with_capacity(256)
+    nx_test_record(mut stream,"0","test",3)
+    nx_test_record(mut stream,"7","other",5)
+    nx_test_record(mut stream,"7","test",8)
+    let d=stream.view_of()
+    let result=nx_cookie(d,"7","test")
+    assert result.len()==16 && result.view_of()[15]==8
+    assert nx_cookie(d,"9","test").len()==0
+    for i in 0u64..40u64 {assert nx_cookie(d[0..i],"0","test").len()==0}
+}
+test "native event decoder handles signed coordinates, modifiers and WM close" {
+    let x=nx_test_window()
+    let keys=Vec.filled(256,0u32)
+    keys.items.set(39,115)
+    let bytes=std.bytes.Bytes.zeroed(32)
+    bytes.set(0,4)
+    bytes.set(1,5)
+    bytes.set(24,254)
+    bytes.set(25,255)
+    bytes.set(26,1)
+    bytes.set(27,1)
+    bytes.set(28,4)
+    let click=nx_input(bytes.view_of(),x,keys)?
+    assert click.kind==2 && click.button==5 && click.x== -2 && click.y==257 && click.mods==4
+    bytes.set(0,2)
+    bytes.set(1,39)
+    let key=nx_input(bytes.view_of(),x,keys)?
+    assert key.kind==4 && key.key==115 && key.mods==4
+    bytes.set(0,22)
+    let size=nx_input(bytes.view_of(),x,keys)?
+    assert size.kind==6 && size.x==800 && size.y==600
+    let close=std.bytes.Bytes.with_capacity(32)
+    nx_header(mut close,161,32,0)
+    close.push_u32_le(x.win)
+    close.push_u32_le(x.protocols)
+    close.push_u32_le(x.close_atom)
+    close.resize(32,0)
+    assert nx_input(close.view_of(),x,keys)?.kind==9
+    close.set(1,8)
+    assert nx_input(close.view_of(),x,keys)?.kind==0
+}
+test "X11 property packet uses padded words and unpadded item count" {
+    let out=std.bytes.Bytes.with_capacity(60)
+    nx_property(mut out,22,39,31,8,b"Plasma")
+    assert out.len()==32
+    assert std.bytes.load_u16_le(out.view_of(),2)==8
+    assert std.bytes.load_u32_le(out.view_of(),20)==6
+    assert out.view_of()[30]==0 && out.view_of()[31]==0
+}

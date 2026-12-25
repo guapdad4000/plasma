@@ -1,0 +1,89 @@
+namespace plasma
+
+// A stage mesh retains every procedural patch, both endpoints of each
+// seam, authored local coordinates, bind weights and all braid pivots.
+// Sampling happens at emission, so a full actor never has to be allocated.
+@derive(Copy)
+struct StageGrid6 {
+    source_u:u64=0,source_v:u64=0,cols:u64=0,rows:u64=0,
+    cursor:u64=0,next:u64=0,x:u64=0,y:u64=0
+}
+fn stage_grid6(mat:u32,u:u64,v:u64) -> StageGrid6 {
+    let cols=if u<5 {if u==4 {3u64} else {u}} else {(u+1)/2}
+    let rows=if v<=2 {v} else {(v+1)/2}
+    if mat==MAT_HAIR {
+        // The woven sections use three samples per stitch. The centerline
+        // and hinge locations still use the high density spine.
+        if u==20 && v>=300 {cols=8;rows=v*3/8}
+        else if u==14 && v==185 {cols=6;rows=27}
+        else if u==272 {cols=68;rows=14}
+        else if u==4 && v==5 {cols=3;rows=2}
+    } else if mat==MAT_SKIN {
+        if u==24 {cols=8}
+        else if u>36 && u!=184 {cols=(u+2)/3}
+    } else if mat==MAT_SHIRT || mat==MAT_LEATHER || mat==MAT_RUBBER || mat==MAT_CASE {
+        // Keep collar, shoe edges and hard trim in register.
+        cols=u
+        rows=v
+    } else if mat==MAT_STRIPE && (u==18 || u==84) {
+        rows=v
+    } else if mat==MAT_METAL && u==14 && v==17 {
+        // The edge loops are the rolled metal trim and shell.
+        cols=7
+        rows=v
+    } else if mat==MAT_TIE {
+        rows=v
+    } else if mat==MAT_METAL || mat==MAT_BUTTON {
+        if u>=12 {cols=(u+2)/3}
+    }
+    StageGrid6 {source_u:u,source_v:v,cols,rows}
+}
+
+// Nearest retained source index, rounded in integer arithmetic. Both
+// endpoints are represented exactly, including the duplicate seam column.
+@inline(always)
+fn stage_keep6(mut g:StageGrid6) -> bool {
+    let at=g.cursor
+    g.cursor+=1
+    if at!=g.next {return false}
+    g.x+=1
+    if g.x>g.cols {g.y+=1;g.x=0}
+    let i=if g.cols>0 {(g.x*g.source_u+g.cols/2)/g.cols} else {0u64}
+    // Retain the narrow centerline of the hair partings. Regular
+    // sampling would interpolate that thin strip of skin over half the gap.
+    if g.source_u==14 && g.source_v==185 && g.cols==6 && g.x>0 && g.x<6 {
+        i=if g.x==1 {4u64} else if g.x==5 {10u64} else {4+g.x}
+    }
+    let j=if g.rows>0 {(g.y*g.source_v+g.rows/2)/g.rows} else {0u64}
+    g.next=j*(g.source_u+1)+i
+    true
+}
+
+// Pure per-vertex evaluators can skip expensive surface math when the
+// grid needs a later sample. Stateful generators still advance at emit.
+@inline(always)
+fn stage_skip6(mut m:Model) -> bool {
+    if !m.stage || m.grid.next==m.grid.cursor {return false}
+    m.grid.cursor+=1
+    true
+}
+
+fn stage_pin6() -> Actor4 { pin_lod7(false) }
+
+fn pin_lod7(crowd:bool) -> Actor4 {
+    let count=if crowd {18432u64} else {80384u64}
+    let patches=if crowd {512u64} else {960u64}
+    let model=Model {stage:true,crowd,points:Vec.with_capacity(count),binds:Vec.with_capacity(count),
+                     parts:Vec.with_capacity(patches),anchors:[V {};36]}
+    face(mut model)
+    tailor(mut model)
+    carry(mut model)
+    hair(mut model)
+    let m=mesh_new()
+    std.mem.swap(mut m.points,mut model.points)
+    mesh_surface(mut m,model.parts)
+    let weights=std.mem.replace(mut model.binds,[])
+    let a=Actor4 {stage:true,crowd,source:"pinstripe",mesh:move m,rig:rig4_pin(move weights,model.anchors)}
+    actor_setup4(mut a)
+    a
+}

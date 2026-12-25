@@ -1,0 +1,925 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// ThreadFit / Cut — Dynamic Topology Cloth Cutting & Tearing Engine (Pure Blood)
+// Faithful port of ThreadFit/cut/ (Cut.cpp, Blade.inl, Solver.inl):
+//   - Screen-projected arbitrary blade strokes through folded 3D cloth
+//   - Conforming triangle splits + connected fan vertex duplication
+//   - Exact pattern-space area conservation & UV preservation
+//   - Connected island tracking, bamboo rod + floor contacts, tethers,
+//     4-node affine bending stencils, anisotropic warp/weft/shear XPBD,
+//     and interactive point grip/pull!
+// =============================================================================
+
+@derive(Copy)
+struct CutNode {
+    p: V = V {},
+    v: V = V {},
+    u: f64 = 0.0,
+    w: f64 = 0.0,
+    pin: bool = false
+}
+
+@derive(Copy)
+struct CutTri {
+    a: i32 = 0,
+    b: i32 = 0,
+    c: i32 = 0
+}
+
+@derive(Copy)
+struct CutLink {
+    a: i32 = 0,
+    b: i32 = 0,
+    rest: f32 = 0.0,
+    alpha: f32 = 0.0,
+    lambda: f32 = 0.0
+}
+
+@derive(Copy)
+struct CutFlex {
+    a: i32 = 0,
+    b: i32 = 0,
+    c: i32 = 0,
+    d: i32 = 0,
+    u: f32 = 0.0,
+    v: f32 = 0.0,
+    w: f32 = 0.0,
+    x: f32 = 0.0,
+    stiff: f32 = 0.0
+}
+
+@derive(Copy)
+struct CutRod {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    z: f32 = 0.58,
+    r: f32 = 0.0,
+    half_len: f32 = 1.0
+}
+
+@derive(Copy)
+struct CutGrip {
+    id: i32 = -1,
+    target: V = V {}
+}
+
+struct CutWorld {
+    mat_id: u64 = 2,
+    mat: FabricMat = FabricMat {},
+    nsub: i32 = 5,
+    passes: i32 = 5,
+    rod: CutRod = CutRod {},
+    grip: CutGrip = CutGrip {},
+    nodes: Vec<CutNode> = [],
+    faces: Vec<CutTri> = [],
+    part_id: Vec<i32> = [],
+    borders: Vec<i32> = [], // pairs (a, b)
+    links: Vec<CutLink> = [],
+    folds: Vec<CutFlex> = [],
+    inv: Vec<f32> = [],
+    areas: Vec<f32> = [],
+    tri_area: Vec<f32> = [],
+    p0: Vec<V> = [],
+    acc: Vec<V> = [],
+    tether_via: Vec<i32> = [],
+    tether_len: Vec<f32> = [],
+    parts_count: i32 = 0,
+    loose_count: i32 = 0,
+    revision: i32 = 0,
+    total_area: f64 = 0.0,
+    elapsed: f32 = 0.0,
+    peak_strain: f32 = 0.0,
+    contact_rod: i32 = 0,
+    contact_floor: i32 = 0
+}
+
+// Open-addressed 64-bit undirected edge hash table (Cut.cpp `Edges`)
+@derive(Copy)
+priv struct EdgeSlot {
+    key: u64 = 0,
+    val: i32 = 0
+}
+
+priv struct EdgeMap {
+    arr: Vec<EdgeSlot> = [],
+    mask: u64 = 0
+}
+
+priv fn edge_map_new(max_entries: u64) -> EdgeMap {
+    let n = 16u64
+    while n < max_entries * 2 { n = n * 2 }
+    EdgeMap { arr: Vec.filled(n, EdgeSlot {}), mask: n - 1 }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn edge_key(a: i32, b: i32) -> u64 {
+    let lo_v = if a < b { a } else { b }
+    let hi_v = if a < b { b } else { a }
+    ((lo_v + 1).to_u64() << 32) | hi_v.to_u32().to_u64()
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn edge_hash_slot(k: u64, mask: u64) -> u64 {
+    let h = (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9u64
+    (((h ^ (h >> 27)) * 0x94d049bb133111ebu64) >> 32) & mask
+}
+
+@overflow(wrap)
+priv fn edge_map_get(m: EdgeMap, a: i32, b: i32) -> i32 {
+    let k = edge_key(a, b)
+    let i = edge_hash_slot(k, m.mask)
+    while m.arr[i].key != 0 && m.arr[i].key != k { i = (i + 1) & m.mask }
+    if m.arr[i].key == k { m.arr[i].val } else { 0 }
+}
+
+@overflow(wrap)
+priv fn edge_map_set(mut m: EdgeMap, a: i32, b: i32, val: i32) {
+    let k = edge_key(a, b)
+    let i = edge_hash_slot(k, m.mask)
+    while m.arr[i].key != 0 && m.arr[i].key != k { i = (i + 1) & m.mask }
+    m.arr.items.set(i, EdgeSlot { key: k, val })
+}
+
+// Disjoint-set Union-Find (Cut.cpp `Groups`)
+priv fn dsu_find(mut root: [i32], x_in: i32) -> i32 {
+    let r = x_in
+    while root[r.to_u64()] != r { r = root[r.to_u64()] }
+    let x = x_in
+    while x != r {
+        let y = root[x.to_u64()]
+        root[x.to_u64()] = r
+        x = y
+    }
+    r
+}
+
+priv fn dsu_join(mut root: [i32], x_in: i32, y_in: i32) {
+    let x = dsu_find(mut root, x_in)
+    let y = dsu_find(mut root, y_in)
+    if x != y {
+        if x < y { root[y.to_u64()] = x } else { root[x.to_u64()] = y }
+    }
+}
+
+@inline(always)
+priv fn cut_uv_det(ax: f64, ay: f64, bx: f64, by: f64) -> f64 { ax * by - ay * bx }
+
+@inline(always)
+priv fn cut_tri_area(nodes: [CutNode], a: i32, b: i32, c: i32) -> f64 {
+    let na = nodes[a.to_u64()]; let nb = nodes[b.to_u64()]; let nc = nodes[c.to_u64()]
+    cut_uv_det(nb.u - na.u, nb.w - na.w, nc.u - na.u, nc.w - na.w) * 0.5
+}
+
+@inline(always)
+priv fn cut_tri_v(t: CutTri, k: u64) -> i32 {
+    if k == 0 { t.a } else if k == 1 { t.b } else { t.c }
+}
+
+priv fn cut_tri_set_v(t: CutTri, k: u64, val: i32) -> CutTri {
+    if k == 0 { CutTri { a: val, b: t.b, c: t.c } }
+    else if k == 1 { CutTri { a: t.a, b: val, c: t.c } }
+    else { CutTri { a: t.a, b: t.b, c: val } }
+}
+
+@inline(always)
+priv fn cut_corner_next(c: i32) -> i32 { if (c % 3) == 2 { c - 2 } else { c + 1 } }
+
+@inline(always)
+priv fn cut_corner_prev(c: i32) -> i32 { if (c % 3) == 0 { c + 2 } else { c - 1 } }
+
+priv fn cut_rebuild(mut w: CutWorld) {
+    let n = w.nodes.len()
+    let nt = w.faces.len()
+    let dsu = Vec.with_capacity(n)
+    for k in 0u64..n { dsu.push(k.to_i32()) }
+    let ed = edge_map_new(nt * 3 + 8)
+    w.total_area = 0.0
+    for t in w.faces {
+        w.total_area += cut_tri_area(w.nodes, t.a, t.b, t.c)
+        dsu_join(mut dsu, t.a, t.b)
+        dsu_join(mut dsu, t.b, t.c)
+        let vs: [i32; 3] = [t.a, t.b, t.c]
+        for j in 0u64..3u64 {
+            let ea = vs[j]; let eb = vs[(j + 1) % 3]
+            let prev = edge_map_get(ed, ea, eb)
+            edge_map_set(mut ed, ea, eb, prev + 1)
+        }
+    }
+    let id_map = Vec.filled(n, 0i32)
+    let bound = Vec.filled(n, 0i32)
+    for j in 0u64..n {
+        if w.nodes[j].pin { bound.items.set(dsu_find(mut dsu, j.to_i32()).to_u64(), 1) }
+    }
+    w.part_id = Vec.filled(n, 0i32)
+    w.parts_count = 0; w.loose_count = 0
+    for j in 0u64..n {
+        let k = dsu_find(mut dsu, j.to_i32()).to_u64()
+        if id_map[k] == 0 {
+            w.parts_count += 1
+            id_map.items.set(k, w.parts_count)
+            if bound[k] == 0 { w.loose_count += 1 }
+        }
+        w.part_id.items.set(j, id_map[k] - 1)
+    }
+    w.borders.clear()
+    for t in w.faces {
+        let vs: [i32; 3] = [t.a, t.b, t.c]
+        for j in 0u64..3u64 {
+            let ea = vs[j]; let eb = vs[(j + 1) % 3]
+            if edge_map_get(ed, ea, eb) == 1 { w.borders.push(ea); w.borders.push(eb) }
+        }
+    }
+
+    // Rebuild solver links, 4-node affine bending stencils, inverse mass & tethers (Solver.inl)
+    w.links.clear(); w.folds.clear()
+    w.inv = Vec.filled(n, 0.0f32)
+    w.areas = Vec.filled(n, 0.0f32)
+    w.p0 = Vec.filled(n, v_zero())
+    w.acc = Vec.filled(n, v_zero())
+    w.tri_area = Vec.filled(nt, 0.0f32)
+    let links_done = edge_map_new(nt * 3 + 8)
+    let size_bend = w.mat.bend * sqrtf(w.mat.gsm / 115.0)
+
+    for j in 0u64..nt {
+        let u = w.faces[j]
+        let ar = cut_tri_area(w.nodes, u.a, u.b, u.c).to_f32()
+        w.tri_area.items.set(j, ar)
+        let vs: [i32; 3] = [u.a, u.b, u.c]
+        for l in 0u64..3u64 {
+            let a = vs[l]; let b = vs[(l + 1) % 3]; let c = vs[(l + 2) % 3]
+            w.areas.items.set(a.to_u64(), w.areas[a.to_u64()] + ar / 3.0)
+            let na = w.nodes[a.to_u64()]; let nb = w.nodes[b.to_u64()]
+            let abx = nb.u - na.u; let aby = nb.w - na.w
+            let length = sqrt64(abx * abx + aby * aby)
+            let other = edge_map_get(links_done, a, b)
+            if other == 0 {
+                let xx = (abx * abx) / (length * length + 1.0e-18)
+                let g = (xx * w.mat.weft.to_f64() + (1.0 - xx) * w.mat.warp.to_f64() + 4.0 * xx * (1.0 - xx) * w.mat.shear.to_f64()).to_f32()
+                w.links.push(CutLink { a, b, rest: length.to_f32(), alpha: g, lambda: 0.0 })
+                edge_map_set(mut links_done, a, b, c + 1)
+            } else {
+                let d = other - 1
+                let nc = w.nodes[c.to_u64()]; let nd = w.nodes[d.to_u64()]
+                let acx = nc.u - na.u; let acy = nc.w - na.w
+                let adx = nd.u - na.u; let ady = nd.w - na.w
+                let h1 = cut_uv_det(abx, aby, acx, acy); let ah1 = if h1 < 0.0 { -h1 } else { h1 }
+                let h2 = cut_uv_det(abx, aby, adx, ady); let ah2 = if h2 < 0.0 { -h2 } else { h2 }
+                if ah1 + ah2 >= 1.0e-10 {
+                    let mix = ah2 / (ah1 + ah2)
+                    let refx = acx * mix + adx * (1.0 - mix)
+                    let refy = acy * mix + ady * (1.0 - mix)
+                    let f = (abx * refx + aby * refy) / (length * length)
+                    let af = if f < 0.0 { -f } else { f }
+                    if af <= 2.5 {
+                        let span = ((ah1 + ah2) / length).to_f32()
+                        let k = 0.00165 / hi(0.00008, span * span) * 0.018 / hi(0.001, size_bend)
+                        let stiff = clamp(k, 0.001, 0.24)
+                        w.folds.push(CutFlex {
+                            a, b, c, d,
+                            u: (f - 1.0).to_f32(), v: (-f).to_f32(),
+                            w: mix.to_f32(), x: (1.0 - mix).to_f32(), stiff
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let mean = (w.total_area / hi(1.0, n.to_f32()).to_f64()).to_f32()
+    for j in 0u64..n {
+        w.inv.items.set(j, if w.nodes[j].pin { 0.0 } else { mean / hi(w.areas[j], 0.12 * mean) })
+    }
+
+    // Build shortest-path material tethers from pinned nodes (Solver.inl tethers())
+    let deg = Vec.filled(n + 1, 0i32)
+    for lk in w.links {
+        deg.items.set(lk.a.to_u64() + 1, deg[lk.a.to_u64() + 1] + 1)
+        deg.items.set(lk.b.to_u64() + 1, deg[lk.b.to_u64() + 1] + 1)
+    }
+    for i in 0u64..n { deg.items.set(i + 1, deg[i + 1] + deg[i]) }
+    let ptr: Vec<i32> = Vec.with_capacity(n + 1)
+    for v in deg { ptr.push(v) }
+    let inc = Vec.filled(w.links.len() * 2, 0i32)
+    for li in 0u64..w.links.len() {
+        let a = w.links[li].a.to_u64(); let b = w.links[li].b.to_u64()
+        let pa = ptr[a].to_u64(); inc.items.set(pa, li.to_i32()); ptr.items.set(a, (pa + 1).to_i32())
+        let pb = ptr[b].to_u64(); inc.items.set(pb, li.to_i32()); ptr.items.set(b, (pb + 1).to_i32())
+    }
+    w.tether_via = Vec.filled(n, 0i32)
+    w.tether_len = Vec.filled(n, 1.0e8f32)
+    let in_q = Vec.filled(n, 0u8)
+    let queue = Vec.filled(n + 1, 0i32)
+    let rp = 0u64; let wp = 0u64
+    for j in 0u64..n {
+        w.tether_via.items.set(j, j.to_i32())
+        if w.nodes[j].pin {
+            w.tether_len.items.set(j, 0.0)
+            in_q.items.set(j, 1u8)
+            queue.items.set(wp, j.to_i32()); wp += 1
+        }
+    }
+    let qmod = n + 1
+    while rp != wp {
+        let k = queue[rp % qmod].to_u64(); rp += 1
+        in_q.items.set(k, 0u8)
+        let lo_e = deg[k].to_u64(); let hi_e = deg[k + 1].to_u64()
+        for j in lo_e..hi_e {
+            let e = w.links[inc[j].to_u64()]
+            let v = (e.a + e.b - k.to_i32()).to_u64()
+            let g = w.tether_len[k] + e.rest
+            if g + 1.0e-6 < w.tether_len[v] {
+                w.tether_len.items.set(v, g)
+                w.tether_via.items.set(v, w.tether_via[k])
+                if in_q[v] == 0 {
+                    in_q.items.set(v, 1u8)
+                    queue.items.set(wp % qmod, v.to_i32()); wp += 1
+                }
+            }
+        }
+    }
+    w.revision += 1
+}
+
+// Create hanging cloth grid ready for cutting (Cut.cpp Fabric::grid)
+fn cut_world_grid(cols: u64, rows: u64, width: f32, height: f32, top: f32, gather: f32, mat_id: u64) -> CutWorld {
+    let step = width.to_f64() / cols.to_f64()
+    let ys = Vec.filled(cols + 1, 0.0f32)
+    let xs = Vec.filled(cols + 1, 0.0f32)
+    let full = 0.0f64
+    for j in 0u64..(cols + 1) {
+        let yj = gather * width * 0.033 * sinf(j.to_f32() * 25.13274123 / cols.to_f32())
+        ys.items.set(j, yj)
+        if j > 0 {
+            let d = (yj - ys[j - 1]).to_f64()
+            let ds = step * step - d * d
+            full += sqrt64(if ds > 0.10 * step * step { ds } else { 0.10 * step * step })
+            xs.items.set(j, full.to_f32())
+        }
+    }
+    let nodes: Vec<CutNode> = Vec.with_capacity((cols + 1) * (rows + 1))
+    let faces: Vec<CutTri> = Vec.with_capacity(2 * cols * rows)
+    for r in 0u64..(rows + 1) {
+        for j in 0u64..(cols + 1) {
+            let u = width.to_f64() * j.to_f64() / cols.to_f64()
+            let z = height.to_f64() * r.to_f64() / rows.to_f64()
+            nodes.push(CutNode {
+                p: v3((xs[j].to_f64() - 0.5 * full).to_f32(), ys[j], (top.to_f64() - height.to_f64() + z).to_f32()),
+                v: v_zero(),
+                u, w: z,
+                pin: r == rows
+            })
+            if r > 0 && j > 0 {
+                let d = (r * (cols + 1) + j).to_i32()
+                let a = d - cols.to_i32() - 2
+                let b = a + 1
+                let c = d - 1
+                if ((j + r) & 1) != 0 {
+                    faces.push(CutTri { a, b, c }); faces.push(CutTri { a: b, b: d, c })
+                } else {
+                    faces.push(CutTri { a, b, c: d }); faces.push(CutTri { a: d, b: c, c: a })
+                }
+            }
+        }
+    }
+    let world = CutWorld {
+        mat_id, mat: fabric_by_id(mat_id),
+        nodes, faces
+    }
+    cut_rebuild(mut world)
+    move world
+}
+
+fn cut_set_material(mut w: CutWorld, mat_id: u64) {
+    w.mat_id = mat_id
+    w.mat = fabric_by_id(mat_id)
+    if w.faces.len() > 0 { cut_rebuild(mut w) }
+}
+
+// =============================================================================
+// Exact Conforming Triangle Blade Cut (Cut.cpp Fabric::line)
+// =============================================================================
+
+@derive(Copy)
+priv struct CutSide { t: f64 = 0.0, e: f64 = 0.0 }
+
+@derive(Copy)
+priv struct CutHit { t: f64 = 0.0, a: i32 = 0, b: i32 = 0, f: f64 = 0.0 }
+
+@derive(Copy)
+priv struct CutSplit { a: i32 = 0, b: i32 = 0, k: i32 = 0, frac: f64 = 0.0, next: i32 = 0 }
+
+@derive(Copy)
+priv struct CutChord { a: i32 = 0, b: i32 = 0, inner: i32 = 0 }
+
+priv struct SmallPatch {
+    q: [CutTri; 22] = [CutTri {}; 22],
+    n: u64 = 0
+}
+
+priv fn small_edge(mut sp: SmallPatch, a: i32, b: i32, k: i32) -> bool {
+    for j in 0u64..sp.n {
+        let t = sp.q[j]
+        for l in 0u64..3u64 {
+            let u = cut_tri_v(t, l); let v = cut_tri_v(t, (l + 1) % 3); let w = cut_tri_v(t, (l + 2) % 3)
+            if (u == a && v == b) || (u == b && v == a) {
+                if sp.n >= 22 { return false }
+                sp.q[j] = CutTri { a: u, b: k, c: w }
+                sp.q[sp.n] = CutTri { a: k, b: v, c: w }
+                sp.n += 1
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn small_inner(mut sp: SmallPatch, k: i32, nodes: [CutNode]) -> bool {
+    let nk = nodes[k.to_u64()]
+    for j in 0u64..sp.n {
+        let t = sp.q[j]
+        for l in 0u64..3u64 {
+            let a = cut_tri_v(t, l); let b = cut_tri_v(t, (l + 1) % 3)
+            let ar = cut_tri_area(nodes, a, b, k)
+            let a_abs = if ar < 0.0 { -ar } else { ar }
+            if a_abs > 1.0e-13 { continue }
+            let na = nodes[a.to_u64()]; let nb = nodes[b.to_u64()]
+            let ex = nb.u - na.u; let ey = nb.w - na.w
+            let dx = nk.u - na.u; let dy = nk.w - na.w
+            let proj = dx * ex + dy * ey
+            if proj <= 0.0 || proj >= ex * ex + ey * ey { continue }
+            for i in (j + 1)..sp.n {
+                let ti = sp.q[i]
+                for v in 0u64..3u64 {
+                    if cut_tri_v(ti, v) == b && cut_tri_v(ti, (v + 1) % 3) == a {
+                        return small_edge(mut sp, a, b, k) && small_edge(mut sp, a, b, k)
+                    }
+                }
+            }
+        }
+    }
+    for j in 0u64..sp.n {
+        let t = sp.q[j]
+        if cut_tri_area(nodes, t.a, t.b, k) > 0.0 &&
+           cut_tri_area(nodes, t.b, t.c, k) > 0.0 &&
+           cut_tri_area(nodes, t.c, t.a, k) > 0.0 {
+            if sp.n + 2 > 22 { return false }
+            sp.q[j] = CutTri { a: t.a, b: t.b, c: k }
+            sp.q[sp.n] = CutTri { a: t.b, b: t.c, c: k }
+            sp.q[sp.n + 1] = CutTri { a: t.c, b: t.a, c: k }
+            sp.n += 2
+            return true
+        }
+    }
+    false
+}
+
+priv fn cut_add_lerp_node(mut nodes: Vec<CutNode>, a: i32, b: i32, t: f64) -> i32 {
+    let x = nodes[a.to_u64()]; let y = nodes[b.to_u64()]
+    let tf = t.to_f32()
+    let idx = nodes.len().to_i32()
+    nodes.push(CutNode {
+        p: v_add(x.p, v_mul(v_sub(y.p, x.p), tf)),
+        v: v_add(x.v, v_mul(v_sub(y.v, x.v), tf)),
+        u: x.u + (y.u - x.u) * t,
+        w: x.w + (y.w - x.w) * t,
+        pin: x.pin && y.pin
+    })
+    idx
+}
+
+// Slice the cloth along screen-projected segment (ax,ay)->(bx,by) in basis (right, up).
+// Returns number of severed shared edges (>0 on cut), 0 if missed, <0 on invalid.
+fn cut_line(mut w: CutWorld, ax: f64, ay: f64, bx: f64, by: f64, right: V, up: V) -> i32 {
+    let n = w.nodes.len(); let nt = w.faces.len()
+    let dx0 = bx - ax; let dy0 = by - ay
+    let len_seg = sqrt64(dx0 * dx0 + dy0 * dy0)
+    if nt == 0 || !(len_seg > 1.0e-6 && len_seg < 1.0e4) || !v_good(right) || !v_good(up) { return 0 }
+    let dx = dx0 / len_seg; let dy = dy0 / len_seg
+    let eps = 0.00006f64
+
+    let sides = Vec.filled(n, CutSide {})
+    let low = 1.0e20f64; let high = -1.0e20f64
+    for i in 0u64..n {
+        let p = w.nodes[i].p
+        let px = v_dot(p, right).to_f64() - ax
+        let py = v_dot(p, up).to_f64() - ay
+        let d = dx * py - dy * px
+        let t = px * dx + py * dy
+        let tol = if t < -eps || t > len_seg + eps { 0.0000005 } else { eps }
+        let ad = if d < 0.0 { -d } else { d }
+        if ad < tol {
+            d = 0.0
+            let at = if t < 0.0 { -t } else { t }
+            let atl = if t - len_seg < 0.0 { len_seg - t } else { t - len_seg }
+            if at < eps { t = 0.0 } else if atl < eps { t = len_seg }
+        }
+        sides.items.set(i, CutSide { t, e: d })
+        if d < low { low = d }
+        if d > high { high = d }
+    }
+    if low > eps || high < -eps { return 0 }
+
+    let lookup = edge_map_new(nt * 3 + 8)
+    let splits: Vec<CutSplit> = []
+    let chords = Vec.filled(nt, CutChord {})
+    let count = 0u64
+
+    for j in 0u64..nt {
+        let u = w.faces[j]
+        let hh: [CutHit; 4] = [CutHit {}; 4]
+        let m = 0u64
+        let vs: [i32; 3] = [u.a, u.b, u.c]
+        for e in 0u64..3u64 {
+            let a = vs[e]; let b = vs[(e + 1) % 3]
+            let s = sides[a.to_u64()]; let r = sides[b.to_u64()]
+            if s.e == 0.0 {
+                if m < 4 { hh[m] = CutHit { t: s.t, a, b: a, f: 0.0 }; m += 1 }
+            } else if s.e * r.e < 0.0 {
+                let f = s.e / (s.e - r.e)
+                if m < 4 { hh[m] = CutHit { t: s.t + (r.t - s.t) * f, a, b, f }; m += 1 }
+            }
+        }
+        if m != 2 { continue }
+        let g = hh[0]; let h = hh[1]
+        if g.t > h.t { let tmp = g; g = h; h = tmp }
+        let start = if g.t > 0.0 { g.t } else { 0.0 }
+        let stop = if h.t < len_seg { h.t } else { len_seg }
+        let span = h.t - g.t
+        if stop - start <= 1.0e-7 { continue }
+        let along = g.a == g.b && h.a == h.b
+        let inner = 0i32
+        let ends: [i32; 2] = [-1, -1]
+        for end_i in 0u64..2u64 {
+            let p_hit = if end_i == 0 { g } else { h }
+            let q_hit = if end_i == 0 { h } else { g }
+            let t_val = if end_i == 0 { start } else { stop }
+            let bit = if end_i == 0 { 1i32 } else { 2i32 }
+            let dt_p = if t_val > p_hit.t { t_val - p_hit.t } else { p_hit.t - t_val }
+            let snap_tol = if eps < 0.25 * span { eps } else { 0.25 * span }
+            let pt_id = -1i32
+            if dt_p <= snap_tol || along {
+                if dt_p <= snap_tol && p_hit.a == p_hit.b {
+                    pt_id = p_hit.a
+                } else {
+                    let ea = if dt_p <= snap_tol { p_hit.a } else { g.a }
+                    let eb = if dt_p <= snap_tol { p_hit.b } else { h.a }
+                    let ef = if dt_p <= snap_tol { p_hit.f } else { (t_val - g.t) / span }
+                    if ea > eb { let tmp = ea; ea = eb; eb = tmp; ef = 1.0 - ef }
+                    if ef <= 1.0e-6 { pt_id = ea }
+                    else if ef >= 1.0 - 1.0e-6 { pt_id = eb }
+                    else {
+                        let head = edge_map_get(lookup, ea, eb)
+                        let found_s = -1i32
+                        let depth_s = 0i32
+                        let cur_h = head
+                        while cur_h > 0 {
+                            let sp_e = splits[(cur_h - 1).to_u64()]
+                            let df = if sp_e.frac > ef { sp_e.frac - ef } else { ef - sp_e.frac }
+                            if df < 1.0e-5 { found_s = sp_e.k; break }
+                            depth_s += 1
+                            if depth_s >= 2 { w.nodes.truncate(n); return -1 }
+                            cur_h = sp_e.next
+                        }
+                        if found_s >= 0 { pt_id = found_s }
+                        else {
+                            let nid = cut_add_lerp_node(mut w.nodes, ea, eb, ef)
+                            splits.push(CutSplit { a: ea, b: eb, k: nid, frac: ef, next: head })
+                            edge_map_set(mut lookup, ea, eb, splits.len().to_i32())
+                            pt_id = nid
+                        }
+                    }
+                }
+            } else {
+                let f = (t_val - p_hit.t) / (q_hit.t - p_hit.t)
+                let na = w.nodes[p_hit.a.to_u64()]; let nb = w.nodes[p_hit.b.to_u64()]
+                let nc = w.nodes[q_hit.a.to_u64()]; let nd = w.nodes[q_hit.b.to_u64()]
+                let px = v_mix(na.p, nb.p, p_hit.f.to_f32())
+                let py = v_mix(nc.p, nd.p, q_hit.f.to_f32())
+                let vx = v_mix(na.v, nb.v, p_hit.f.to_f32())
+                let vy = v_mix(nc.v, nd.v, q_hit.f.to_f32())
+                let ux = na.u + (nb.u - na.u) * p_hit.f
+                let uy = nc.u + (nd.u - nc.u) * q_hit.f
+                let wx = na.w + (nb.w - na.w) * p_hit.f
+                let wy = nc.w + (nd.w - nc.w) * q_hit.f
+                pt_id = w.nodes.len().to_i32()
+                w.nodes.push(CutNode {
+                    p: v_mix(px, py, f.to_f32()),
+                    v: v_mix(vx, vy, f.to_f32()),
+                    u: ux + (uy - ux) * f,
+                    w: wx + (wy - wx) * f,
+                    pin: false
+                })
+                inner = inner | bit
+            }
+            ends[end_i] = pt_id
+        }
+        let ca = ends[0]; let cb = ends[1]
+        if ca == cb && ca >= 0 && ca.to_u64() < n { continue }
+        if ca == cb || ca < 0 || cb < 0 { w.nodes.truncate(n); return -2 }
+        chords.items.set(j, CutChord { a: ca, b: cb, inner })
+        count += 1
+    }
+    if count == 0 || w.nodes.len() > 32000 { w.nodes.truncate(n); return 0 }
+
+    let out: Vec<CutTri> = Vec.with_capacity(nt + count * 4)
+    let seam = edge_map_new(nt * 3 + count * 15 + 8)
+    for j in 0u64..nt {
+        let u = w.faces[j]
+        let sp = SmallPatch { n: 1 }
+        sp.q[0] = u
+        let vs: [i32; 3] = [u.a, u.b, u.c]
+        for e in 0u64..3u64 {
+            let a = vs[e]; let b = vs[(e + 1) % 3]
+            let h = edge_map_get(lookup, a, b)
+            if h == 0 { continue }
+            let s = splits[(h - 1).to_u64()]
+            if !small_edge(mut sp, a, b, s.k) { w.nodes.truncate(n); return -3 }
+            if s.next > 0 {
+                let r = splits[(s.next - 1).to_u64()]
+                let end_v = if r.frac < s.frac { s.a } else { s.b }
+                if r.next > 0 || !small_edge(mut sp, s.k, end_v, r.k) { w.nodes.truncate(n); return -3 }
+            }
+        }
+        let ch = chords[j]
+        if ch.a != ch.b {
+            if (ch.inner & 1) != 0 && !small_inner(mut sp, ch.a, w.nodes) { w.nodes.truncate(n); return -4 }
+            if (ch.inner & 2) != 0 && !small_inner(mut sp, ch.b, w.nodes) { w.nodes.truncate(n); return -4 }
+            let found = false
+            for l in 0u64..sp.n {
+                let tl = sp.q[l]
+                let lvs: [i32; 3] = [tl.a, tl.b, tl.c]
+                for e in 0u64..3u64 {
+                    let ea = lvs[e]; let eb = lvs[(e + 1) % 3]
+                    if (ea == ch.a && eb == ch.b) || (ea == ch.b && eb == ch.a) { found = true }
+                }
+            }
+            if !found { w.nodes.truncate(n); return -5 }
+            edge_map_set(mut seam, ch.a, ch.b, 1)
+        }
+        for l in 0u64..sp.n { out.push(sp.q[l]) }
+    }
+    let nf = out.len()
+    if nf > 58000 { w.nodes.truncate(n); return -1 }
+
+    // Connected corner fans preserve uncut vertices and duplicate vertices across severed seams
+    let fan = Vec.with_capacity(nf * 3)
+    for k in 0u64..(nf * 3) { fan.push(k.to_i32()) }
+    let mates = edge_map_new(nf * 3 + 8)
+    let sev_a: Vec<i32> = []
+    let sev_b: Vec<i32> = []
+    let area_now = 0.0f64
+    for t in 0u64..nf {
+        let tr = out[t]
+        let ar = cut_tri_area(w.nodes, tr.a, tr.b, tr.c)
+        if !(ar > 1.0e-15) { w.nodes.truncate(n); return -6 }
+        area_now += ar
+        for k_loc in 0u64..3u64 {
+            let k = (3 * t + k_loc).to_i32()
+            let a = cut_tri_v(tr, k_loc)
+            let b = cut_tri_v(tr, (k_loc + 1) % 3)
+            let i = edge_map_get(mates, a, b)
+            if i == 0 {
+                edge_map_set(mut mates, a, b, k + 1)
+            } else {
+                let c = i - 1
+                let c_v = cut_tri_v(out[(c / 3).to_u64()], (c % 3).to_u64())
+                if i < 0 || c_v != b { w.nodes.truncate(n); return -7 }
+                if edge_map_get(seam, a, b) != 0 {
+                    sev_a.push(c); sev_b.push(k)
+                } else {
+                    dsu_join(mut fan, k, cut_corner_next(c))
+                    dsu_join(mut fan, cut_corner_next(k), c)
+                }
+                edge_map_set(mut mates, a, b, -1)
+            }
+        }
+    }
+    if sev_a.len() == 0 { w.nodes.truncate(n); return 0 }
+    let area_diff = if area_now > w.total_area { area_now - w.total_area } else { w.total_area - area_now }
+    let area_tol = if 1.0e-12 > w.total_area * 1.0e-9 { 1.0e-12 } else { w.total_area * 1.0e-9 }
+    if area_diff > area_tol { w.nodes.truncate(n); return -8 }
+
+    let seen = Vec.filled(w.nodes.len(), 0i32)
+    let map = Vec.filled(nf * 3, -1i32)
+    for k in 0u64..(nf * 3) {
+        let root_k = dsu_find(mut fan, k.to_i32()).to_u64()
+        let v = cut_tri_v(out[k / 3], k % 3)
+        let dst = map[root_k]
+        if dst < 0 {
+            if seen[v.to_u64()] == 0 {
+                seen.items.set(v.to_u64(), 1)
+                dst = v
+            } else {
+                seen.items.set(v.to_u64(), 2)
+                dst = w.nodes.len().to_i32()
+                let copy = w.nodes[v.to_u64()]
+                w.nodes.push(copy)
+            }
+            map.items.set(root_k, dst)
+        }
+        out.items.set(k / 3, cut_tri_set_v(out[k / 3], k % 3, dst))
+    }
+
+    // Isolated interior incision: insert free midpoint on both banks
+    for si in 0u64..sev_a.len() {
+        let ca = sev_a[si]; let cb = sev_b[si]
+        let a = cut_tri_v(out[(ca / 3).to_u64()], (ca % 3).to_u64())
+        let b = cut_tri_v(out[(ca / 3).to_u64()], (cut_corner_next(ca) % 3).to_u64())
+        let c_next = cut_tri_v(out[(cb / 3).to_u64()], (cut_corner_next(cb) % 3).to_u64())
+        let c_cur = cut_tri_v(out[(cb / 3).to_u64()], (cb % 3).to_u64())
+        if a == c_next && b == c_cur {
+            let cs: [i32; 2] = [ca, cb]
+            for c_c in cs {
+                let ti = (c_c / 3).to_u64()
+                let tr = out[ti]
+                let p = cut_tri_v(tr, (c_c % 3).to_u64())
+                let q = cut_tri_v(tr, (cut_corner_next(c_c) % 3).to_u64())
+                let r = cut_tri_v(tr, (cut_corner_prev(c_c) % 3).to_u64())
+                let mid = cut_add_lerp_node(mut w.nodes, p, q, 0.5)
+                out.items.set(ti, cut_tri_set_v(tr, (cut_corner_next(c_c) % 3).to_u64(), mid))
+                out.push(CutTri { a: mid, b: q, c: r })
+            }
+        }
+    }
+    if w.nodes.len() > 32000 || out.len() > 58000 { w.nodes.truncate(n); return -1 }
+    w.faces = move out
+    cut_rebuild(mut w)
+    sev_a.len().to_i32()
+}
+
+// Step the CutWorld by 1/60s with anisotropic fabric XPBD, bending, tethers, rod & floor (Solver.inl)
+fn cut_step(mut w: CutWorld, wind: V) {
+    let n = w.nodes.len()
+    let dt = (1.0 / 60.0) / w.nsub.to_f32()
+    let comp_scale = 0.016 * (w.mat.gsm / 115.0) * (0.0033333333 / dt) * (0.0033333333 / dt)
+    let decay = 1.0 / (1.0 + dt * 0.042 * w.mat.damping)
+    let gap = w.mat.free_gap_mm * 0.001 * 0.64
+    let rod_rad = w.rod.r + gap
+
+    for sub in 0i32..w.nsub {
+        let is_last = sub + 1 == w.nsub
+        for j in 0u64..n { w.acc.items.set(j, v_zero()) }
+        for k in 0u64..w.faces.len() {
+            let u = w.faces[k]
+            let a = w.nodes[u.a.to_u64()]; let b = w.nodes[u.b.to_u64()]; let d = w.nodes[u.c.to_u64()]
+            let normal = v_unit(v_cross(v_sub(b.p, a.p), v_sub(d.p, a.p)))
+            let flow = v_sub(wind, v_mul(v_add(v_add(a.v, b.v), d.v), 1.0 / 3.0))
+            let nv = v_dot(normal, flow)
+            let tang = v_sub(flow, v_mul(normal, nv))
+            let drive = v_mul(
+                v_add(v_mul(normal, w.mat.air * fabsf(nv) * nv), v_mul(tang, w.mat.tangent * 0.25 * v_len(flow))),
+                w.tri_area[k] * (0.5 * 1.225 / 3.0)
+            )
+            w.acc.items.set(u.a.to_u64(), v_add(w.acc[u.a.to_u64()], drive))
+            w.acc.items.set(u.b.to_u64(), v_add(w.acc[u.b.to_u64()], drive))
+            w.acc.items.set(u.c.to_u64(), v_add(w.acc[u.c.to_u64()], drive))
+        }
+        for j in 0u64..n {
+            let nd = w.nodes[j]
+            w.p0.items.set(j, nd.p)
+            if w.inv[j] <= 0.0 { nd.v = v_zero(); w.nodes.items.set(j, nd); continue }
+            let a = v_mul(w.acc[j], 1000.0 / (w.mat.gsm * hi(w.areas[j], 1.0e-14)))
+            a.z -= 9.81
+            let dv = v_cap(v_mul(a, dt), 2.0)
+            nd.v = v_mul(v_add(nd.v, dv), decay)
+            nd.p = v_add(nd.p, v_mul(nd.v, dt))
+            w.nodes.items.set(j, nd)
+        }
+
+        // Interactive grip spring (cut_grip)
+        if w.grip.id >= 0 && w.grip.id.to_u64() < n && !w.nodes[w.grip.id.to_u64()].pin {
+            let gid = w.grip.id.to_u64()
+            let gnd = w.nodes[gid]
+            let shift = v_sub(w.grip.target, gnd.p)
+            gnd.p = v_add(gnd.p, v_mul(shift, 0.45))
+            w.nodes.items.set(gid, gnd)
+            for j in 0u64..n {
+                if j == gid || w.inv[j] <= 0.0 || w.part_id[j] != w.part_id[gid] { continue }
+                let du = w.nodes[j].u - gnd.u; let dw = w.nodes[j].w - gnd.w
+                let r2 = (du * du + dw * dw).to_f32()
+                if r2 < 0.008 {
+                    let f = (1.0 - r2 / 0.008) * 0.22
+                    let nj = w.nodes[j]
+                    nj.p = v_add(nj.p, v_mul(shift, f))
+                    w.nodes.items.set(j, nj)
+                }
+            }
+        }
+
+        // XPBD anisotropic distance + 4-node affine bending + floor/rod contacts
+        let n_links = w.links.len()
+        for r in 0i32..w.passes {
+            let rev = (r & 1) != 0
+            for k in 0u64..n_links {
+                let idx = if rev { n_links - 1 - k } else { k }
+                let lk = w.links[idx]
+                let ia = lk.a.to_u64(); let ib = lk.b.to_u64()
+                let na = w.nodes[ia]; let nb = w.nodes[ib]
+                let e = v_sub(nb.p, na.p)
+                let l2 = v_dot(e, e)
+                if l2 < 1.0e-18 { continue }
+                let l = sqrtf(l2)
+                let w0 = w.inv[ia]; let w1 = w.inv[ib]
+                let alpha = lk.alpha * comp_scale
+                if r == 0 { lk.lambda = 0.0 }
+                let d = (lk.rest - l - alpha * lk.lambda) / (w0 + w1 + alpha)
+                lk.lambda += d
+                w.links.items.set(idx, lk)
+                let dp = v_mul(e, d / l)
+                if w0 > 0.0 { na.p = v_sub(na.p, v_mul(dp, w0)); w.nodes.items.set(ia, na) }
+                if w1 > 0.0 { nb.p = v_add(nb.p, v_mul(dp, w1)); w.nodes.items.set(ib, nb) }
+            }
+            for b in w.folds {
+                let ia = b.a.to_u64(); let ib = b.b.to_u64(); let ic = b.c.to_u64(); let id = b.d.to_u64()
+                let w0 = w.inv[ia] * b.u; let w1 = w.inv[ib] * b.v
+                let w2 = w.inv[ic] * b.w; let w3 = w.inv[id] * b.x
+                let den = w0 * b.u + w1 * b.v + w2 * b.w + w3 * b.x
+                if den < 1.0e-9 { continue }
+                let pa = w.nodes[ia].p; let pb = w.nodes[ib].p; let pc = w.nodes[ic].p; let pd = w.nodes[id].p
+                let res = v_add(v_add(v_mul(v_sub(pb, pa), b.v), v_mul(v_sub(pc, pa), b.w)), v_mul(v_sub(pd, pa), b.x))
+                let dp = v_mul(res, b.stiff / den)
+                if w.inv[ia] > 0.0 { let nd = w.nodes[ia]; nd.p = v_sub(nd.p, v_mul(dp, w0)); w.nodes.items.set(ia, nd) }
+                if w.inv[ib] > 0.0 { let nd = w.nodes[ib]; nd.p = v_sub(nd.p, v_mul(dp, w1)); w.nodes.items.set(ib, nd) }
+                if w.inv[ic] > 0.0 { let nd = w.nodes[ic]; nd.p = v_sub(nd.p, v_mul(dp, w2)); w.nodes.items.set(ic, nd) }
+                if w.inv[id] > 0.0 { let nd = w.nodes[id]; nd.p = v_sub(nd.p, v_mul(dp, w3)); w.nodes.items.set(id, nd) }
+            }
+            // Material tethers
+            for k in 0u64..n {
+                if w.inv[k] <= 0.0 || w.tether_len[k] >= 1.0e7 { continue }
+                let q = w.nodes[w.tether_via[k].to_u64()].p
+                let nd = w.nodes[k]
+                let delta = v_sub(nd.p, q)
+                let d2 = v_dot(delta, delta)
+                let g = w.tether_len[k] * 1.028
+                if d2 > g * g {
+                    nd.p = v_add(q, v_mul(delta, g / sqrtf(d2)))
+                    w.nodes.items.set(k, nd)
+                }
+            }
+            // Floor and bamboo rod contacts
+            for j in 0u64..n {
+                if w.inv[j] <= 0.0 { continue }
+                let nd = w.nodes[j]
+                let cn = v_zero(); let dep = 0.0f32
+                if nd.p.z < gap {
+                    cn = v3(0.0, 0.0, 1.0); dep = gap - nd.p.z
+                    if is_last && r + 1 == w.passes { w.contact_floor += 1 }
+                } else if w.rod.r > 0.0 && fabsf(nd.p.z - w.rod.z) < rod_rad {
+                    let c = v3(w.rod.x + clamp(nd.p.x - w.rod.x, -w.rod.half_len, w.rod.half_len), w.rod.y, w.rod.z)
+                    let dv = v_sub(nd.p, c)
+                    let rdist = v_len_exact(dv)
+                    if rdist < rod_rad {
+                        cn = if rdist > 1.0e-7 { v_mul(dv, 1.0 / rdist) } else { v3(0.0, 0.0, 1.0) }
+                        dep = rod_rad - rdist
+                        if is_last && r + 1 == w.passes { w.contact_rod += 1 }
+                    }
+                }
+                if dep > 0.0 {
+                    nd.p = v_add(nd.p, v_mul(cn, dep))
+                    let t0 = v_sub(nd.p, w.p0[j])
+                    let t = v_sub(t0, v_mul(cn, v_dot(t0, cn)))
+                    let fric = w.mat.friction * (if cn.z == 1.0 { 1.15 } else { 1.8 }) + 0.10
+                    let tn = v_len_exact(t)
+                    nd.p = v_sub(nd.p, v_mul(t, lo(1.0, fric * dep / hi(1.0e-9, tn))))
+                    w.nodes.items.set(j, nd)
+                }
+            }
+        }
+        // Final tension clamp (3.2% max extension)
+        for _ in 0u64..3u64 {
+            for lk in w.links {
+                let ia = lk.a.to_u64(); let ib = lk.b.to_u64()
+                let na = w.nodes[ia]; let nb = w.nodes[ib]
+                if na.pin && nb.pin { continue }
+                let d = v_sub(nb.p, na.p)
+                let l2 = v_dot(d, d)
+                let span = lk.rest * 1.032
+                if l2 <= span * span { continue }
+                let s = sqrtf(l2)
+                let sh = if na.pin || nb.pin { 1.0 } else { 0.5 }
+                let corr = v_mul(d, (1.0 - span / s) * sh)
+                if !na.pin { na.p = v_add(na.p, corr); w.nodes.items.set(ia, na) }
+                if !nb.pin { nb.p = v_sub(nb.p, corr); w.nodes.items.set(ib, nb) }
+            }
+        }
+        let inv_dt = 1.0 / dt
+        for j in 0u64..n {
+            if w.inv[j] <= 0.0 { continue }
+            let nd = w.nodes[j]
+            nd.v = v_cap(v_mul(v_sub(nd.p, w.p0[j]), inv_dt), 9.0)
+            w.nodes.items.set(j, nd)
+        }
+    }
+    w.elapsed += 1.0 / 60.0
+    let peak = 0.0f32
+    for lk in w.links {
+        if lk.rest < 0.001 { continue }
+        let l = v_len_exact(v_sub(w.nodes[lk.b.to_u64()].p, w.nodes[lk.a.to_u64()].p))
+        let ext = l / lk.rest - 1.0
+        if ext > peak { peak = ext }
+    }
+    w.peak_strain = peak
+}

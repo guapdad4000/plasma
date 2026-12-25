@@ -1,0 +1,260 @@
+namespace plasma
+
+// Viewport-only state. A cached body owns only geometry and its derived
+// deformation data. Keys, style, animation, selection and joint matrices
+// stay on their original actor. Geometry is borrowed around one draw.
+struct LodBody8 {
+    body:Actor4,level:u32,owner:u64,stamp:u64
+}
+struct Lod8 {
+    levels:[u32;96]=[0;96],points:u64=0,triangles:u64=0,switches:u64=0,
+    built:u64=0,resident:u64=0,pending:bool=false,freeze:bool=false,
+    count:u64=0,stamp:u64=0,index:[u64;96]=[0;96],swapped:bool=false,
+    bank:Vec<Actor4> = [],pool:Vec<LodBody8> = []
+}
+const LOD_STORAGE8:u64=800000
+const LOD_WORLD8:u64=3000000
+
+fn lod_pin8(a:Actor4) -> bool {
+    a.visible && a.source=="pinstripe" && !a.custom && a.rig.kind==2 && a.rig.rest.len()==59
+}
+fn same_shape8(a:Look6,b:Look6) -> bool {
+    a.cut==b.cut && a.head==b.head && a.braids==b.braids && a.build==b.build &&
+    a.case_on==b.case_on && a.tie_on==b.tie_on && a.stripes==b.stripes
+}
+// The live projection is orthographic. A Z-only dolly does not change
+// detail. Zoom, viewport height, scene scale and framing do. Smooth
+// camera tails cannot toggle the same threshold on consecutive frames.
+fn lod_size8(height:f32,last:u32) -> u32 {
+    if height>=780.0 || (last==0 && height>625.0) {0}
+    else if height>=235.0 || (last<=1 && height>184.0) {1}
+    else {2}
+}
+// Resolutions are exact stock meshes sampled by the same generator.
+// Keep the immutable bind stream, weight stream and triangles only.
+// Homogeneous scenes already own one of the three levels on every actor.
+fn lod_templates8(mut lod:Lod8,w:World4) needs {std.tasks.Tasks} {
+    let needed=[false;3]
+    for a in w.objects {
+        if !lod_pin8(a) {continue}
+        for j in 0u64..3u64 {if j!=level7(a).to_u64() {needed[j]=true}}
+    }
+    for p in lod.bank {needed[level7(p).to_u64()]=false}
+    if !needed[0] && !needed[1] && !needed[2] {return}
+    let tasks:Vec<u64> = []
+    for j in 0u64..3u64 {if needed[j] {tasks.push(j)}}
+    let bank=std.tasks.for_n_bounded(tasks.len(),3,{ k =>
+        let level=tasks[k]
+        let a=if level==0 {pin_actor4()} else if level==1 {stage_pin6()} else {crowd_pin7()}
+        a.mesh.points=[]
+        a
+    })
+    for p in move bank {lod.bank.push(move p)}
+}
+fn lod_cost8(level:u32) -> u64 {
+    // The optional replacement cuts are smaller than the full braids.
+    if level==0 {336000} else if level==1 {80384} else {18432}
+}
+
+@derive(Copy)
+struct LodPlan8 {index:u64,score:f32,target:u32}
+fn lod_order8(w:World4,cam:View4,previous:[u32]) -> Vec<LodPlan8> {
+    let order:Vec<LodPlan8> = []
+    let sx=raster_offset(cam)
+    let scale_px=raster_scale(cam)
+    let width=cam.width.to_f32()
+    let height=cam.height.to_f32()
+    for i in 0u64..w.objects.len() {
+        let a=w.objects[i]
+        if !lod_pin8(a) {continue}
+        let h=a.height*a.size*scale_px
+        let at=screen4(cam,scene_world4(a,vec(0.0,0.0,0.5*a.height)))
+        let outside=at.x< -0.5*h || at.x>width+0.5*h || at.y< -0.63*h || at.y>height+0.63*h
+        let target=if outside {2u32} else {lod_size8(h,previous[i])}
+        let distance=(at.x-sx.x).hypot(at.y-sx.y)
+        let stable=if target==previous[i] {1.35f32} else {1.0f32}
+        let score=if outside {0.0f32} else if i==w.selected {1.0e20f32} else {h*stable/(32.0+distance)}
+        let plan=LodPlan8 {index:i,score,target}
+        let j=order.len()
+        order.push(plan)
+        while j>0 && order[j-1].score<score {
+            let prior=order[j-1]
+            order.items.set(j,prior)
+            j-=1
+        }
+        order.items.set(j,plan)
+    }
+    order
+}
+
+fn lod_proxy8(a:Actor4,bank:[Actor4],plan:LodPlan8,stamp:u64) -> LodBody8 {
+    let k=for i in 0u64..bank.len() {if level7(bank[i])==plan.target {break i}} else {0u64}
+    let p=bank[k]
+    let m=mesh_new()
+    m.faces=p.mesh.faces.clone()
+    m.points=p.rest.clone()
+    let body=Actor4 {source:"pinstripe",stage:p.stage,crowd:p.crowd,mesh:move m,
+        rig:rig4_pin(p.rig.weights.clone(),p.rig.anchors),rest:p.rest.clone(),look:copy_look6(a.look),
+        height:p.height,radius:p.radius}
+    shape6(mut body)
+    LodBody8 {body:move body,level:plan.target,owner:plan.index,stamp}
+}
+fn lod_swap8(mut a:Actor4,mut proxy:Actor4) {
+    std.mem.swap(mut a.mesh,mut proxy.mesh)
+    std.mem.swap(mut a.rest,mut proxy.rest)
+    std.mem.swap(mut a.rig.weights,mut proxy.rig.weights)
+    std.mem.swap(mut a.hem,mut proxy.hem)
+    std.mem.swap(mut a.facial,mut proxy.facial)
+    std.mem.swap(mut a.crowd,mut proxy.crowd)
+    std.mem.swap(mut a.stage,mut proxy.stage)
+    a.cache= -2
+}
+// Prefer a selected or central actor under pressure. Demotions are
+// budgeted independently: a deferred build cannot overcommit the world
+// even when the camera jumps across many thresholds in a single tick.
+fn lod_select8(mut lod:Lod8,w:World4,cam:View4) needs {std.tasks.Tasks} {
+    let order=lod_order8(w,cam,lod.levels)
+    let reserved=0u64
+    let total=0u64
+    for a in w.objects {total+=a.mesh.points.len()}
+    let jobs:Vec<LodPlan8> = []
+    let requested=0u64
+    let delayed=[false;96]
+    for entry in order {
+        let plan=entry
+        let i=plan.index
+        let a=w.objects[i]
+        let original=level7(a)
+        while plan.target!=original {
+            let cost=lod_cost8(plan.target)
+            let delta=if cost>a.rest.len() {cost-a.rest.len()} else {0u64}
+            if reserved+cost<=LOD_STORAGE8 && total+delta<=LOD_WORLD8 {
+                reserved+=cost
+                total+=delta
+                break
+            }
+            if plan.target<original {plan.target+=1} else {plan.target=original}
+        }
+        if plan.target==original {continue}
+        let found=for p in mut lod.pool {
+            if p.owner==i && p.level==plan.target && same_shape8(p.body.look,a.look) {
+                p.stamp=lod.stamp
+                break true
+            }
+        }
+        else {false}
+        if found {continue}
+        // Populate up to four small actors or a single full-size actor
+        // per repaint. Existing levels are reused until their turn.
+        if jobs.len()>=4 || (jobs.len()>0 && requested+lod_cost8(plan.target)>165000) {
+            delayed[i]=true
+            lod.pending=true
+            continue
+        }
+        jobs.push(plan)
+        requested+=lod_cost8(plan.target)
+    }
+    while lod.resident+requested>LOD_STORAGE8 {
+        let oldest=lod.stamp
+        let j=lod.pool.len()
+        for i in 0u64..lod.pool.len() {
+            if lod.pool[i].stamp<oldest {oldest=lod.pool[i].stamp;j=i}
+        }
+        if j==lod.pool.len() {return}
+        lod.resident-=lod_cost8(lod.pool[j].level)
+        let _=lod.pool.remove(j) ?? {return}
+    }
+    // During a multi-frame change, hold the previous proxy for queued
+    // actors where possible. Never flash the original high-detail mesh
+    // between two lighter levels just because their build was deferred.
+    if lod.pending {
+        for p in mut lod.pool {
+            if p.stamp+1!=lod.stamp || !delayed[p.owner] {continue}
+            let a=w.objects[p.owner]
+            if !same_shape8(a.look,p.body.look) {continue}
+            let cost=lod_cost8(p.level)
+            let delta=if cost>a.rest.len() {cost-a.rest.len()} else {0u64}
+            if total+delta>LOD_WORLD8 {continue}
+            p.stamp=lod.stamp
+            total+=delta
+        }
+    }
+    if jobs.len()==0 {return}
+    let created=std.tasks.for_n_bounded(jobs.len(),4,{ k =>
+        lod_proxy8(w.objects[jobs[k].index],lod.bank,jobs[k],lod.stamp)
+    })
+    for p in move created {
+        lod.resident+=lod_cost8(p.level)
+        lod.pool.push(move p)
+        lod.built+=1
+    }
+}
+
+fn begin_lod8(mut lod:Lod8,mut w:World4,cam:View4,enabled:bool) needs {std.tasks.Tasks} {
+    if lod.swapped {end_lod8(mut lod,mut w)}
+    let n=w.objects.len()
+    lod.triangles=0
+    lod.points=0
+    lod.pending=false
+    if n>96 {return}
+    if !enabled {
+        // Bind editing temporarily suspends AUTO. Keep its unposed
+        // templates available until the user explicitly switches off.
+        if !lod.freeze && (lod.stamp!=0 || lod.bank.len()>0) {lod=Lod8 {}}
+    } else if !lod.freeze {
+        lod.stamp+=1
+        if lod.stamp==1 || n!=lod.count {
+            for i in 0u64..n {lod.levels[i]=level7(w.objects[i])}
+            lod.count=n
+        }
+        lod_templates8(mut lod,w)
+        lod_select8(mut lod,w,cam)
+    }
+    lod.index=[0;96]
+    if enabled {
+        for i in 0u64..lod.pool.len() {
+            let p=lod.pool[i]
+            if p.stamp==lod.stamp && p.owner<n && lod_pin8(w.objects[p.owner]) {
+                lod.index[p.owner]=i+1
+            }
+        }
+    }
+    for i in 0u64..n {
+        let last=if lod.stamp<=1 {level7(w.objects[i])} else {lod.levels[i]}
+        let index=lod.index[i]
+        if index!=0 {
+            lod.pool[index-1].body.position=w.objects[i].position
+            lod.pool[index-1].body.rotation=w.objects[i].rotation
+            lod.pool[index-1].body.size=w.objects[i].size
+            lod_swap8(mut w.objects[i],mut lod.pool[index-1].body)
+            lod.swapped=true
+        }
+        let a=w.objects[i]
+        if a.visible {lod.triangles+=a.mesh.faces.len();lod.points+=a.mesh.points.len()}
+        let level=level7(a)
+        if enabled && level!=last {
+            lod.switches+=1
+        }
+        lod.levels[i]=level
+    }
+}
+fn end_lod8(mut lod:Lod8,mut w:World4) {
+    if !lod.swapped {return}
+    for i in 0u64..w.objects.len() {
+        let index=lod.index[i]
+        if index!=0 {lod_swap8(mut w.objects[i],mut lod.pool[index-1].body)}
+    }
+    lod.swapped=false
+}
+// Hit test exactly the mesh that wrote the displayed draw ID. This also
+// leaves the author's vertex data untouched between redraws.
+fn surface_lod8(app:Editor,i:u64,x:i32,y:i32) -> u64 {
+    if i>=app.world.objects.len() {return 8}
+    if i<96 && !app.lod.swapped {
+        let j=app.lod.index[i]
+        if j>0 && j<=app.lod.pool.len() {
+            return surface_pick6(app.lod.pool[j-1].body,main_cam4(app),x,y)
+        }
+    }
+    surface_pick6(app.world.objects[i],main_cam4(app),x,y)
+}

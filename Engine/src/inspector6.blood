@@ -1,0 +1,189 @@
+namespace plasma
+
+fn wing6(mut p:Pad4,x:i32,h:i32) {
+    hot4(mut p,x-16,64,240,h+14,999)
+    rect4(mut p,x-16,64,238,h+14,10,0x180d11,219)
+    let a=(x-16).to_f32()
+    line4(mut p,a,90.0,a,h.to_f32()+55.0,1.2,0x78203a,184)
+    disc4(mut p,a,91.0,6.8,0x76132c,240)
+    disc4(mut p,a,91.0,4.9,0xe81544,246)
+    disc4(mut p,a-1.2,89.7,1.5,0xffb2b3,226)
+}
+fn meter6(mut p:Pad4,x:i32,y:i32,id:u32,caption:str,v:f32,norm:f32,digits:u8) {
+    let s=""
+    std.text.push_f32(mut s,v,digits)
+    label4(mut p,x,y,1,PAPER4,caption)
+    right4(mut p,x+194,y,7,if p.hover==id {ROSE6} else {BLUSH6},s)
+    let k=(sat(norm)*194.0).round().to_i32()
+    tile4(mut p,x,y+11,194,3,1,HAIR4)
+    tile4(mut p,x,y+11,k,3,1,0xce103e)
+    disc4(mut p,(x+k).to_f32(),(y+12).to_f32(),if p.hover==id {6.5} else {5.0},ROSE6,256)
+    disc4(mut p,(x+k-1).to_f32(),(y+11).to_f32(),2.0,0xffccc8,225)
+    hot4(mut p,x-5,y+2,205,22,id)
+}
+fn orb6(mut p:Pad4,x:i32,y:i32,coat:Coat6,light:f32) {
+    for v in -14i32..15i32 {
+        for u in -14i32..15i32 {
+            let dx=u.to_f32()/13.5
+            let dy=v.to_f32()/13.5
+            let d=dx*dx+dy*dy
+            if d>1.0 {continue}
+            let n=vec(dx,-dy,(1.0-d).sqrt())
+            let color=swatch6(coat,n,if u+v<0 {0x501325} else {0x1d0e19},light)
+            dot4(mut p,x+u,y+v,color,(sat((1.0-d)*7.0)*256.0).to_u32())
+        }
+    }
+}
+fn material_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
+    let a=w.objects[w.selected]
+    let part=active_part6(a,ui)
+    let c=a.look.parts[part]
+    let names:[str;8]=["Suit","Shirt","Tie","Shoes","Skin","Hair","Case","Metal"]
+    let pin=a.source=="pinstripe"
+    let compact=p.h<690
+    let top=if compact {131} else {143}
+    let skip=if compact {0} else {9}
+    let base=top+if pin {65} else {22}
+    let y=base+115+skip
+    let h=y+137+skip*2-64
+    wing6(mut p,x,h)
+    label4(mut p,x,98,4,PAPER4,"Materials")
+    pill4(mut p,x+141,79,53,25,1044,"Reset",false)
+    label4(mut p,x,top-8,1,DIM4,if pin {"Pick on model"} else {"Object surface"})
+    pill4(mut p,x+142,top-24,52,21,1070,if ui.mixer {"Dyes"} else {"RGB"},ui.mixer)
+    if pin {
+        for k in 0u64..8u64 {
+            let l=x+(k%4).to_i32()*50
+            let j=top+(k/4).to_i32()*27
+            let id=1010+k.to_u32()
+            hot4(mut p,l,j,46,24,id)
+            if part==k || p.hover==id {tile4(mut p,l,j,46,24,5,if k==part {0x71112c} else {TILE4})}
+            center4(mut p,l+23,j+16,1,if k==part {PAPER4} else {DIM4},names[k])
+            if a.look.parts[k].amount>0.0 {tile4(mut p,l+16,j+21,14,2,1,a.look.parts[k].rgb)}
+        }
+    }
+    let kinds:[str;6]=["Original","Fabric","Chrome","Glaze","Gel","Glass"]
+    for k in 0u64..6u64 {
+        let u=x+30+(k%3).to_i32()*67
+        let v=base+14+(k/3).to_i32()*54
+        let id=1020+k.to_u32()
+        let selected=c.kind==k.to_u32()
+        hot4(mut p,u-30,v-17,61,51,id)
+        if selected || p.hover==id {
+            disc4(mut p,u.to_f32(),v.to_f32(),17.0,if selected {ROSE6} else {DIM4},255)
+            disc4(mut p,u.to_f32(),v.to_f32(),15.5,INK4,255)
+        }
+        let coat=c
+        coat.kind=k.to_u32()
+        orb6(mut p,u,v,coat,w.light)
+        center4(mut p,u,v+30,1,if selected {BLUSH6} else {DIM4},kinds[k])
+    }
+    if ui.mixer {mixer6(mut p,x,y-2,c)}
+    else {for j in 0u64..14u64 {
+        let u=x+12+(j%7).to_i32()*28
+        let v=y+9+(j/7).to_i32()*24
+        let id=1030+j.to_u32()
+        let rgb=pigments6(j)
+        hot4(mut p,u-12,v-12,25,24,id)
+        if p.hover==id || (c.rgb==rgb && c.amount>0.0) {
+            disc4(mut p,u.to_f32(),v.to_f32(),11.7,PAPER4,256)
+            disc4(mut p,u.to_f32(),v.to_f32(),10.0,INK4,256)
+        }
+        disc4(mut p,u.to_f32(),v.to_f32(),8.6,rgb,256)
+    }}
+    meter6(mut p,x,y+68+skip,1100,"Color mix",c.amount,c.amount,2)
+    if c.kind>0 {meter6(mut p,x,y+109+skip*2,1101,"Roughness",c.rough,c.rough,2)}
+    else {label4(mut p,x,y+110+skip*2,1,DIM4,"Choose a finish for roughness.")}
+}
+fn tailor_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
+    let a=w.objects[w.selected]
+    let pin=a.source=="pinstripe"
+    let step=if p.h<670 {39} else {48}
+    wing6(mut p,x,if pin {205+5*step} else {145})
+    label4(mut p,x,98,4,PAPER4,"Character")
+    if !pin {
+        label4(mut p,x,132,1,DIM4,"Choose a Pinstripe actor")
+        label4(mut p,x,151,1,DIM4,"to customize the model.")
+        pill4(mut p,x,169,194,29,60,"+ Add Pinstripe",false)
+        return
+    }
+    pill4(mut p,x+141,79,53,25,1048,"Reset",false)
+    let l=a.look
+    meter6(mut p,x,131,1110,"Shoulders",l.build,(l.build-0.8)/0.44,2)
+    meter6(mut p,x,131+step,1111,"Head scale",l.head,(l.head-0.86)/0.3,2)
+    let names:[str;3]=["Braids","Crop","Fade"]
+    for k in 0u64..3u64 {
+        pill4(mut p,x+k.to_i32()*66,118+2*step,62,26,1060+k.to_u32(),names[k],l.cut==k.to_u32())
+    }
+    if l.cut==0 {meter6(mut p,x,163+2*step,1112,"Braid length",l.braids,l.braids/1.6,2)}
+    else {label4(mut p,x,169+2*step,1,DIM4,"Select Braids to edit length.")}
+    meter6(mut p,x,163+3*step,1113,"Pinstripes",l.stripes,l.stripes/3.0,2)
+    meter6(mut p,x,163+4*step,1120,"Walk offset",a.phase.to_f32(),a.phase.to_f32()/31.0,0)
+    let y=154+5*step
+    pill4(mut p,x,y,94,27,1045,"Briefcase",l.case_on)
+    pill4(mut p,x+100,y,94,27,1046,"Tie",l.tie_on)
+    pill4(mut p,x,y+35,121,29,1047,"Hair + cloth",a.sway)
+    pill4(mut p,x+127,y+35,67,29,1200,"Face  E",expressive8(a.face))
+    let levels:[str;3]=["Full","Stage","Crowd"]
+    for k in 0u64..3u64 {
+        let level=if w.auto8 {ui.level8} else {level7(a)}
+        pill4(mut p,x+50*k.to_i32(),y+72,47,29,1080+k.to_u32(),levels[k],level==k.to_u32())
+    }
+    pill4(mut p,x+150,y+72,44,29,1083,"Auto",w.auto8)
+
+}
+fn director_panel6(mut p:Pad4,w:World4,ui:Deck4,x:i32) {
+    let d=w.director
+    let count=d.keys.len()
+    let keyed=has_shot6(d,w.frame)
+    wing6(mut p,x,390)
+    label4(mut p,x,98,4,PAPER4,"Director")
+    right4(mut p,x+194,98,7,ROSE6,"$count keys")
+    label4(mut p,x,132,2,DIM4,"Camera + light")
+    field4(mut p,x,147,94,"Yaw",1121,w.yaw,BLUSH6,0)
+    field4(mut p,x+100,147,94,"Pitch",1122,w.pitch,PEACH4,0)
+    field4(mut p,x,181,94,"Zoom",1123,w.zoom,BLUSH6,2)
+    field4(mut p,x+100,181,94,"Light",27,w.light,PEACH4,0)
+    pill4(mut p,x,224,129,30,1050,if keyed {"Update key   K"} else {"Set key   K"},true)
+    pill4(mut p,x+135,224,59,30,1051,"Cut",false)
+    pill4(mut p,x,260,94,27,1055,"Previous",false)
+    pill4(mut p,x+100,260,94,27,1056,"Next",false)
+    label4(mut p,x,321,2,DIM4,"Stage effects")
+    pill4(mut p,x,336,94,28,1052,"Water",d.water)
+    pill4(mut p,x+100,336,94,28,1053,"Particles",d.particles)
+    pill4(mut p,x,371,94,28,119,"Studio HDR",w.hdr)
+    pill4(mut p,x+100,371,94,28,1084,"Live light",w.live8)
+    let shadow=if w.shadow8==0 {"Shadows"} else if w.wire {"Wireframe"} else if ui.accelerated {"GPU shadow"} else if w.shadow8==1 {"CPU fallback"} else {"CPU shadow"}
+    pill4(mut p,x,406,94,29,1085,shadow,w.shadow8!=0)
+    pill4(mut p,x+100,406,94,29,1090,"Lens    >",false)
+}
+fn inspector6(mut p:Pad4,w:World4,ui:Deck4) {
+    let x=p.w-229
+    if ui.mode==2 {material_panel6(mut p,w,ui,x)}
+    if ui.mode==3 && ui.facePanel && w.objects[w.selected].source=="pinstripe" {face_panel8(mut p,w,x)}
+    else if ui.mode==3 {tailor_panel6(mut p,w,ui,x)}
+    if ui.mode==4 && ui.lens {lens_controls7(mut p,w,x,ui.aim)}
+    else if ui.mode==4 {director_panel6(mut p,w,ui,x)}
+}
+
+// Arbitrary sRGB colors remain available behind the last palette button.
+fn mixer6(mut p:Pad4,x:i32,y:i32,c:Coat6) {
+    let rgb=c.rgb
+    let captions:[str;3]=["R","G","B"]
+    for k in 0u64..3u64 {
+        let row=y+k.to_i32()*20
+        let bits=16-k.to_u32()*8
+        let v=(rgb>>bits)&255
+        let mask=255u32<<bits
+        let a=rgb&(0xffffff^mask)
+        label4(mut p,x,row+6,7,DIM4,captions[k])
+        for j in 0i32..127i32 {
+            tile4(mut p,x+18+j,row,1,9,0,a|(((j*255/126).to_u32())<<bits))
+        }
+        let at=x+18+(v*126/255).to_i32()
+        tile4(mut p,at-2,row-2,5,13,2,INK4)
+        tile4(mut p,at-1,row-2,3,13,1,PAPER4)
+        right4(mut p,x+192,row+8,7,PAPER4,"$v")
+        hot4(mut p,x+13,row-5,137,19,1130+k.to_u32())
+    }
+}

@@ -1,0 +1,168 @@
+namespace plasma
+
+// Each line is a job. The same parser is used for the CLI and saved shots.
+// Numeric flags are bounded before any allocation or rendering.
+struct Job {
+    name:str,output:str,mode:str,lens:str="full",
+    opts:RenderOptions=RenderOptions {size:640,spp:8,workers:12},
+    ctl:Controls=Controls {},count:u64=1,fps:u64=24,turn_by:f32=0.0,step:f32=0.0,
+    sweep:f32=0.0,mark:Stamp=Stamp {}
+}
+fn presets() -> Vec<str> {
+    std.text.split_whitespace("pinstripe triangle knot glass raspberry strawberry perfume marine alloy lens nectar ruby smooth front macro velvet coins clear strip crown mist flow water")
+}
+fn atelier_name(n:str) -> bool { n=="perfume" || n=="marine" || n=="alloy" || n=="lens" }
+fn ruby_name(n:str) -> bool { n=="ruby" || n=="smooth" || n=="front" || n=="macro" || n=="velvet" }
+fn coin_name(n:str) -> bool { n=="coins" || n=="strip" || n=="clear" || n=="crown" }
+fn pop_name(n:str) -> bool { n=="raspberry" || n=="strawberry" }
+fn cloud_name(n:str) -> bool { n=="mist" || n=="flow" }
+fn lab_name(n:str) -> bool { cloud_name(n) || n=="water" }
+fn can_mesh(n:str) -> bool { !lab_name(n) && n!="velvet" }
+fn has_light(n:str) -> bool {n!="glass" && n!="pinstripe" && n!="triangle"}
+fn lens_names() -> Vec<str> {std.text.split_whitespace("full bust head weave case grip compare compareHead")}
+fn valid_leaf(s:str) -> bool {
+    if s.len()==0 || s.len()>180 || std.text.starts_with(s,".") || std.text.contains(s,"..") {return false}
+    let bytes=std.bytes.of_str(s)
+    for x in bytes {
+        if !(x>=65 && x<=90 || x>=97 && x<=122 || x>=48 && x<=57 || x==45 || x==46 || x==95) {return false}
+    }
+    true
+}
+fn within(s:str,low:f32,high:f32) -> f32 fails {std.Malformed} {
+    let v=std.num.parse_f32(s)?
+    if !v.is_finite() || v<low || v>high {fail std.Malformed {at:0}}
+    v
+}
+fn whole(s:str,low:u64,high:u64) -> u64 fails {std.Malformed,std.Overflow} {
+    let v=std.num.parse_u64(s)?
+    if v<low || v>high {fail std.Malformed {at:0}}
+    v
+}
+fn read_job(words:[str]) -> Job fails {std.Malformed,std.Overflow} {
+    if words.len()<3 || words.len()>64 {fail std.Malformed {at:0}}
+    let mode=words[0]
+    let n=words[1]
+    let path=words[2]
+    if !presets().contains(n) {fail std.Malformed {at:1}}
+    let movie=mode=="animate"
+    let j=Job {name:"$n",output:"$path",mode:"$mode"}
+    if mode=="points" && lab_name(n) && std.text.ends_with(path,".ply") {
+        if words.len()==5 && words[3]=="--time" {
+            j.ctl.time=within(words[4],0.0,if n=="water" {19.2} else {23.0})?
+        } else if words.len()!=3 {fail std.Malformed {at:3}}
+        return j
+    }
+    if mode=="mesh" || mode=="rig" {
+        if words.len()!=3 {fail std.Malformed {at:3}}
+        if mode=="mesh" && can_mesh(n) && (std.text.ends_with(path,".obj") || std.text.ends_with(path,".glb")) {return j}
+        if mode=="rig" && n=="pinstripe" && std.text.ends_with(path,".glb") {return j}
+        fail std.Malformed {at:2}
+    }
+    if mode!="still" && !movie {fail std.Malformed {at:0}}
+    if !(std.text.ends_with(path,".png") || movie && std.text.ends_with(path,".apng") ||
+            !movie && std.text.ends_with(path,".ppm")) {fail std.Malformed {at:2}}
+    let pin=n=="pinstripe"
+    let sim=lab_name(n)
+    let atelier=atelier_name(n)
+    if atelier {j.ctl.yaw=14.0; j.opts.tolerance=0.12}
+    if n=="glass" {j.ctl.aperture=0.025}
+    if pin {
+        j.opts.tolerance=0.28
+        if !movie {j.ctl.time= -1.0}
+    }
+    if cloud_name(n) {j.opts.spp=1}
+    if movie {
+        j.count=if pin {32} else if n=="water" {20} else {24}
+        j.fps=if pin {25} else {24}
+        if pin || sim {j.step=1.0} else {j.turn_by=360.0}
+    } else if sim {j.ctl.time=if n=="water" {10.0} else {12.0}}
+    let seen:Vec<str> = []
+    let i:u64=3
+    while i<words.len() {
+        let k=words[i]
+        if seen.contains(k) {fail std.Malformed {at:i}}
+        seen.push("$k")
+        i+=1
+        if k=="--macro" && (pop_name(n) || ruby_name(n) || n=="nectar") {j.ctl.macro_view=true; continue}
+        if k=="--marine" && n=="perfume" {j.ctl.marine=true; continue}
+        if i>=words.len() {fail std.Malformed {at:i}}
+        let v=words[i]
+        if k=="--size" {j.opts.size=whole(v,1,if sim {4096} else {8192})?}
+        else if k=="--workers" && !cloud_name(n) {j.opts.workers=whole(v,1,128)?}
+        else if k=="--spp" && !cloud_name(n) {j.opts.spp=whole(v,1,4096)?.to_u32()}
+        else if k=="--seed" && !cloud_name(n) {j.opts.seed=std.num.parse_u32(v)?}
+        else if k=="--adaptive" && !cloud_name(n) {j.opts.tolerance=within(v,0.0,1.0)?}
+        else if k=="--yaw" {j.ctl.yaw=within(v,-18000.0,18000.0)?}
+        else if k=="--label" && (n=="perfume" || n=="marine") {j.mark=stamp_word(v)?}
+        else if k=="--light" && has_light(n) {j.ctl.light=within(v,-18000.0,18000.0)?}
+        else if k=="--pose" && pin {j.ctl.time=within(v,-1.0,100000.0)?}
+        else if k=="--time" && sim {j.ctl.time=within(v,0.0,if n=="water" {19.2} else {23.0})?}
+        else if k=="--lens" && pin && lens_names().contains(v) {j.lens="$v"}
+        else if k=="--scale" && has_light(n) && !atelier {j.ctl.scale=within(v,0.05,16.0)?}
+        else if k=="--rough" && (atelier || ruby_name(n) || pop_name(n) || n=="knot") {j.ctl.rough=within(v,0.01,0.6)?}
+        else if k=="--density" && (n=="perfume" || n=="marine" || coin_name(n) || sim) {
+            j.ctl.density=within(v,if cloud_name(n) {0.001} else {0.0},4.0)?
+        }
+        else if k=="--aperture" && (atelier || n=="glass" || n=="nectar") {j.ctl.aperture=within(v,0.0,0.5)?
+            j.ctl.pinhole=n=="nectar" && j.ctl.aperture==0.0
+        }
+        else if k=="--focus" && n=="nectar" {j.ctl.focus=within(v,-1.2,1.2)?}
+        else if k=="--elevation" && n=="nectar" {j.ctl.elevation=within(v,-82.0,82.0)?}
+        else if k=="--offset" && n=="nectar" {
+            if i+1>=words.len() {fail std.Malformed {at:i}}
+            j.ctl.offset_x=within(v,-1.1,1.1)?
+            j.ctl.offset_y=within(words[i+1],-1.1,1.1)?
+            i+=1
+        }
+        else if k=="--rgb" && !pin && n!="glass" && !coin_name(n) && !atelier {
+            if i+2>=words.len() {fail std.Malformed {at:i}}
+            j.ctl.red=within(v,0.0,8.0)?
+            j.ctl.green=within(words[i+1],0.0,8.0)?
+            j.ctl.blue=within(words[i+2],0.0,8.0)?
+            i+=2
+        }
+        else if k=="--frames" && movie {j.count=whole(v,2,4096)?}
+        else if k=="--fps" && movie {j.fps=whole(v,1,240)?}
+        else if k=="--turn" && movie {j.turn_by=within(v,-18000.0,18000.0)?}
+        else if k=="--sweep" && movie && has_light(n) {j.sweep=within(v,-18000.0,18000.0)?}
+        else if k=="--advance" && movie && (pin || sim) {j.step=within(v,-64.0,64.0)?}
+        else {fail std.Malformed {at:i-1}}
+        i+=1
+    }
+    if movie && sim && !seen.contains("--advance") && (j.count>24 || n=="water" && j.count>20) {
+        let span:f32=if n=="water" {19.2} else {23.0}
+        j.step=(span-j.ctl.time)/(j.count-1).to_f32()
+    }
+    let end=j.ctl.time+(j.count-1).to_f32()*j.step
+    if sim && (end< -0.0001 || end>(if n=="water" {19.2001} else {23.0001})) {fail std.Malformed {at:3}}
+    if movie && pin && j.ctl.time>=0.0 && end<0.0 {fail std.Malformed {at:3}}
+    j
+}
+fn read_recipe(text:str) -> Vec<Job> fails {std.Malformed} {
+    let lines=std.text.split(text,"\n")
+    let jobs:Vec<Job> = []
+    let files:Vec<str> = []
+    let row:u64=0
+    for line in lines {
+        row+=1
+        let s=std.text.trim(line)
+        if s.len()==0 || std.text.starts_with(s,"#") {continue}
+        if s.len()>2048 || jobs.len()>=256 {fail std.Malformed {at:row}}
+        let j=try {read_job(std.text.split_whitespace(s))?}
+            catch {std.Malformed {..} => fail std.Malformed {at:row},std.Overflow {} => fail std.Malformed {at:row}}
+        if !valid_leaf(j.output) || files.contains(j.output) {fail std.Malformed {at:row}}
+        let path=j.output
+        files.push("$path")
+        jobs.push(move j)
+    }
+    if jobs.len()==0 {fail std.Malformed {at:0}}
+    jobs
+}
+fn animate_controls(j:Job,index:u64) -> Controls {
+    let c=j.ctl
+    let phase=index.to_f32()/j.count.to_f32()
+    c.yaw+=phase*j.turn_by
+    c.light+=phase*j.sweep
+    if c.time>=0.0 {c.time+=index.to_f32()*j.step}
+    c
+}

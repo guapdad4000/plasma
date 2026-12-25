@@ -1,0 +1,174 @@
+namespace plasma
+
+test "auto mesh uses projected size with separate entry and exit thresholds" {
+    assert lod_size8(234.0,2)==2 && lod_size8(235.0,2)==1
+    assert lod_size8(186.0,1)==1 && lod_size8(184.0,1)==2
+    assert lod_size8(780.0,1)==0 && lod_size8(779.0,1)==1
+    assert lod_size8(628.0,0)==0 && lod_size8(625.0,0)==1
+    assert lod_size8(92.0,0)==2 && lod_size8(1120.0,2)==0
+}
+
+test "auto mesh round trips authored detail, animation, wardrobe, picking and bind geometry" {
+    provide {std.tasks.PoolTasks} {
+        let app=editor4(cast7(1,2)?,"/preview.p4")?
+        app.world.zoom=0.96
+        let text=document4(app.world)
+        let raw=app.world.objects[0].rest.len()
+        let original=app.world.objects[0].mesh.points[110]
+        let cam=main_cam4(app)
+        begin_lod8(mut app.lod,mut app.world,cam,true)
+        assert app.lod.levels[0]==1 && app.lod.triangles==130390 && app.lod.points==79658
+        assert app.world.objects[0].stage && !app.world.objects[0].crowd
+        draw_world4(mut app,true)
+        std.mem.swap(mut app.pad.pixels,mut app.pixels)
+        let target=for i in 0u64..app.ids.len() {if app.ids[i]==1 {break i}} else {app.ids.len()}
+        assert target<app.ids.len()
+        let x=(target%app.width).to_i32()
+        let y=(target/app.width).to_i32()
+        let part=surface_pick6(app.world.objects[0],cam,x,y)
+        end_lod8(mut app.lod,mut app.world)
+        assert app.world.objects[0].joints.len()==59 && app.world.objects[0].crowd
+        assert app.world.objects[0].mesh.points.len()==raw
+        assert length(sub(app.world.objects[0].mesh.points[110].p,original.p))==0.0
+        assert surface_lod8(app,0,x,y)==part
+        assert document4(app.world)==text
+        let close=cam
+        close.zoom=2.7
+        begin_lod8(mut app.lod,mut app.world,close,true)
+        assert app.lod.levels[0]==0 && app.lod.triangles==613155
+        sample_actor5(mut app.world.objects[0],72)
+        end_lod8(mut app.lod,mut app.world)
+        assert document4(app.world)==text
+        begin_lod8(mut app.lod,mut app.world,cam,true)
+        assert app.lod.levels[0]==1 && app.lod.built==2
+        end_lod8(mut app.lod,mut app.world)
+        assert app.lod.switches==3
+        begin_lod8(mut app.lod,mut app.world,close,false)
+        assert app.lod.triangles==25779 && app.lod.levels[0]==2 && app.lod.pool.len()==0 && app.lod.bank.len()==0
+        assert document4(app.world)==text
+    }
+}
+
+test "auto mesh reuses patches after pigment edits and refreshes after geometry edits" {
+    provide {std.tasks.PoolTasks} {
+        let w=cast7(1,0)?
+        let lod=Lod8 {}
+        let cam=camera4(w,1120,760,true)
+        cam.zoom=0.16
+        begin_lod8(mut lod,mut w,cam,true)
+        assert lod.built==1 && lod.triangles==25779 && w.objects[0].crowd
+        end_lod8(mut lod,mut w)
+        w.objects[0].look.parts[0].rgb=0x00fafe
+        begin_lod8(mut lod,mut w,cam,true)
+        assert lod.built==1 && w.objects[0].look.parts[0].rgb==0x00fafe
+        end_lod8(mut lod,mut w)
+        lod.freeze=true
+        w.objects[0].look.build=1.21
+        begin_lod8(mut lod,mut w,cam,true)
+        assert lod.built==1
+        end_lod8(mut lod,mut w)
+        lod.freeze=false
+        w.objects[0].look.case_on=false
+        w.objects[0].look.cut=2
+        rebuild6(mut w.objects[0])
+        let text=document4(w)
+        let count=w.objects[0].rest.len()
+        begin_lod8(mut lod,mut w,cam,true)
+        assert lod.built==2 && lod.triangles<25779 && lod.points<18165
+        end_lod8(mut lod,mut w)
+        assert document4(w)==text && w.objects[0].rest.len()==count
+    }
+}
+
+test "auto mesh limits concurrent rebuilds and reserves selected actor priority under pressure" {
+    provide {std.tasks.PoolTasks} {
+        let w=cast7(16,2)?
+        w.selected=15
+        for a in mut w.objects {a.position=V {}}
+        let text=document4(w)
+        let lod=Lod8 {}
+        let c=View4 {center:V {z:0.93},width:1120,height:760,zoom:0.8}
+        begin_lod8(mut lod,mut w,c,true)
+        assert lod.pending && lod.built<=4 && lod.levels[15]==1
+        end_lod8(mut lod,mut w)
+        for i in 0u64..8u64 {
+            if !lod.pending {break}
+            begin_lod8(mut lod,mut w,c,true)
+            assert lod.points<=LOD_WORLD8 && lod.resident<=LOD_STORAGE8
+            end_lod8(mut lod,mut w)
+        }
+        assert !lod.pending && lod.built>4
+        c.zoom=2.5
+        begin_lod8(mut lod,mut w,c,true)
+        assert lod.levels[15]==0 && lod.points<=LOD_WORLD8 && lod.resident<=LOD_STORAGE8
+        end_lod8(mut lod,mut w)
+        assert document4(w)==text
+        w.objects[15].visible=false
+        w.selected=4
+        begin_lod8(mut lod,mut w,c,true)
+        assert lod.levels[15]==2 && lod.levels[4]==0
+        end_lod8(mut lod,mut w)
+    }
+}
+
+test "auto mesh matches native stage deformation with custom proportions, expression and cloth" {
+    provide {std.tasks.PoolTasks} {
+        let w=cast7(1,2)?
+        let stage=cast7(1,1)?
+        let lod=Lod8 {}
+        let cam=View4 {center:V {z:0.93},width:1120,height:760,zoom:0.8}
+        w.objects[0].look.head=1.13
+        w.objects[0].look.braids=0.84
+        w.objects[0].look.build=1.12
+        w.objects[0].face=Expression8 {smile:0.9,brow: -0.73,blink:true,alive:true}
+        stage.objects[0].look=copy_look6(w.objects[0].look)
+        stage.objects[0].face=w.objects[0].face
+        rebuild6(mut stage.objects[0])
+        rebuild6(mut w.objects[0])
+        let text=document4(w)
+        for tick in [0u64,108u64,286u64,108u64] {
+            begin_lod8(mut lod,mut w,cam,true)
+            assert lod.levels[0]==1 && lod.built==1
+            sample_actor5(mut w.objects[0],tick)
+            sample_actor5(mut stage.objects[0],tick)
+            let got=w.objects[0].mesh.points
+            let expected=stage.objects[0].mesh.points
+            assert got.len()==expected.len() && w.objects[0].facial.count==got.len()
+            for i in 0u64..got.len() {
+                assert length(sub(got[i].p,expected[i].p))==0.0
+                assert length(sub(got[i].n,expected[i].n))==0.0
+            }
+            end_lod8(mut lod,mut w)
+            assert w.objects[0].facial.count==0 && document4(w)==text
+        }
+    }
+}
+
+test "auto mesh holds prior levels for deferred builds and preserves templates in bind view" {
+    provide {std.tasks.PoolTasks} {
+        let w=cast7(4,0)?
+        for a in mut w.objects {a.position=V {}}
+        let lod=Lod8 {}
+        let c=View4 {center:V {z:0.93},width:1120,height:760,zoom:0.15}
+        begin_lod8(mut lod,mut w,c,true)
+        assert lod.built==4 && !lod.pending
+        end_lod8(mut lod,mut w)
+        c.zoom=0.8
+        begin_lod8(mut lod,mut w,c,true)
+        assert lod.pending && lod.built==6
+        for i in 0u64..4u64 {assert lod.levels[i]!=0}
+        end_lod8(mut lod,mut w)
+        begin_lod8(mut lod,mut w,c,true)
+        assert !lod.pending && lod.built==8
+        end_lod8(mut lod,mut w)
+        lod.freeze=true
+        begin_lod8(mut lod,mut w,c,false)
+        assert !lod.swapped && lod.built==8 && lod.bank.len()==2
+        for i in 0u64..4u64 {assert lod.levels[i]==0}
+        lod.freeze=false
+        begin_lod8(mut lod,mut w,c,true)
+        assert !lod.pending && lod.built==8
+        for i in 0u64..4u64 {assert lod.levels[i]==1}
+        end_lod8(mut lod,mut w)
+    }
+}

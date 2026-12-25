@@ -1,0 +1,137 @@
+namespace plasma
+
+test "lab seeded cloud coordinates match scene.mjs at frame 12" {
+    let mist=lab_cloud(true,85000,12.0)
+    let flow=lab_cloud(false,85000,12.0)
+    assert mist.len()==85000 && flow.len()==85000
+    assert mist[0].x.to_bits()==0xbdfc5a20 && mist[0].y.to_bits()==0x3d2be9c4
+    assert mist[84999].z.to_bits()==0xbe080b13
+    assert flow[0].x.to_bits()==0xbedf4b0e && flow[0].y.to_bits()==0x3d99936b
+    assert flow[84999].z.to_bits()==0x3e7d779d
+}
+
+test "lab shadow map keeps front depth and filters a three by three footprint" {
+    let light=lab_light(V {z:1.0})
+    let front=V {z:1.0}
+    let back=V {}
+    assert lab_light_fraction(light,back)==1.0
+    lab_occlude(mut light,front)
+    lab_occlude(mut light,back)
+    assert lab_light_fraction(light,front)==1.0
+    assert absf(lab_light_fraction(light,back)-8.0/9.0)<0.000001
+    let pixel=LAB_SPAN/LAB_RES.to_f32()
+    for x in -1i32..2i32 {
+        for y in -1i32..2i32 {lab_occlude(mut light,vec(x.to_f32()*pixel,y.to_f32()*pixel,1.0))}
+    }
+    assert lab_light_fraction(light,back)==0.0
+}
+
+test "lab impact matches water.cpp first collision and final step" {
+    let f=lab_impact()?
+    assert f.pos.len()==7918
+    let worst:f32=0.0
+    for i in 0u32..96u32 {
+        let peak=lab_step(mut f,1.0/120.0,3,V {})?
+        worst=hi(worst,peak.after)
+        if i==0 {
+            assert peak.before.to_bits()==0x3d2c5220 && peak.after.to_bits()==0x3bf04e00
+            assert f.pos[0].x.to_bits()==0xbf55c24e && f.vel[0].y.to_bits()==0xbddeba5f
+        }
+        if i==23 {
+            assert f.pos[0].y.to_bits()==0xbe828e26 && f.vel[0].z.to_bits()==0x3e01d4ab
+        }
+        if i==95 {
+            assert peak.before.to_bits()==0x3e04d3c8 && peak.after.to_bits()==0x3c09e100
+            assert f.pos[0].z.to_bits()==0x3e00176e && f.vel[0].x.to_bits()==0x3f17e49f
+        }
+        for p in f.pos {
+            assert (p.x+p.y+p.z).is_finite()
+            assert hi(absf(p.x),hi(absf(p.y),absf(p.z)))<=1.05
+        }
+    }
+    assert worst<0.04
+}
+
+test "lab dense neighborhoods exceed the 40 link cache and match uncached C++" {
+    let pos:Vec<V> = []
+    for i in 0u64..64u64 {
+        pos.push(scale(vec((i%4).to_f32(),(i/4%4).to_f32(),(i/16).to_f32()),0.006))
+    }
+    let f=lab_fluid(move pos,Vec.filled(64,V {}),0.04)?
+    for _ in 0u32..3u32 {let _=lab_step(mut f,0.005,3,V {})?}
+    assert f.pos[0].x.to_bits()==0xbe6c782a
+    assert f.pos[14].y.to_bits()==0x3e9003e5 && f.pos[36].z.to_bits()==0x3dfde2db
+    assert f.vel[63].x.to_bits()==0x4176d1f9
+}
+
+fn lab_invalid_step(mut f:LabFluid,dt:f32,n:u32) -> bool {
+    try {let _=lab_step(mut f,dt,n,V {})?
+        false} catch {std.Malformed {..} => true}
+}
+test "lab fluid validates state, timestep and constraints, supports zero iterations" {
+    let f=lab_fluid([V {}],[V {x:0.5}],0.04)?
+    assert lab_invalid_step(mut f,0.0,3)
+    assert lab_invalid_step(mut f,0.05,13)
+    let info=lab_step(mut f,0.01,0,V {y: -10.0})?
+    assert info.before==info.after
+    assert absf(f.pos[0].x-0.005)<0.00001 && absf(f.pos[0].y+0.001)<0.00001
+    f.pos.items.set(0,V {y:std.f32.NAN})
+    assert lab_invalid_step(mut f,0.01,3)
+}
+
+test "lab water has analytic normals and conservative near and far depth" {
+    let volume=lab_volume([V {}],Controls {})
+    let interval=volume.depth[(LAB_TILE/2)*(LAB_TILE+1)]
+    assert interval.front>=1.0 && interval.back<= -1.0
+    let ray=Ray {o:V {z:1.0},d:V {z: -1.0}}
+    let hit=lab_surface(volume,ray,2.0,false)
+    assert hit.grad.z>0.999 && hit.value>0.0
+    let d=1.0-hit.value
+    assert absf(lab_weight(d*d)-LAB_ISO)<0.003
+    assert lab_surface(volume,Ray {o:V {x:1.1},d:ray.d},2.0,false).value<0.0
+}
+
+test "lab water rewind is exact across worker counts and standalone dispatch" {
+    provide {std.tasks.PoolTasks} {
+        let opt=RenderOptions {size:48,spp:2,workers:1}
+        let first=lab_frame("water",opt,Controls {})?
+        let state=LabWater {}
+        lab_seek(mut state,0.6)?
+        assert state.step==3
+        opt.workers=3
+        let next=lab_water_frame(mut state,opt,Controls {})?
+        assert state.step==0 && first.samples==4608 && first.data.len()==next.data.len()
+        let max_byte:u8=0
+        for i in 13u64..first.data.len() {
+            let b=first.data.view_of()[i]
+            assert b==next.data.view_of()[i]
+            if b>max_byte {max_byte=b}
+        }
+        assert max_byte>225
+        let mist=lab_frame("mist",opt,Controls {density:0.1})?
+        assert mist.samples==2304 && mist.data.len()==first.data.len()
+        let flow=lab_frame("flow",opt,Controls {density:0.0})?
+        assert flow.data.len()==first.data.len()
+        let rejected=try {
+            let _=lab_frame("flow",opt,Controls {density:std.f32.NAN})?
+            false
+        } catch {std.Malformed {..} => true}
+        assert rejected
+    }
+}
+
+test "lab PLY is binary little endian xyz in stable simulation order without camera transforms" {
+    let ply=lab_ply("mist",Controls {time:12.0,yaw:45.0,scale:0.5})?
+    let head=b"ply\nformat binary_little_endian 1.0\nelement vertex 85000\nproperty float x\nproperty float y\nproperty float z\nend_header\n"
+    assert std.bytes.starts_with(ply.view_of(),head)
+    assert ply.len()==head.len()+85000*12
+    assert std.bytes.load_u32_le(ply.view_of(),head.len())==0xbdfc5a20
+    assert std.bytes.load_u32_le(ply.view_of(),ply.len()-4)==0xbe080b13
+    let drops=lab_points("water",Controls {time:0.2})?
+    assert drops.len()==7918 && drops[0].x.to_bits()==0xbf55c24e
+    let rejected=try {
+        let _=lab_points("unknown",Controls {})?
+        false
+    } catch {std.Malformed {..} => true}
+    assert rejected
+}

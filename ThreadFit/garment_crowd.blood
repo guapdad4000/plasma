@@ -1,0 +1,1290 @@
+namespace plasma_threadfit
+
+// =============================================================================
+// ThreadFit Garment Runtime, Draw Sync, Continuous Camera LOD & Parallel Crowd
+// Exact port of Flow.cpp (Part + Garment), Draw.inl (LOD prep & update),
+// threadfit_wardrobe/camera.py + lod.py, and Crowd.cpp via std.tasks.Tasks.
+// =============================================================================
+
+@derive(Copy)
+struct OutsideItem {
+    i: i32 = 0,
+    margin: f32 = 0.0
+}
+
+struct LodSelection {
+    primary: Vec<i32> = [],
+    extras: Vec<i32> = [],
+    contacts: Vec<i32> = []
+}
+
+struct Part {
+    layer: DrfLayer = DrfLayer {},
+    rest_work: LocalSleep = LocalSleep {},
+    guard: Guard = Guard {},
+    metric: GuideMetric = GuideMetric {},
+    budget: Vec<f32> = [],
+    budget_ready: bool = false,
+    envelope: Envelope = Envelope {},
+    outside: Vec<OutsideItem> = [],
+    mean: Vec<V> = [],
+    ribbon_work: Vec<f32> = [],
+    centreline: Vec<V> = [],
+    scratch: Vec<Correction> = [],
+    stretch: StretchRuntime = StretchRuntime {},
+    contacts: ContactSet = ContactSet {},
+    self_pairs: SelfPairs = SelfPairs {},
+    reach: ReachLimits = ReachLimits {},
+    secondary: bool = false,
+    animated: bool = false,
+    have_pose: bool = false,
+    prepared: bool = false,
+    tracking: bool = false,
+    is_support: bool = false,
+    sparse: bool = false,
+    last_was_sparse: bool = false,
+    sparse_level: u64 = 0,
+    sub: i32 = 4,
+    original_sub: i32 = 4,
+    tick: i32 = 0,
+    iterations: i32 = 8,
+    dt: f32 = 0.016666668,
+    detail: f32 = 0.0,
+    lap_guard: f32 = 0.0,
+    wind: V = V {},
+    push: V = V {},
+    stats: [f32; 32] = [0.0; 32],
+    ctrl: Vec<V> = [],
+    new_ctrl: Vec<V> = [],
+    speed: Vec<V> = [],
+    new_speed: Vec<V> = [],
+    acc: Vec<V> = [],
+    new_acc: Vec<V> = [],
+    posed: Vec<V> = [],
+    current: Vec<V> = [],
+    disp: Vec<V> = [],
+    smooth: Vec<V> = [],
+    tmp: Vec<V> = [],
+    last_dense: Vec<V> = [],
+    rough: Vec<V> = [],
+    path: Vec<V> = [],
+    target: Vec<Plane> = [],
+    prev: Vec<Plane> = [],
+    anchor: Vec<Plane> = [],
+    lod0: LodSelection = LodSelection {},
+    lod1: LodSelection = LodSelection {},
+    kernel: System = System {}
+}
+
+fn part_reset(mut p: Part) {
+    local_sleep_wake(mut p.rest_work)
+    p.guard.filled = false
+    p.budget_ready = false
+    let n = p.layer.shape.n.to_u64()
+    let m = p.layer.shape.m.to_u64()
+    let total = m + p.layer.shape.extras.to_u64()
+    for i in 0u64..n {
+        p.kernel.states.items.set(i, ParticleState {})
+        let rv = p.layer.rest[i]
+        p.ctrl.items.set(i, rv); p.new_ctrl.items.set(i, rv)
+        p.speed.items.set(i, v_zero()); p.new_speed.items.set(i, v_zero())
+        p.acc.items.set(i, v_zero()); p.new_acc.items.set(i, v_zero())
+        let pl = p.layer.planes[i]
+        p.prev.items.set(i, pl); p.target.items.set(i, pl); p.anchor.items.set(i, pl)
+    }
+    for i in 0u64..total {
+        let bv = p.layer.bind[i]
+        p.posed.items.set(i, bv); p.current.items.set(i, bv); p.disp.items.set(i, v_zero())
+    }
+    for i in 0u64..m { p.last_dense.items.set(i, p.current[i]) }
+    if p.animated { stretch_cache(mut p.stretch, p.layer.bind) }
+    pressure_clear(mut p.kernel.pressure)
+    p.tick = 0; p.have_pose = false; p.prepared = false; p.animated = false; p.tracking = false
+    p.wind = v_zero(); p.push = v_zero(); p.lap_guard = 0.0
+    for k in 0u64..32u64 { p.stats[k] = 0.0 }
+    p.sparse = false; p.last_was_sparse = false
+}
+
+fn part_init(move layer_in: DrfLayer, sub: i32, passes_req: i32, hz: i32, use_simd: bool) -> Part {
+    let n = layer_in.shape.n.to_u64()
+    let m = layer_in.shape.m.to_u64()
+    let total = m + layer_in.shape.extras.to_u64()
+    let dt = 1.0 / hz.to_f32()
+    let iters = if passes_req > 0 { passes_req } else { layer_in.shape.passes }
+    let sys = system_new(n, dt / sub.to_f32(), layer_in.edges, layer_in.props, layer_in.rim, use_simd)
+    pressure_init(mut sys.pressure, layer_in.ports, layer_in.shape.normal_scale, layer_in.shape.edge_scale)
+
+    let self_pairs = SelfPairs {}
+    if layer_in.has_self {
+        self_pairs_init(mut self_pairs, layer_in.self_cfg, n, layer_in.rest, layer_in.rim, layer_in.props)
+    }
+    let stretch = stretch_init(layer_in.stretch, layer_in.bind)
+
+    let max_slit_rows = 0u64
+    for sl in layer_in.slits {
+        if sl.rows.to_u64() > max_slit_rows { max_slit_rows = sl.rows.to_u64() }
+    }
+    let env = Envelope {}
+    let mean: Vec<V> = []
+    if layer_in.has_band {
+        env_build(mut env, layer_in.bind, layer_in.band)
+        mean = Vec.filled((2 * layer_in.band.rows * layer_in.band.folds).to_u64(), v_zero())
+    }
+    let ribbon_work: Vec<f32> = []
+    let centreline: Vec<V> = []
+    if layer_in.has_ribbons {
+        let nr = if layer_in.ribbons.na > layer_in.ribbons.nb { layer_in.ribbons.na.to_u64() } else { layer_in.ribbons.nb.to_u64() }
+        ribbon_work = Vec.filled(nr * 2, 0.0f32)
+        centreline = Vec.filled(nr, v_zero())
+    }
+
+    let p = Part {
+        layer: move layer_in,
+        envelope: move env,
+        mean: move mean,
+        ribbon_work: move ribbon_work,
+        centreline: move centreline,
+        scratch: Vec.filled(max_slit_rows, Correction {}),
+        stretch: move stretch,
+        self_pairs: move self_pairs,
+        sub, original_sub: sub, iterations: iters, dt,
+        ctrl: Vec.filled(n, v_zero()),
+        new_ctrl: Vec.filled(n, v_zero()),
+        speed: Vec.filled(n, v_zero()),
+        new_speed: Vec.filled(n, v_zero()),
+        acc: Vec.filled(n, v_zero()),
+        new_acc: Vec.filled(n, v_zero()),
+        posed: Vec.filled(total, v_zero()),
+        current: Vec.filled(total, v_zero()),
+        disp: Vec.filled(total, v_zero()),
+        smooth: Vec.filled(n, v_zero()),
+        tmp: Vec.filled(n, v_zero()),
+        last_dense: Vec.filled(m, v_zero()),
+        target: Vec.filled(n, Plane {}),
+        prev: Vec.filled(n, Plane {}),
+        anchor: Vec.filled(n, Plane {}),
+        kernel: move sys
+    }
+    part_reset(mut p)
+    move p
+}
+
+fn part_set_resolution(mut p: Part, next_sub: i32) {
+    if p.sub == next_sub { return }
+    local_sleep_wake(mut p.rest_work)
+    system_rescale_dt(mut p.kernel, p.dt / next_sub.to_f32())
+    p.sub = next_sub
+}
+
+fn part_pose(mut p: Part, base: [V], has_planes: bool, surface: [Plane]) -> bool {
+    let m = p.layer.shape.m.to_u64()
+    let total = m + p.layer.shape.extras.to_u64()
+    if base.len() != total { return false }
+    for v in base { if !v_good(v) { return false } }
+    if p.secondary {
+        if has_planes { return false }
+        p.budget_ready = false
+        for i in 0u64..total { p.posed.items.set(i, base[i]) }
+        return true
+    }
+    let n = p.layer.shape.n.to_u64()
+    if has_planes {
+        if surface.len() != n { return false }
+        for pl in surface { if !v_good(pl.normal) || !f_good(pl.gap) { return false } }
+    }
+    if p.rest_work.delay > 0 {
+        let same = p.animated && !p.last_was_sparse
+        if same {
+            for i in 0u64..total {
+                if !v_eq_bits(p.posed[i], base[i]) { same = false; break }
+            }
+        }
+        if same && has_planes {
+            for i in 0u64..n {
+                if !v_eq_bits(p.anchor[i].normal, surface[i].normal) ||
+                   p.anchor[i].gap.to_bits() != surface[i].gap.to_bits() { same = false; break }
+            }
+        }
+        if same { p.have_pose = true; return true }
+        local_sleep_wake(mut p.rest_work)
+    }
+    if p.last_was_sparse {
+        for i in 0u64..m {
+            let ref_p = if p.animated { p.posed[i] } else { p.layer.bind[i] }
+            p.current.items.set(i, v_add(ref_p, sample_gather(p.smooth, p.layer.skin[i])))
+        }
+        p.last_was_sparse = false
+    }
+    for i in 0u64..total { p.posed.items.set(i, base[i]) }
+    for i in 0u64..n {
+        let j = p.layer.driver[i].to_u64()
+        p.new_ctrl.items.set(i, v_add(p.layer.rest[i], v_sub(base[j], p.layer.bind[j])))
+        if has_planes { p.anchor.items.set(i, surface[i]) }
+    }
+    if !p.kernel.has_cut { stretch_cache(mut p.stretch, p.posed) }
+    p.have_pose = true
+    p.animated = true
+    true
+}
+
+priv fn part_limit_compression(mut p: Part) {
+    for sp in p.layer.spans {
+        let rows = sp.rows.to_u64(); let cols = sp.cols.to_u64()
+        for row in 0u64..rows {
+            let base_off = row * cols
+            let j = cols - 1
+            while j > 0 {
+                j -= 1
+                let i_id = sp.ids[base_off + j].to_u64()
+                let b_id = sp.ids[base_off + j + 1].to_u64()
+                let hi_j = if j + 4 < cols { j + 4 } else { cols - 1 }
+                let lo_j = if j >= 3 { j - 3 } else { 0u64 }
+                let p_hi = if p.animated { p.posed[sp.ids[base_off + hi_j].to_u64()] } else { p.layer.bind[sp.ids[base_off + hi_j].to_u64()] }
+                let p_lo = if p.animated { p.posed[sp.ids[base_off + lo_j].to_u64()] } else { p.layer.bind[sp.ids[base_off + lo_j].to_u64()] }
+                let t = v3(p_hi.x - p_lo.x, p_hi.y - p_lo.y, 0.0)
+                let pb = if p.animated { p.posed[b_id] } else { p.layer.bind[b_id] }
+                let pi = if p.animated { p.posed[i_id] } else { p.layer.bind[i_id] }
+                let diff = v_sub(v_sub(p.current[b_id], p.current[i_id]), v_mul(v_sub(pb, pi), sp.min_span))
+                let q = v_dot(diff, t)
+                if q < 0.0 {
+                    p.current.items.set(i_id, v_add(p.current[i_id], v_mul(t, q / hi(1.0e-10, v_dot(t, t)))))
+                }
+            }
+        }
+    }
+}
+
+priv fn part_reconstruct(
+    mut p: Part,
+    has_parent: bool, parent_disp: [V], parent_has_band: bool, parent_env: Envelope,
+    has_coat: bool, coat_current: [V],
+    from: [Capsule], to: [Capsule], check: bool
+) {
+    let n = p.layer.shape.n.to_u64()
+    let m = p.layer.shape.m.to_u64()
+    let extras = p.layer.shape.extras.to_u64()
+    for i in 0u64..n { p.smooth.items.set(i, p.kernel.states[i].delta) }
+    for z in p.layer.areas {
+        let u = z.gauss_u; let v = z.gauss_v
+        for i in z.start.to_u64()..z.end.to_u64() {
+            let b = p.layer.rim[i]
+            p.tmp.items.set(i, v_add(v_mul(p.smooth[i], 1.0 - 2.0 * u), v_mul(v_add(p.smooth[b.l.to_u64()], p.smooth[b.r.to_u64()]), u)))
+        }
+        for i in z.start.to_u64()..z.end.to_u64() {
+            let b = p.layer.rim[i]
+            let val = if p.layer.props[i].invm > 0.0 {
+                v_add(v_mul(p.tmp[i], 1.0 - 2.0 * v), v_mul(v_add(p.tmp[b.u.to_u64()], p.tmp[b.d.to_u64()]), v))
+            } else { v_zero() }
+            p.smooth.items.set(i, val)
+        }
+    }
+
+    if p.sparse {
+        let sel = if p.sparse_level == 1 { p.lod1 } else { p.lod0 }
+        for idx_i in sel.primary {
+            let i = idx_i.to_u64()
+            let d = sample_gather(p.smooth, p.layer.skin[i])
+            if p.layer.has_range && check { d = v_cap(d, p.layer.range[i]) }
+            let ref_i = if p.animated { p.posed[i] } else { p.layer.bind[i] }
+            p.current.items.set(i, v_add(ref_i, d))
+        }
+        if check {
+            for j_i in sel.contacts {
+                let c = p.layer.walls[j_i.to_u64()]
+                let i = c.vertex.to_u64()
+                if p.layer.has_range && c.support >= 0 && parent_has_band { continue }
+                let ref_i = if p.animated { p.posed[i] } else { p.layer.bind[i] }
+                let rel = v_sub(p.current[i], ref_i)
+                if c.support >= 0 && has_parent { rel = v_sub(rel, parent_disp[c.support.to_u64()]) }
+                let gap = v_dot(rel, c.n) + c.gap
+                if gap < 0.0 {
+                    p.current.items.set(i, v_sub(p.current[i], v_mul(c.n, gap)))
+                    p.stats[6] = p.stats[6] + 1.0
+                    p.stats[7] = hi(p.stats[7], -gap)
+                }
+            }
+        }
+        for idx_i in sel.primary {
+            let i = idx_i.to_u64()
+            let ref_i = if p.animated { p.posed[i] } else { p.layer.bind[i] }
+            p.disp.items.set(i, v_sub(p.current[i], ref_i))
+        }
+        for ex_i in sel.extras {
+            let i = ex_i.to_u64()
+            let d = sample_gather(p.disp, p.layer.extra[i])
+            let ref_i = if p.animated { p.posed[m + i] } else { p.layer.bind[m + i] }
+            p.disp.items.set(m + i, d)
+            p.current.items.set(m + i, v_add(ref_i, d))
+        }
+        return
+    }
+
+    // Full dense bind transfer
+    for i in 0u64..m {
+        let ref_i = if p.animated { p.posed[i] } else { p.layer.bind[i] }
+        let d = sample_gather(p.smooth, p.layer.skin[i])
+        if p.layer.has_range && check { d = v_cap(d, p.layer.range[i]) }
+        p.current.items.set(i, v_add(ref_i, d))
+    }
+
+    let count = to.len()
+    if check {
+        for c in p.layer.walls {
+            let i = c.vertex.to_u64()
+            if p.layer.has_range && c.support >= 0 && parent_has_band { continue }
+            let ref_i = if p.animated { p.posed[i] } else { p.layer.bind[i] }
+            let rel = v_sub(p.current[i], ref_i)
+            if c.support >= 0 && has_parent { rel = v_sub(rel, parent_disp[c.support.to_u64()]) }
+            let g = v_dot(rel, c.n) + c.gap
+            if g < 0.0 {
+                p.current.items.set(i, v_sub(p.current[i], v_mul(c.n, g)))
+                p.stats[6] = p.stats[6] + 1.0
+                p.stats[7] = hi(p.stats[7], -g)
+            }
+        }
+        if count > 0 {
+            let hits = p.stats[8]
+            for k in 0u64..count {
+                if p.reach.passes > 0 {
+                    if p.animated {
+                        reach_sweep(mut p.current[0..m], p.last_dense, p.disp, p.posed, p.path, n, p.sub.to_u64(), p.layer.skin, from[k], to[k], p.layer.shape.clearance, mut hits)
+                    } else {
+                        reach_sweep(mut p.current[0..m], p.last_dense, p.disp, p.layer.bind, p.path, n, p.sub.to_u64(), p.layer.skin, from[k], to[k], p.layer.shape.clearance, mut hits)
+                    }
+                } else {
+                    dense_sweep(mut p.current[0..m], p.last_dense, from[k], to[k], p.layer.shape.clearance, mut hits)
+                }
+            }
+            p.stats[8] = hits
+        }
+    }
+
+    let surface_blend = if p.is_support { clamp((p.detail - 1.15) * 2.0, 0.0, 1.0) } else { p.detail }
+    if surface_blend < 1.0 {
+        if surface_blend > 0.0 {
+            if p.rough.len() != m { p.rough = Vec.filled(m, v_zero()) }
+            for i in 0u64..m { p.rough.items.set(i, p.current[i]) }
+        }
+        for t in p.layer.fades {
+            let off = t.offset.to_u64(); let cols = t.cols.to_u64(); let nt = (t.cols * t.rows).to_u64()
+            for j in 0u64..nt {
+                let ref_j = if p.animated { p.posed[off + j] } else { p.layer.bind[off + j] }
+                p.disp.items.set(off + j, v_sub(p.current[off + j], ref_j))
+            }
+            for _ in 0i32..t.passes {
+                let j = 0u64
+                while j < nt {
+                    for r in 0u64..cols {
+                        let idx = j + r
+                        let ia = if r > 0 { idx - 1 } else { j + cols - 1 }
+                        let ib = if r + 1 < cols { idx + 1 } else { j }
+                        p.current.items.set(off + idx, v_add(v_mul(p.disp[off + idx], 0.6), v_mul(v_add(p.disp[off + ia], p.disp[off + ib]), 0.2)))
+                    }
+                    j += cols
+                }
+                for j2 in 0u64..nt {
+                    let l = if j2 < cols { j2 } else { j2 - cols }
+                    let h = if j2 + cols < nt { j2 + cols } else { j2 }
+                    p.disp.items.set(off + j2, v_add(v_mul(p.current[off + j2], 0.46), v_mul(v_add(p.current[off + l], p.current[off + h]), 0.27)))
+                }
+            }
+            for j in 0u64..nt {
+                let ref_j = if p.animated { p.posed[off + j] } else { p.layer.bind[off + j] }
+                let w = if p.layer.has_range && check { v_cap(p.disp[off + j], p.layer.range[off + j]) } else { p.disp[off + j] }
+                p.current.items.set(off + j, v_add(ref_j, w))
+            }
+        }
+        if p.layer.has_band {
+            if p.animated { band_carry(p.layer.band, mut p.current, p.posed, mut p.mean, p.layer.carriers, p.layer.walls, check) }
+            else { band_carry(p.layer.band, mut p.current, p.layer.bind, mut p.mean, p.layer.carriers, p.layer.walls, check) }
+        }
+        if check { part_limit_compression(mut p) }
+        if check && p.layer.has_ribbons {
+            if p.animated {
+                ribbon_solve(p.layer.ribbons, mut p.current, p.posed, mut p.ribbon_work, has_coat, coat_current, p.layer.corridor_lips)
+                ribbon_regularize(p.layer.ribbons, mut p.current, p.posed, mut p.centreline)
+            } else {
+                ribbon_solve(p.layer.ribbons, mut p.current, p.layer.bind, mut p.ribbon_work, has_coat, coat_current, p.layer.corridor_lips)
+                ribbon_regularize(p.layer.ribbons, mut p.current, p.layer.bind, mut p.centreline)
+            }
+        }
+        if p.layer.has_band { env_build(mut p.envelope, p.current, p.layer.band) }
+        if check {
+            for sl in p.layer.slits {
+                if p.animated {
+                    share_lap(mut p.current, p.posed, sl, mut p.scratch)
+                    friction_lap(mut p.current, p.posed, sl)
+                } else {
+                    share_lap(mut p.current, p.layer.bind, sl, mut p.scratch)
+                    friction_lap(mut p.current, p.layer.bind, sl)
+                }
+            }
+        }
+        if check && p.outside.len() > 0 && parent_has_band {
+            for q in p.outside {
+                let i = q.i.to_u64()
+                let (g, nv) = env_separation(parent_env, p.current[i], q.margin)
+                let depth = q.margin - g
+                if depth > 0.0 {
+                    p.current.items.set(i, v_add(p.current[i], v_mul(nv, depth + 0.00001)))
+                    p.stats[9] = p.stats[9] + 1.0
+                    p.stats[10] = hi(p.stats[10], depth)
+                }
+            }
+        }
+        if check && p.stats[9] > 0.0 { part_limit_compression(mut p) }
+        let use_guide = count > 0 && p.reach.passes > 0
+        let sflags = StretchFlags { has_guide: use_guide, has_range: p.layer.has_range }
+        if check && (p.stretch.sweeps == 0 || p.layer.slits.len() == 0) {
+            if p.animated {
+                stretch_limit(mut p.stretch, mut p.current, sflags, p.posed, p.layer.skin, p.layer.props, p.layer.range, to, p.layer.shape.clearance)
+            } else {
+                stretch_limit(mut p.stretch, mut p.current, sflags, p.layer.bind, p.layer.skin, p.layer.props, p.layer.range, to, p.layer.shape.clearance)
+            }
+        }
+        for sl in p.layer.slits {
+            if check && p.lap_guard > 0.0 {
+                if p.animated { order_lap(mut p.current, p.posed, sl, p.lap_guard) }
+                else { order_lap(mut p.current, p.layer.bind, sl, p.lap_guard) }
+            }
+            for _ in 0u64..3u64 {
+                if !overlap_project(mut p.current, sl, mut p.scratch, 1.0) { break }
+            }
+            if check {
+                if p.animated { lift_lap(mut p.current, p.posed, sl, mut p.scratch) }
+                else { lift_lap(mut p.current, p.layer.bind, sl, mut p.scratch) }
+            }
+        }
+        if check && p.stretch.sweeps > 0 && p.layer.slits.len() > 0 {
+            if p.animated {
+                stretch_limit(mut p.stretch, mut p.current, sflags, p.posed, p.layer.skin, p.layer.props, p.layer.range, to, p.layer.shape.clearance)
+            } else {
+                stretch_limit(mut p.stretch, mut p.current, sflags, p.layer.bind, p.layer.skin, p.layer.props, p.layer.range, to, p.layer.shape.clearance)
+            }
+        }
+        if surface_blend > 0.0 {
+            for i in 0u64..m { p.current.items.set(i, v_mix(p.current[i], p.rough[i], surface_blend)) }
+        }
+    }
+
+    if count > 0 && check && p.reach.passes > 0 {
+        if p.animated {
+            reach_display(mut p.current[0..m], p.posed, p.layer.skin, p.layer.props, p.layer.has_range, p.layer.range, to, p.layer.shape.clearance, mut p.stats)
+        } else {
+            reach_display(mut p.current[0..m], p.layer.bind, p.layer.skin, p.layer.props, p.layer.has_range, p.layer.range, to, p.layer.shape.clearance, mut p.stats)
+        }
+    }
+    if count > 0 {
+        if p.rest_work.delay > 0 {
+            let changed_d = for i in 0u64..m {
+                if !v_eq_bits(p.last_dense[i], p.current[i]) { break true }
+            } else { false }
+            if changed_d { local_sleep_wake(mut p.rest_work) }
+        }
+        for i in 0u64..m { p.last_dense.items.set(i, p.current[i]) }
+    }
+    for i in 0u64..m {
+        let ref_i = if p.animated { p.posed[i] } else { p.layer.bind[i] }
+        p.disp.items.set(i, v_sub(p.current[i], ref_i))
+    }
+    for i in 0u64..extras {
+        let d = sample_gather(p.disp, p.layer.extra[i])
+        let ref_i = if p.animated { p.posed[m + i] } else { p.layer.bind[m + i] }
+        p.disp.items.set(m + i, d)
+        p.current.items.set(m + i, v_add(ref_i, d))
+    }
+}
+
+priv fn part_solve(
+    mut p: Part,
+    has_parent: bool, parent_disp: [V], parent_has_band: bool, parent_env: Envelope,
+    has_coat: bool, coat_current: [V],
+    air: V, ext: V, enable: f32, vent: f32, drag: f32,
+    from: [Capsule], to: [Capsule], check: bool,
+    motion: FrameLoad, has_field: bool, fields: [WindStep]
+) {
+    for k in 0u64..32u64 { p.stats[k] = 0.0 }
+    let n = p.layer.shape.n.to_u64()
+    let m = p.layer.shape.m.to_u64()
+    let count = if check { to.len() } else { 0u64 }
+    if !p.prepared {
+        p.wind = air; p.push = ext
+        if p.have_pose {
+            for i in 0u64..n { p.ctrl.items.set(i, p.new_ctrl[i]) }
+            for i in 0u64..m { p.last_dense.items.set(i, p.posed[i]) }
+        }
+    }
+    if count > 0 && !p.tracking && p.prepared {
+        if p.last_was_sparse {
+            for i in 0u64..m {
+                let ref_i = if p.animated { p.posed[i] } else { p.layer.bind[i] }
+                p.current.items.set(i, v_add(ref_i, sample_gather(p.smooth, p.layer.skin[i])))
+            }
+        }
+        for i in 0u64..m { p.last_dense.items.set(i, p.current[i]) }
+    }
+    p.tracking = count > 0
+    let moved = false
+    if p.have_pose {
+        for i in 0u64..n { if !v_eq_bits(p.ctrl[i], p.new_ctrl[i]) { moved = true; break } }
+    }
+    if p.animated {
+        let inv_dt = 1.0 / p.dt
+        for i in 0u64..n {
+            let vel = v_cap(v_mul(v_sub(p.new_ctrl[i], p.ctrl[i]), inv_dt), 14.0)
+            p.new_speed.items.set(i, vel)
+            p.new_acc.items.set(i, v_cap(v_mul(v_sub(vel, p.speed[i]), inv_dt), 95.0))
+        }
+    }
+    p.kernel.standing = !moved
+    p.kernel.unposed = !p.animated
+    p.kernel.pressure.enable = enable
+    p.kernel.pressure.vent_scale = vent
+    p.kernel.drag = drag
+    let passes = p.iterations
+    if p.detail > 1.10 {
+        let min_p = if p.iterations < 4 { p.iterations } else { 4 }
+        let scaled = (p.iterations.to_f32() * (1.0 - 0.47 * (p.detail - 1.1)) + 0.5).to_i32()
+        passes = if scaled > min_p { scaled } else { min_p }
+    }
+    for i in 0u64..n {
+        let q = p.anchor[i]
+        let a = p.layer.supports[i]
+        if a.i >= 0 && has_parent {
+            let supp = parent_disp[a.i.to_u64()]
+            q.gap = clamp(q.gap - v_dot(q.normal, supp) * a.w, -0.92 * p.layer.props[i].radius, 0.30)
+        }
+        if !check { q.gap = 10.0 }
+        p.target.items.set(i, q)
+        if !p.prepared { p.prev.items.set(i, q) }
+    }
+    let sub_u = p.sub.to_u64()
+    if count > 0 && p.reach.passes > 0 && p.path.len() < n * (sub_u - 1) {
+        p.path = Vec.filled(n * sub_u, v_zero())
+    }
+
+    let obstacles = count > 0 || p.self_pairs.enabled
+    for j in 0u64..sub_u {
+        let u = (j + 1).to_f32() / sub_u.to_f32()
+        let t0 = j.to_f32() / sub_u.to_f32()
+        let f_step = if has_field { fields[j] } else { WindStep {} }
+        system_predict(
+            mut p.kernel, p.ctrl, p.new_ctrl, p.speed, p.new_speed, p.acc, p.new_acc,
+            p.prev, p.target, v_mix(p.wind, air, u), v_mix(p.push, ext, u),
+            u, p.tick, p.layer.shape.max_acc, motion, has_field, f_step
+        )
+        let sweep_k = 0i32
+        if obstacles {
+            if p.self_pairs.enabled {
+                self_pairs_build(mut p.self_pairs, p.kernel.x, p.kernel.base, p.kernel.states, p.layer.rim, p.layer.props, mut p.stats)
+                if !p.animated { self_pairs_strain(p.self_pairs, mut p.kernel.x, false) }
+                sweep_k += 1
+                self_pairs_solve(p.self_pairs, mut p.kernel.x, p.layer.props, mut p.stats)
+            }
+            if count > 0 {
+                contact_set_prepare(mut p.contacts, p.kernel.x, p.layer.props, from, to, u, p.layer.shape.clearance)
+                contact_set_apply(p.contacts, mut p.kernel.x, p.kernel.base, p.kernel.base_v, p.kernel.states, p.layer.props, p.kernel.h, from, to, t0)
+            }
+        }
+        for pass_i in 0i32..passes {
+            let fwd = ((p.tick + pass_i) & 1) != 0
+            system_solve_pass(mut p.kernel, fwd)
+            if obstacles {
+                if p.self_pairs.enabled {
+                    if !p.animated && (sweep_k == 0 || sweep_k == passes || sweep_k == passes - 1 || sweep_k == passes / 2) {
+                        self_pairs_strain(p.self_pairs, mut p.kernel.x, (sweep_k & 1) != 0)
+                    }
+                    sweep_k += 1
+                    self_pairs_solve(p.self_pairs, mut p.kernel.x, p.layer.props, mut p.stats)
+                }
+                if count > 0 {
+                    contact_set_apply(p.contacts, mut p.kernel.x, p.kernel.base, p.kernel.base_v, p.kernel.states, p.layer.props, p.kernel.h, from, to, t0)
+                }
+            }
+        }
+        system_commit(mut p.kernel)
+        p.tick = if (p.tick & 1) != 0 { 2 } else { 1 }
+        if count > 0 {
+            let inv_h = 1.0 / p.kernel.h
+            for k in 0u64..count {
+                let ca = cap_lerp(from[k], to[k], t0)
+                let cb = cap_lerp(from[k], to[k], u)
+                let box = sweep_bounds_new(ca, cb, p.layer.shape.clearance)
+                for i in 0u64..n {
+                    if p.layer.props[i].invm <= 0.0 { continue }
+                    let st = p.kernel.states[i]
+                    let x = v_add(p.kernel.base[i], st.delta)
+                    let last = v_sub(v_add(p.kernel.base[i], st.prev), v_mul(p.kernel.base_v[i], p.kernel.h))
+                    if sweep_possible(box, x, last) && collide_swept(mut x, last, ca, cb, p.layer.shape.clearance, p.layer.props[i].mu) {
+                        st.delta = v_sub(x, p.kernel.base[i])
+                        st.v = v_cap(v_mul(v_sub(st.delta, st.prev), inv_h), 7.0)
+                        p.kernel.states.items.set(i, st)
+                        p.stats[4] = p.stats[4] + 1.0
+                    }
+                }
+            }
+            p.stats[19] = hi(p.stats[19], p.contacts.used.to_f32())
+            p.stats[20] = p.sub.to_f32()
+            if p.reach.passes > 0 && (p.contacts.used > 0 || p.stats[4] > 0.0) {
+                reach_solve(mut p.reach, mut p.kernel, from, to, u, 1.0 / sub_u.to_f32(), p.layer.shape.clearance, mut p.stats)
+            }
+            if p.reach.passes > 0 && j + 1 < sub_u {
+                for i in 0u64..n { p.path.items.set(n * j + i, p.kernel.states[i].delta) }
+            }
+        }
+    }
+
+    if p.animated {
+        for i in 0u64..n {
+            p.ctrl.items.set(i, p.new_ctrl[i])
+            p.speed.items.set(i, p.new_speed[i])
+            p.acc.items.set(i, p.new_acc[i])
+        }
+    }
+    for i in 0u64..n { p.prev.items.set(i, p.target[i]) }
+    p.wind = air; p.push = ext
+    p.have_pose = false; p.prepared = true
+    p.stats[0] = p.kernel.pressure.avg0
+    p.stats[1] = p.kernel.pressure.avg1
+    p.stats[2] = p.kernel.pressure.max_pressure
+    p.stats[3] = p.kernel.pressure.flux
+    p.stats[5] = p.kernel.pressure.aperture
+    let fastest = 0.0f32
+    for st in p.kernel.states { fastest = hi(fastest, v_dot(st.v, st.v)) }
+    p.stats[11] = sqrtf(fastest)
+    p.lap_guard = if has_field && fields[0].spatial { 1.0 } else { hi(0.0, p.lap_guard - 5.0 * p.dt) }
+
+    part_reconstruct(mut p, has_parent, parent_disp, parent_has_band, parent_env, has_coat, coat_current, from, to, check)
+    p.last_was_sparse = p.sparse
+}
+
+priv fn part_compose_reference(
+    mut p: Part, contact: bool, body: GuideClearance, has_parent_env: bool, parent_env: Envelope
+) {
+    let n = p.layer.shape.m.to_u64()
+    if contact && body.active {
+        guide_clearance_project(body, p.posed[0..n], mut p.disp[0..n], mut p.current[0..n], mut p.metric)
+    } else if contact && p.budget_ready {
+        for i in 0u64..n {
+            let d = p.disp[i]
+            if v_dot(d, d) > 1.0e-12 { d = v_cap(d, p.budget[i]); p.disp.items.set(i, d) }
+            p.current.items.set(i, v_add(p.posed[i], d))
+        }
+        if p.metric.ready { guide_metric_relax(mut p.metric, p.posed[0..n], mut p.disp[0..n], mut p.current[0..n]) }
+    } else {
+        for i in 0u64..n { p.current.items.set(i, v_add(p.posed[i], p.disp[i])) }
+    }
+    if contact && p.guard.filled {
+        for i in 0u64..n {
+            let xi = p.current[i]; let di = p.disp[i]
+            if xi.z < p.guard.cage.bottom - 0.006 || xi.z > p.guard.top + 0.009 || v_dot(di, di) < 1.0e-7 { continue }
+            let (rest_d, _) = env_separation(p.guard.cage, p.posed[i], 0.006)
+            guard_separate(p.guard.cage, p.posed[i], mut xi, mut di, lo(rest_d, 0.006))
+            p.current.items.set(i, xi); p.disp.items.set(i, di)
+        }
+    }
+    if contact && p.outside.len() > 0 && has_parent_env {
+        for q in p.outside {
+            let i = q.i.to_u64()
+            let xi = p.current[i]; let di = p.disp[i]
+            guard_separate(parent_env, p.posed[i], mut xi, mut di, lo(q.margin, 0.005))
+            p.current.items.set(i, xi); p.disp.items.set(i, di)
+        }
+    }
+    if p.layer.has_band { env_build(mut p.envelope, p.current, p.layer.band) }
+    for i in 0u64..p.layer.shape.extras.to_u64() {
+        let d = sample_gather(p.disp, p.layer.extra[i])
+        p.disp.items.set(n + i, d)
+        p.current.items.set(n + i, v_add(p.posed[n + i], d))
+    }
+}
+
+// =============================================================================
+// Garment Handle (Complete Flow.cpp Garment API)
+// =============================================================================
+
+struct Garment {
+    parts: Vec<Part> = [],
+    hz: i32 = 60,
+    ticks: u64 = 0,
+    compact: i32 = 0,
+    maps_ready: bool = false,
+    secondary: bool = false,
+    motion_air: i32 = 3,
+    reference_speed: f32 = 0.0,
+    root_velocity: V = V {},
+    flows: WindHistory = WindHistory {},
+    frame: FrameMotion = FrameMotion {},
+    load: FrameLoad = FrameLoad {},
+    body: GuideClearance = GuideClearance {},
+    prev_caps: Vec<Capsule> = [],
+    prev_rot_valid: bool = false,
+    prev_rot: Mat3 = Mat3 {},
+    input_q: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+}
+
+fn garment_open(move profile: DrfProfile, sub: i32, passes: i32, hz: i32, use_simd: bool) -> Garment fails { std.Malformed } {
+    if profile.layers.len() < 1 || profile.layers.len() > 16 || sub < 1 || sub > 16 || passes < 0 || passes > 64 || hz < 24 || hz > 480 {
+        fail std.Malformed { at: 0 }
+    }
+    let parts: Vec<Part> = Vec.with_capacity(profile.layers.len())
+    for layer in profile.layers {
+        let p = part_init(layer.clone(), sub, passes, hz, use_simd)
+        parts.push(move p)
+    }
+    // Wire is_support flags & folded-parent outside envelope margins
+    for i in 0u64..parts.len() {
+        let inner = parts[i].layer.shape.inner
+        if inner >= 0 {
+            let iu = inner.to_u64()
+            let any_sup = for sp in parts[i].layer.supports {
+                if sp.i >= 0 && sp.w != 0.0 { break true }
+            } else { false }
+            if any_sup { parts.items[iu].is_support = true }
+            if parts[iu].layer.has_band {
+                let p_env = parts[iu].envelope
+                let cap_m = if parts[i].layer.has_ribbons { 0.0055 } else { 0.0085 }
+                let out_list: Vec<OutsideItem> = []
+                for wl in parts[i].layer.walls {
+                    if wl.support < 0 { continue }
+                    let v_id = wl.vertex.to_u64()
+                    let (g, _) = env_separation(p_env, parts[i].layer.bind[v_id], 1.0e9)
+                    out_list.push(OutsideItem { i: wl.vertex, margin: lo(g, cap_m) })
+                }
+                parts.items[i].outside = move out_list
+            }
+        }
+    }
+    Garment {
+        parts: move parts,
+        hz,
+        flows: WindHistory { nsub: sub }
+    }
+}
+
+fn garment_use_wind(mut g: Garment, model: str) {
+    let wp = wind_preset(model)
+    for i in 0u64..g.parts.len() { g.parts.items[i].kernel.incidence = wp.incidence }
+    g.input_q[8] = wp.gain
+}
+
+fn garment_lock_cut(mut g: Garment, layer_idx: u64, enabled: bool) -> i32 {
+    if layer_idx >= g.parts.len() || g.parts[layer_idx].prepared { return -1 }
+    if enabled {
+        let rest_copy: Vec<V> = Vec.with_capacity(g.parts[layer_idx].layer.rest.len())
+        for rv in g.parts[layer_idx].layer.rest { rest_copy.push(rv) }
+        g.parts.items[layer_idx].kernel.cut = move rest_copy
+        g.parts.items[layer_idx].kernel.has_cut = true
+        stretch_cache(mut g.parts[layer_idx].stretch, g.parts[layer_idx].layer.bind)
+    } else {
+        g.parts.items[layer_idx].kernel.has_cut = false
+        g.parts.items[layer_idx].kernel.cut.clear()
+        stretch_cache(mut g.parts[layer_idx].stretch, g.parts[layer_idx].posed)
+    }
+    0
+}
+
+fn garment_inertia(mut g: Garment, linear: f32, angular: f32) -> i32 {
+    if !(linear >= 0.0 && linear <= 1.0 && angular >= 0.0 && angular <= 1.0) { return -1 }
+    g.frame.linear_gain = linear
+    g.frame.angular_gain = angular
+    0
+}
+
+fn garment_motion_air(mut g: Garment, mask: i32) -> i32 {
+    if mask < 0 || mask > 3 { return -1 }
+    g.motion_air = mask
+    0
+}
+
+fn garment_discontinuity(mut g: Garment) {
+    frame_motion_clear(mut g.frame)
+    g.root_velocity = v_zero()
+    g.flows.valid = false
+    g.prev_rot_valid = false
+    for p in mut g.parts { local_sleep_wake(mut p.rest_work) }
+}
+
+fn garment_reset(mut g: Garment) {
+    g.root_velocity = v_zero()
+    frame_motion_clear(mut g.frame)
+    g.flows.valid = false
+    g.body.active = false
+    g.prev_caps.clear()
+    g.prev_rot_valid = false
+    g.ticks = 0
+    for p in mut g.parts { part_reset(mut p) }
+}
+
+fn garment_local_sleep(mut g: Garment, steps: i32) -> i32 {
+    if steps < 0 || steps == 1 || steps > 36000 { return -1 }
+    for p in mut g.parts {
+        let sn = p.kernel.states.len()
+        local_sleep_configure(mut p.rest_work, steps, sn)
+    }
+    0
+}
+
+fn garment_sleeping(g: Garment, layer_idx: u64) -> bool {
+    if layer_idx >= g.parts.len() { return false }
+    g.parts[layer_idx].rest_work.skipped
+}
+
+fn garment_detail(mut g: Garment, level: f32) -> i32 {
+    if !(level >= 0.0 && level <= 2.0) { return -1 }
+    for i in 0u64..g.parts.len() { g.parts.items[i].detail = level }
+    0
+}
+
+fn garment_compact(mut g: Garment, mode: i32) -> i32 {
+    if mode < 0 || mode > 2 || (mode > 0 && !g.maps_ready) { return -1 }
+    g.compact = mode
+    0
+}
+
+fn garment_reference_mode(mut g: Garment, on: bool) -> i32 {
+    for p in g.parts { if p.prepared || p.animated { return -2 } }
+    g.secondary = on
+    for i in 0u64..g.parts.len() {
+        g.parts.items[i].secondary = on
+        g.parts.items[i].budget_ready = false
+    }
+    g.body.active = false
+    0
+}
+
+fn garment_reference_body(mut g: Garment, pts: [V]) -> i32 {
+    if !g.secondary { return -1 }
+    guide_clearance_update(mut g.body, pts)
+}
+
+fn garment_reference_topology(mut g: Garment, mesh: DrawMesh) -> i32 {
+    for patch in mesh.patches {
+        if patch.part < 0 { continue }
+        let pu = patch.part.to_u64()
+        if pu >= g.parts.len() { return -2 }
+        let expected = g.parts[pu].layer.shape.m + g.parts[pu].layer.shape.extras
+        if expected != patch.n { return -2 }
+        guide_metric_init(mut g.parts[pu].metric, patch.smooth_tri, g.parts[pu].layer.shape.m.to_u64())
+    }
+    0
+}
+
+fn garment_surface_policy(mut g: Garment, layer_idx: u64, passes: i32, has_mob: bool, mob: [f32]) -> i32 {
+    if layer_idx >= g.parts.len() || g.parts[layer_idx].secondary { return -1 }
+    if passes < 0 || passes > 96 || passes == 1 { return -1 }
+    if passes > 0 && !g.parts[layer_idx].stretch.enabled { return -2 }
+    if has_mob {
+        if passes < 2 || mob.len() != g.parts[layer_idx].layer.shape.m.to_u64() { return -1 }
+        for v in mob { if !(v >= 0.0 && v <= 1.0) { return -3 } }
+    }
+    local_sleep_wake(mut g.parts[layer_idx].rest_work)
+    g.parts.items[layer_idx].stretch.mobility.clear()
+    if passes > 0 {
+        let m = g.parts[layer_idx].layer.shape.m.to_u64()
+        stretch_allocate(mut g.parts[layer_idx].stretch, m)
+        if has_mob {
+            for v in mob { g.parts.items[layer_idx].stretch.mobility.push(v) }
+        }
+    }
+    g.parts.items[layer_idx].stretch.sweeps = passes
+    0
+}
+
+fn garment_capsule_limits(mut g: Garment, layer_idx: u64, passes: i32, ratio: f32, slide: f32) -> i32 {
+    if layer_idx >= g.parts.len() || passes < 0 || passes > 48 || !(ratio >= 1.0 && ratio <= 2.0) || !(slide >= 0.0 && slide <= 6.0) {
+        return -1
+    }
+    local_sleep_wake(mut g.parts[layer_idx].rest_work)
+    g.parts.items[layer_idx].reach.passes = passes
+    g.parts.items[layer_idx].reach.ratio = ratio
+    g.parts.items[layer_idx].reach.slide = slide
+    0
+}
+
+fn garment_lod_prepare(mut g: Garment, mesh: DrawMesh) -> i32 {
+    g.maps_ready = false
+    let np = g.parts.len()
+    for level in 0u64..2u64 {
+        let used: Vec<Vec<u8>> = Vec.with_capacity(np)
+        for i in 0u64..np {
+            let tot = (g.parts[i].layer.shape.m + g.parts[i].layer.shape.extras).to_u64()
+            used.push(Vec.filled(tot, 0u8))
+        }
+        for patch in mesh.patches {
+            if patch.part < 0 { continue }
+            let pu = patch.part.to_u64()
+            if pu >= np { return -1 }
+            if level == 0 {
+                if !patch.lod1.active || !patch.lod2.active { return -2 }
+                for id in patch.lod1.map { used.items[pu].items.set(id.to_u64(), 1u8) }
+                for id in patch.lod2.map { used.items[pu].items.set(id.to_u64(), 1u8) }
+            } else {
+                if !patch.lod2.active { return -2 }
+                for id in patch.lod2.map { used.items[pu].items.set(id.to_u64(), 1u8) }
+            }
+        }
+        let i = np
+        while i > 0 {
+            i -= 1
+            let m = g.parts[i].layer.shape.m.to_u64()
+            let ex = g.parts[i].layer.shape.extras.to_u64()
+            let inner = g.parts[i].layer.shape.inner
+            let sel = LodSelection {}
+            for j in 0u64..ex {
+                if used[i][m + j] != 0 {
+                    sel.extras.push(j.to_i32())
+                    let q = g.parts[i].layer.extra[j]
+                    used.items[i].items.set(q.i0.to_u64(), 1u8)
+                    used.items[i].items.set(q.i1.to_u64(), 1u8)
+                    used.items[i].items.set(q.i2.to_u64(), 1u8)
+                    used.items[i].items.set(q.i3.to_u64(), 1u8)
+                }
+            }
+            for j in 0u64..m {
+                if used[i][j] != 0 { sel.primary.push(j.to_i32()) }
+            }
+            for j in 0u64..g.parts[i].layer.walls.len() {
+                let wl = g.parts[i].layer.walls[j]
+                if used[i][wl.vertex.to_u64()] != 0 {
+                    sel.contacts.push(j.to_i32())
+                    if wl.support >= 0 && inner >= 0 {
+                        used.items[inner.to_u64()].items[wl.support.to_u64()] = 1u8
+                    }
+                }
+            }
+            for j in 0u64..g.parts[i].layer.supports.len() {
+                let k = g.parts[i].layer.supports[j].i
+                if k >= 0 && inner >= 0 { used.items[inner.to_u64()].items[k.to_u64()] = 1u8 }
+            }
+            if level == 0 { g.parts.items[i].lod0 = move sel }
+            else { g.parts.items[i].lod1 = move sel }
+        }
+    }
+    g.maps_ready = true
+    0
+}
+
+fn draw_update(mut mesh: DrawMesh, g: Garment) -> i32 {
+    for i in 0u64..mesh.patches.len() {
+        let part_id = mesh.patches[i].part
+        if part_id < 0 { continue }
+        let pu = part_id.to_u64()
+        if (mesh.layers_mask & (1u32 << part_id.to_u32())) == 0 { continue }
+        if pu >= g.parts.len() { return -1 }
+        if g.parts[pu].sparse && ((mesh.outputs & 1) != 0 || ((mesh.outputs & 2) != 0 && g.compact == 2)) { return -2 }
+        if (mesh.outputs & 1) != 0 { patch_bake(mut mesh.patches[i], g.parts[pu].current, mesh.yup) }
+        if (mesh.outputs & 2) != 0 { reduced_patch_update(mut mesh.patches[i].lod1, g.parts[pu].current, mesh.yup) }
+        if (mesh.outputs & 4) != 0 { reduced_patch_update(mut mesh.patches[i].lod2, g.parts[pu].current, mesh.yup) }
+    }
+    0
+}
+
+priv fn part_sleep_begin(mut p: Part, air: V, ext: V, input: [f32; 10], eligible: bool) -> bool {
+    local_sleep_begin(mut p.rest_work, p.kernel, air, ext, input, eligible)
+}
+
+priv fn part_sleep_end(mut p: Part, eligible: bool) {
+    local_sleep_end(mut p.rest_work, p.kernel, eligible)
+}
+
+// Core per-frame advance (exact port of Garment::run in Flow.cpp lines 672-754)
+fn garment_run(mut g: Garment, caps: [Capsule], sources: [WindSource]) -> i32 {
+    let nc = caps.len()
+    if nc > 64 || sources.len() > 4 { return -1 }
+    for c in caps {
+        if !v_good(c.a) || !v_good(c.b) || !f_good(c.ra) || !f_good(c.rb) || c.ra < 0.0 || c.rb < 0.0 { return -3 }
+    }
+    let air = v3(g.input_q[0], g.input_q[1], g.input_q[2])
+    let ext = v3(g.input_q[3], g.input_q[4], g.input_q[5])
+    let src_list: Vec<WindSource> = Vec.with_capacity(4)
+    if sources.len() > 0 {
+        for s in sources {
+            if !v_good(s.velocity) || !v_good(s.gradient) || !f_good(s.bias) || v_dot(s.velocity, s.velocity) > 324.01 { return -5 }
+            src_list.push(s)
+        }
+    } else {
+        src_list.push(wind_uniform(air))
+    }
+    let root = if (g.motion_air & 1) != 0 {
+        v3(g.root_velocity.x, g.root_velocity.y + g.reference_speed, g.root_velocity.z)
+    } else { v_zero() }
+    let spin = if (g.motion_air & 2) != 0 { g.frame.spin } else { v_zero() }
+    let pivot = if (g.motion_air & 2) != 0 { g.frame.pivot } else { v_zero() }
+    let next_ws = wind_state_make(src_list, root, spin, pivot)
+    if sources.len() > 0 { air = next_ws.single }
+    air = v_sub(air, next_ws.root)
+
+    let steps = g.parts[0].original_sub
+    if steps == 4 && g.hz >= 60 && g.parts[0].detail >= 1.45 { steps = 2 }
+    if nc > 0 && nc == g.prev_caps.len() && g.input_q[9] > 0.5 {
+        let guard = for p in g.parts { if p.reach.passes > 0 { break true } } else { false }
+        if guard {
+            for i in 0u64..nc {
+                let da = v_sub(caps[i].a, g.prev_caps[i].a)
+                let db = v_sub(caps[i].b, g.prev_caps[i].b)
+                let dist2 = hi(v_dot(da, da), v_dot(db, db))
+                let unit_s = hi(0.003, 0.105 * lo(caps[i].ra, caps[i].rb))
+                while steps <= 8 && dist2 > (steps * steps).to_f32() * unit_s * unit_s { steps *= 2 }
+            }
+        }
+    }
+    g.load = frame_motion_sample(mut g.frame, g.root_velocity, g.hz.to_f32())
+    g.flows.nsub = steps
+    let first_valid = g.flows.valid
+    for i in 0u64..g.parts.len() {
+        part_set_resolution(mut g.parts[i], steps)
+        if !first_valid { g.parts.items[i].wind = air }
+        let thresh = if g.parts[i].is_support { 1.65 } else { 1.0 }
+        g.parts.items[i].sparse = !g.secondary && g.compact > 0 && g.maps_ready && g.parts[i].detail >= thresh && nc == 0
+        g.parts.items[i].sparse_level = if g.compact == 2 { 1 } else { 0 }
+    }
+    let wind_steps: Vec<WindStep> = []
+    let has_field = wind_history_prepare(mut g.flows, next_ws, mut wind_steps)
+
+    let same_caps = nc == g.prev_caps.len()
+    if same_caps && nc > 0 && g.parts[0].rest_work.delay > 0 {
+        for i in 0u64..nc {
+            let a = g.prev_caps[i]; let b = caps[i]
+            if !v_eq_bits(a.a, b.a) || !v_eq_bits(a.b, b.b) ||
+               a.ra.to_bits() != b.ra.to_bits() || a.rb.to_bits() != b.rb.to_bits() {
+                same_caps = false; break
+            }
+        }
+    }
+    if nc != g.prev_caps.len() {
+        g.prev_caps.clear()
+        for c in caps { g.prev_caps.push(c) }
+    }
+
+    let empty_v: Vec<V> = []
+    let enable = clamp(g.input_q[6], 0.0, 2.0)
+    let vent = clamp(g.input_q[7], 0.05, 5.0)
+    let drag = clamp(g.input_q[8], 0.0, 3.0)
+    let check = g.input_q[9] > 0.5
+
+    for i in 0u64..g.parts.len() {
+        let inner = g.parts[i].layer.shape.inner
+        let parent_skipped = if inner >= 0 { g.parts[inner.to_u64()].rest_work.skipped } else { true }
+        let coat_id = if g.parts[i].layer.has_corridor { g.parts[i].layer.corridor_layer } else { -1 }
+        let coat_skipped = if coat_id >= 0 { g.parts[coat_id.to_u64()].rest_work.skipped } else { true }
+        let eligible = g.parts[i].rest_work.delay > 0 && g.parts[i].prepared &&
+            !g.parts[i].secondary && !g.parts[i].sparse && !g.parts[i].last_was_sparse &&
+            parent_skipped && coat_skipped &&
+            !g.parts[i].self_pairs.enabled && g.parts[i].kernel.pressure.inlets.len() == 0 &&
+            !has_field && !g.load.active && same_caps &&
+            g.parts[i].lap_guard == 0.0 && g.parts[i].detail == 0.0 && (g.parts[i].sub & 1) == 0 &&
+            g.parts[i].stats[11] == 0.0
+        let q_copy = g.input_q
+        if part_sleep_begin(mut g.parts[i], air, ext, q_copy, eligible) {
+            g.parts.items[i].have_pose = false
+            continue
+        }
+        let has_parent = inner >= 0
+        let parent_has_band = if has_parent { g.parts[inner.to_u64()].layer.has_band } else { false }
+        let has_coat = coat_id >= 0
+        let p_disp_buf: Vec<V> = []
+        let p_env = Envelope {}
+        if has_parent {
+            let pu = inner.to_u64()
+            for v in g.parts[pu].disp { p_disp_buf.push(v) }
+            if parent_has_band {
+                p_env.bottom = g.parts[pu].envelope.bottom
+                p_env.step = g.parts[pu].envelope.step
+                for bv in g.parts[pu].envelope.bound { p_env.bound.push(bv) }
+            }
+        }
+        let coat_buf: Vec<V> = []
+        if has_coat {
+            for v in g.parts[coat_id.to_u64()].current { coat_buf.push(v) }
+        }
+        part_solve(
+            mut g.parts[i],
+            has_parent, if has_parent { p_disp_buf } else { empty_v }, parent_has_band, p_env,
+            has_coat, if has_coat { coat_buf } else { empty_v },
+            air, ext, enable, vent, drag, g.prev_caps, caps, check,
+            g.load, has_field, wind_steps
+        )
+        part_sleep_end(mut g.parts[i], eligible)
+    }
+
+    if g.secondary {
+        for i in 0u64..g.parts.len() {
+            let inner = g.parts[i].layer.shape.inner
+            let has_p_env = inner >= 0 && g.parts[inner.to_u64()].layer.has_band
+            let p_env = Envelope {}
+            if has_p_env {
+                let pu = inner.to_u64()
+                p_env.bottom = g.parts[pu].envelope.bottom
+                p_env.step = g.parts[pu].envelope.step
+                for bv in g.parts[pu].envelope.bound { p_env.bound.push(bv) }
+            }
+            part_compose_reference(mut g.parts[i], check, g.body, has_p_env, p_env)
+        }
+    }
+    if nc > 0 {
+        for i in 0u64..nc { g.prev_caps.items.set(i, caps[i]) }
+    }
+    g.ticks += 1
+    0
+}
+
+// High-level step matching live.py Outfit.step (world-to-local rotation + automatic basis spin!)
+fn garment_step_world(
+    mut g: Garment,
+    air_world: V,
+    root_world: V,
+    has_rot: bool, rot: Mat3,
+    pivot: V,
+    caps: [Capsule],
+    streams_world: [WindSource]
+) -> i32 {
+    let v_loc = if has_rot { mat3_tmul_v(rot, root_world) } else { root_world }
+    let w_loc = if has_rot { mat3_tmul_v(rot, air_world) } else { air_world }
+    let spin = if has_rot && g.prev_rot_valid {
+        spin_from_basis(g.prev_rot, rot, g.hz.to_f32())
+    } else { v_zero() }
+    g.frame.spin = spin
+    g.frame.pivot = pivot
+    g.root_velocity = v_loc
+    g.input_q[0] = w_loc.x; g.input_q[1] = w_loc.y; g.input_q[2] = w_loc.z
+    let streams_loc: Vec<WindSource> = Vec.with_capacity(streams_world.len())
+    for s in streams_world {
+        let sv = if has_rot { mat3_tmul_v(rot, s.velocity) } else { s.velocity }
+        streams_loc.push(WindSource { velocity: sv, gradient: s.gradient, bias: s.bias })
+    }
+    let rc = garment_run(mut g, caps, streams_loc)
+    if has_rot { g.prev_rot = rot; g.prev_rot_valid = true } else { g.prev_rot_valid = false }
+    rc
+}
+
+// =============================================================================
+// Continuous Camera-Projection LOD & Multi-Core Parallel Crowd (camera.py + lod.py + Crowd.cpp)
+// =============================================================================
+
+struct CameraView {
+    eye: V = V {},
+    right: V = V { x: 1.0, y: 0.0, z: 0.0 },
+    up: V = V { x: 0.0, y: 0.0, z: 1.0 },
+    fwd: V = V { x: 0.0, y: 1.0, z: 0.0 },
+    near: f32 = 0.05,
+    far: f32 = 100.0,
+    sx: f32 = 0.79,
+    sy: f32 = 0.445,
+    focal: f32 = 1212.0
+}
+
+fn camera_view_new(eye: V, forward: V, up_hint: V, height: f32, aspect: f32, fov_y_deg: f32) -> CameraView {
+    let d = v_unit(forward)
+    let r = v_unit(v_cross(d, v_unit(up_hint)))
+    let u = v_cross(r, d)
+    let sy = tanf(0.5 * fov_y_deg * (PI / 180.0))
+    let sx = sy * aspect
+    let focal = height / (2.0 * sy)
+    CameraView { eye, right: r, up: u, fwd: d, near: 0.05, far: 100.0, sx, sy, focal }
+}
+
+fn camera_classify(view: CameraView, centre: V, radius: f32, height_m: f32) -> (bool, f32, f32) {
+    let rel = v_sub(centre, view.eye)
+    let x = v_dot(rel, view.right)
+    let y = v_dot(rel, view.up)
+    let z = v_dot(rel, view.fwd)
+    let guard = radius + 1.0e-4 * (1.0 + fabsf(x) + fabsf(y) + fabsf(z))
+    let gx = sqrtf(1.0 + view.sx * view.sx)
+    let gy = sqrtf(1.0 + view.sy * view.sy)
+    let visible = (z + guard >= view.near) && (z - guard <= view.far) &&
+                  (fabsf(x) <= z * view.sx + guard * gx) &&
+                  (fabsf(y) <= z * view.sy + guard * gy)
+    let px = view.focal * height_m / hi(view.near, z)
+    (visible, px, z)
+}
+
+struct DistanceQueue {
+    near_px: f32 = 340.0,
+    mid_px: f32 = 140.0,
+    has_last: bool = false,
+    compact: bool = true,
+    last_px: Vec<f32> = [],
+    pixels: Vec<f32> = [],
+    detail: Vec<f32> = [],
+    mix_lod: Vec<f32> = [],
+    mask: Vec<i32> = [],
+    visible: Vec<bool> = []
+}
+
+fn distance_queue_new(n: u64, near_px: f32, mid_px: f32, compact: bool) -> DistanceQueue {
+    DistanceQueue {
+        near_px, mid_px, compact,
+        last_px: Vec.filled(n, 0.0f32),
+        pixels: Vec.filled(n, 0.0f32),
+        detail: Vec.filled(n, 0.0f32),
+        mix_lod: Vec.filled(n, 0.0f32),
+        mask: Vec.filled(n, 1i32),
+        visible: Vec.filled(n, true)
+    }
+}
+
+fn distance_queue_configure(
+    mut q: DistanceQueue, view: CameraView, centres: [V], radius: f32, height_m: f32, priority_idx: i32
+) {
+    let n = centres.len()
+    for i in 0u64..n {
+        let (vis, px, _) = camera_classify(view, centres[i], radius, height_m)
+        q.visible.items.set(i, vis)
+        q.pixels.items.set(i, px)
+        let is_prio = i.to_i32() == priority_idx
+        let vel = if q.has_last { clamp(px - q.last_px[i], 0.0, q.near_px * 0.06) } else { 0.0 }
+        let look = px + vel * 6.0
+        let goal = ramp((q.near_px * 0.985 - look) / (q.near_px * 0.091)) +
+                   ramp((q.mid_px * 1.07 - look) / (q.mid_px * 0.38))
+        if is_prio { goal = 0.0 }
+        let hidden = !vis && !is_prio
+        if hidden { goal = hi(goal, 1.0) }
+        let det = if q.has_last { lo(goal, q.detail[i] + 0.12) } else { goal }
+        q.detail.items.set(i, det)
+        q.last_px.items.set(i, px)
+
+        let mx = ramp((q.near_px * 0.985 - px) / (0.088 * q.near_px)) +
+                 ramp((q.mid_px * 1.094 - px) / (0.216 * q.mid_px))
+        if is_prio { mx = 0.0 }
+        if hidden { mx = 2.0 }
+        if !q.compact { mx = 0.0 }
+        q.mix_lod.items.set(i, mx)
+        let f_lo = floorf(mx).to_u32()
+        let f_hi = ceilf(mx).to_u32()
+        q.mask.items.set(i, ((1u32 << f_lo) | (1u32 << f_hi)).to_i32())
+    }
+    q.has_last = true
+}
+
+struct CrowdActor {
+    garment: Garment = Garment {},
+    draw: DrawMesh = DrawMesh {},
+    visible: bool = true
+}
+
+// Parallel multi-garment Crowd step across all CPU cores (std.tasks.par_for_chunks_mut)
+fn crowd_step_parallel(
+    mut actors: [CrowdActor], air: V, use_lod: bool, detail: [f32], mask: [i32], vis: [bool]
+) needs { std.tasks.Tasks } {
+    let empty_caps: Vec<Capsule> = []
+    let empty_srcs: Vec<WindSource> = []
+    std.tasks.par_for_chunks_mut<CrowdActor>(mut actors, 1, |idx: u64, mut slot: [CrowdActor]| {
+        if use_lod {
+            let _ = garment_detail(mut slot[0].garment, detail[idx])
+            slot[0].draw.outputs = mask[idx]
+            let mode = if (mask[idx] & 1) == 0 {
+                if mask[idx] == 4 { 2 } else { 1 }
+            } else { 0 }
+            let _ = garment_compact(mut slot[0].garment, mode)
+            slot[0].visible = vis[idx]
+        }
+        slot[0].garment.input_q[0] = air.x
+        slot[0].garment.input_q[1] = air.y
+        slot[0].garment.input_q[2] = air.z
+        let _ = garment_run(mut slot[0].garment, empty_caps, empty_srcs)
+        if !use_lod || slot[0].visible {
+            let _ = draw_update(mut slot[0].draw, slot[0].garment)
+        }
+    })
+}

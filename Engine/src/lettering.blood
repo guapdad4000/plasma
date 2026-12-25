@@ -1,0 +1,83 @@
+namespace plasma
+
+// A small vector alphabet in object coordinates. Ink is sampled at the
+// actual intersection, including hits seen through glass and in the floor.
+@derive(Copy)
+struct Stamp {glyph:[u8;10]=[0;10],count:u64=0}
+fn stamp_word(word:str) -> Stamp fails {std.Malformed} {
+    if word.len()<1 || word.len()>10 {fail std.Malformed {at:0}}
+    let letters=std.bytes.of_str(word)
+    let mark=Stamp {count:letters.len()}
+    for i in 0u64..letters.len() {
+        let c=letters[i]
+        if c>=97 && c<=122 {c-=32}
+        if !(c>=65 && c<=90 || c>=48 && c<=57 || c==46 || c==45) {fail std.Malformed {at:i}}
+        mark.glyph[i]=c
+    }
+    mark
+}
+fn ink_line(x:f32,y:f32,ax:f32,ay:f32,bx:f32,by:f32) -> bool {
+    let dx=bx-ax
+    let dy=by-ay
+    let u=sat(((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy))
+    sq(x-ax-dx*u)+sq(y-ay-dy*u)<0.0049
+}
+fn ink_letter(c:u8,x:f32,y:f32) -> bool {
+    let a=absf(x)
+    let b=absf(y)
+    let l=absf(x+0.31)<0.07
+    let r=absf(x-0.31)<0.07
+    let top=y>0.36
+    let bot=y< -0.36
+    let mid=b<0.07
+    let center=a<0.07
+    let oval=absf((sq(x)+sq(hi(b-0.12,0.0))).sqrt()-0.31)<0.07
+    let bowl=if x<0.07 {mid || top} else {absf(length(vec(x-0.07,y-0.215,0.0))-0.215)<0.07}
+    if a>0.38 || b>0.5 {return false}
+    if c=='.' {return sq(x)+sq(y+0.4)<0.009}
+    if c=='-' {return mid && a<0.3}
+    if c=='A' {return ink_line(a,y,0.312,-0.45,0.03,0.44) || (absf(y+0.13)<0.066 && a<0.215)}
+    if c=='B' {return l || if x<0.07 {mid || top || bot} else {absf(length(vec(x-0.07,b-0.215,0.0))-0.215)<0.07}}
+    if c=='C' {return oval && (x<0.0 || b>0.15)}
+    if c=='D' {return l || if x<0.0 {top || bot} else {oval}}
+    if c=='E' || c=='F' {return l || top || (mid && x<0.22) || (c=='E' && bot)}
+    if c=='G' {return (oval && (x<0.0 || y< -0.015 || y>0.16)) || (absf(y+0.04)<0.065 && x> -0.015)}
+    if c=='H' {return l || r || mid}
+    if c=='I' {return center || ((top || bot) && a<0.23)}
+    if c=='J' {return (r && y>= -0.12) || (y< -0.12 && oval)}
+    if c=='K' {return l || ink_line(x,b,-0.28,0.0,0.30,0.46)}
+    if c=='L' {return l || bot}
+    if c=='M' {return l || r || ink_line(a,y,0.31,0.43,0.0,-0.09)}
+    if c=='N' {return l || r || ink_line(x,y,-0.31,0.44,0.31,-0.44)}
+    if c=='O' || c=='0' {return oval}
+    if c=='P' || c=='R' {return l || (y> -0.07 && bowl) || (c=='R' && ink_line(x,y,0.0,0.0,0.32,-0.46))}
+    if c=='Q' {return oval || ink_line(x,y,0.06,-0.16,0.35,-0.47)}
+    if c=='S' {
+        let u=if y>0.0 {x} else {-x}
+        if mid && a<0.09 {return true}
+        if u> -0.08 {return (top || bot) && u<0.31}
+        return absf(length(vec(u+0.08,b-0.215,0.0))-0.215)<0.07
+    }
+    if c=='T' {return top || center}
+    if c=='U' {return if y> -0.12 {l || r} else {oval}}
+    if c=='V' {return ink_line(a,y,0.32,0.46,0.015,-0.45)}
+    if c=='W' {return ink_line(a,y,0.32,0.46,0.19,-0.45) || ink_line(a,y,0.19,-0.45,0.0,0.04)}
+    if c=='X' {return ink_line(a,b,0.0,0.0,0.32,0.46)}
+    if c=='Y' {return ink_line(a,y,0.0,0.0,0.32,0.46) || (center && y<0.0)}
+    if c=='Z' {return bot || top || ink_line(x,y,-0.31,-0.44,0.31,0.44)}
+    if c=='1' {return center || ink_line(x,y,-0.2,0.28,0.0,0.43)}
+    if c=='7' {return top || ink_line(x,y,-0.14,-0.45,0.3,0.44)}
+    if c<48 || c>57 {return false}
+    let digits:[u8;10]=[63,6,91,79,102,109,125,7,127,111]
+    let mask=digits[(c-48).to_u64()]
+    (top && mask&1!=0) || (r && y>0.0 && mask&2!=0) || (r && y<=0.0 && mask&4!=0) ||
+        (bot && mask&8!=0) || (l && y<=0.0 && mask&16!=0) || (l && y>0.0 && mask&32!=0) ||
+        (mid && mask&64!=0)
+}
+fn stamp_ink(mark:Stamp,x:f32,y:f32) -> bool {
+    if mark.count==0 {return at_word(x/0.218,y/0.218)}
+    let pitch=lo(0.23,1.1/mark.count.to_f32())
+    let pos=x/pitch+0.5*mark.count.to_f32()
+    if pos<0.0 || pos>=mark.count.to_f32() {return false}
+    ink_letter(mark.glyph[pos.to_u64()],fract(pos)-0.5,y/(pitch*1.23))
+}

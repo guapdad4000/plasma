@@ -1,0 +1,889 @@
+namespace plasma
+
+// Ultra-fast 8-wide AVX2 SIMD volumetric sky, horizon, cloud banks, ocean clouds,
+// single-pass front-to-back foreground mist, and shoe-contact shelf in pure Blood.
+// Zero per-frame heap allocations, occlusion-aware sky skipping, and 2-octave SIMD turbulence!
+
+@inline(always)
+priv fn sky_view_at10(time_sec:f32,p:[f32]) -> SkyView9 {
+    let t=p[0]
+    let clock=time_sec
+    let aim=sky_vector9(p,1)
+    let pan=scale(sub(aim,vec(836.0,0.0,470.0)),0.000139)
+    pan.x+=0.062*fast_bell((t-10.32)/0.46)-0.091*fast_bell((t-11.75)/0.42)+0.12*fast_bell((t-12.70)/0.43)-0.082*fast_bell((t-14.16)/0.57)
+    pan.z+=0.042*fast_bell((t-10.8)/0.59)-0.045*fast_bell((t-12.27)/0.41)+0.067*fast_bell((t-13.40)/0.6)-0.044*fast_bell((t-14.56)/0.44)
+    let day=ease(4.55,8.15,t)
+    let late=smooth(9.66,15.75,t)
+    let sun=vec(0.836-0.028*late-pan.x*0.29,0.284+0.024*day+0.86*pan.z,0.0)
+    let phase=clock*TAU*0.116+0.92*ease(7.25,8.77,t)+1.6*ease(9.42,11.0,t)
+    let stop=if p.len()>81 {hi(1.0,p[81]-0.38)} else {8.0f32}
+    SkyView9 {t,clock,aim,span:p[4],c:p[5],s:p[6],lamp:sky_vector9(p,7),charge:p[10],
+      chase:p[11],eye:sky_vector9(p,12),width:p[15],stop,
+      lens:Basis {x:sky_vector9(p,16),y:sky_vector9(p,19),z:sky_vector9(p,22)},
+      sun,pan,day,late,opening:smooth(0.45,4.72,t),phase,
+      eddies:vec(0.33*(phase*2.0).cos(),0.29*phase.sin(),0.12*phase.cos()),
+      pressure:ease(7.33,8.7,t),breakup:smooth(9.27,13.22,t),vanish:smooth(10.11,15.75,t),
+      radius:2210.0*rangef(7.32,8.59,t),burst:ease(0.0,0.038,t-7.31)*fast_exp_neg(hi(0.0,t-7.31)*2.38),
+      clear:smooth(7.81,9.51,clock)*smooth(11.69,11.18,clock),
+      light:unit(vec(0.18,0.954,0.239)),ocean:smooth(25.52,26.71,clock)}
+}
+
+@inline(always)
+priv fn sky_tex10(cells:[u16],nx:u64,plane:u64,rx:f32,ry:f32,rz:f32) -> (f32,f32) {
+    let ix=rx.to_u64()
+    let iy=ry.to_u64()
+    let iz=rz.to_u64()
+    let i=ix+iy*nx+iz*plane
+    let a=rx-ix.to_f32()
+    let b=ry-iy.to_f32()
+    let c=rz-iz.to_f32()
+    let c000=cells[i].to_u32();let c100=cells[i+1].to_u32()
+    let c010=cells[i+nx].to_u32();let c110=cells[i+nx+1].to_u32()
+    let j=i+plane
+    let c001=cells[j].to_u32();let c101=cells[j+1].to_u32()
+    let c011=cells[j+nx].to_u32();let c111=cells[j+nx+1].to_u32()
+    let d00=mixf((c000&255).to_f32(),(c100&255).to_f32(),a)
+    let d10=mixf((c010&255).to_f32(),(c110&255).to_f32(),a)
+    let d01=mixf((c001&255).to_f32(),(c101&255).to_f32(),a)
+    let d11=mixf((c011&255).to_f32(),(c111&255).to_f32(),a)
+    let d=mixf(mixf(d00,d10,b),mixf(d01,d11,b),c)*(1.0/255.0)
+    let l00=mixf((c000>>8).to_f32(),(c100>>8).to_f32(),a)
+    let l10=mixf((c010>>8).to_f32(),(c110>>8).to_f32(),a)
+    let l01=mixf((c001>>8).to_f32(),(c101>>8).to_f32(),a)
+    let l11=mixf((c011>>8).to_f32(),(c111>>8).to_f32(),a)
+    let l=mixf(mixf(l00,l10,b),mixf(l01,l11,b),c)*(1.0/255.0)
+    (d,l)
+}
+
+priv fn sky_air10_x8(v:SkyView9,xv:simd<f32,8>,y:f32,sx:simd<f32,8>,sz:simd<f32,8>) -> (simd<f32,8>,simd<f32,8>,simd<f32,8>) {
+    let br=splat8(0.0);let bg=splat8(0.0);let bb=splat8(0.0)
+    if v.opening<1.0 {
+        let h=v.clock*0.7
+        let inv930=splat8(1.0/930.0)
+        let px=sx*inv930-splat8(0.082*h.sin())
+        let py=splat8(-0.047*h.cos())
+        let pz=sz*inv930-splat8(0.019*h.cos())
+        let fog=ease_x8(1.18,0.05,pz)
+        let bands=fractal_x8(px*splat8(3.3),py,pz*splat8(10.0),3)+
+                  splat8(0.37)*fractal_x8(px*splat8(8.0),py*splat8(4.0),pz*splat8(22.0),2)
+        let st=sat_x8(std.simd.f32x8.fma(splat8(0.081),bands,fog))
+        let fog2=fog*fog*std.simd.f32x8.sqrt(std.simd.f32x8.sqrt(fog))
+        let eb=ease_x8(0.19,0.84,bands)
+        br=mix_x8(splat8(0.033),splat8(0.544),st)+splat8(0.328)*fog2+splat8(0.058)*eb
+        bg=mix_x8(splat8(0.089),splat8(0.622),st)+splat8(0.163)*fog2+splat8(0.052)*eb
+        bb=mix_x8(splat8(0.215),splat8(0.743),st)+splat8(0.066)*fog2+splat8(0.04)*eb
+    }
+    if v.opening==0.0 {return (br,bg,bb)}
+    let yaw=v.s*0.73
+    let a=xv+splat8(v.pan.x-yaw*(y-0.5))
+    let tv=splat8(y-v.pan.z)+splat8(yaw*1.777)*(xv-splat8(0.5))
+    let cx=a-splat8(0.005*v.clock)
+    let cy0=tv*splat8(0.84)
+    let cz=splat8(5.3+v.clock*0.009)
+    let cirrus=noise_x8(cx*splat8(4.0),cy0*splat8(11.0),cz*splat8(0.4))
+    let da5=a-splat8(0.5)
+    let cy=cy0+splat8(0.041)*cirrus-splat8(0.078)*da5*da5
+    let fibers=fractal_x8(cx*splat8(4.9),cy*splat8(47.0),cz,3)
+    let band=ease_x8(0.11,0.76,tv+splat8(0.082)*cirrus+splat8(0.022)*fibers)
+    let e1=ease_x8(-0.20,0.76,tv+splat8(0.042)*cirrus)
+    let e2=ease_x8(-0.25,0.81,tv)
+    let e3=ease_x8(0.02,0.88,fibers+splat8(0.34)*cirrus)*(splat8(0.5)+band)
+    let sr=mix_x8(splat8(0.009),splat8(0.242),e1)+splat8(0.081)*e2+splat8(0.092)*e3
+    let sg=mix_x8(splat8(0.038),splat8(0.458),e1)+splat8(0.065)*e2+splat8(0.073)*e3
+    let sb=mix_x8(splat8(0.142),splat8(0.75),e1)+splat8(0.056)*e2+splat8(0.068)*e3
+    let hr=mixf(0.65,1.48,v.day*0.49);let hg=mixf(0.358,0.73,v.day*0.49);let hb=mixf(0.34,0.37,v.day*0.49)
+    let mb=splat8(0.84)*band
+    sr=mix_x8(sr,splat8(hr),mb);sg=mix_x8(sg,splat8(hg),mb);sb=mix_x8(sb,splat8(hb),mb)
+    let dx=xv-splat8(v.sun.x)
+    let dy=splat8((y-v.sun.y)*0.5625)
+    let d2=dx*dx+dy*dy
+    let d=std.simd.f32x8.sqrt(d2)
+    let invd=splat8(1.0)/std.simd.f32x8.max(d,splat8(1.0e-7))
+    let udx=dx*invd;let udy=dy*invd
+    let disc=splat8(1.0)-ease_x8(0.0179,0.0192,d)
+    let radial=splat8(1.0)/(splat8(1.0)+splat8(14.0)*d2)
+    let crown=splat8(1.0)/(splat8(1.0)+splat8(153.0)*d2)
+    let ray=noise_x8(udx*splat8(18.0)+splat8(1.3),udy*splat8(18.0)+splat8(0.066*v.clock),splat8(0.0))+
+            splat8(0.52)*noise_x8(udx*splat8(85.0)+splat8(0.15*v.clock),udy*splat8(85.0)+splat8(0.15*v.clock),splat8(0.15*v.clock))
+    let pwr=splat8(0.54+0.31*v.day+0.19*v.late)
+    let glare=disc*splat8(1.8)+splat8(0.47)/(splat8(1.0)+splat8(1590.0)*d2)+(splat8(0.085)*ray+splat8(0.008))*radial*ease_x8(0.017,0.121,d)
+    sr=sr+(splat8(0.54)*radial+splat8(0.91)*crown+splat8(1.42)*glare)*pwr
+    sg=sg+(splat8(0.22)*radial+splat8(0.67)*crown+splat8(0.95)*glare)*pwr
+    sb=sb+(splat8(0.069)*radial+splat8(0.28)*crown+splat8(0.52)*glare)*pwr
+    let edge=tv-splat8(0.62)+splat8(0.053)*cirrus+splat8(0.007)*fibers
+    if std.simd.boolx8.any(edge>splat8(-0.16)) {
+        let wv=fractal_x8(cx*splat8(16.0)+splat8(0.18*v.clock),cy*splat8(47.0),cz+splat8(1.0),2)
+        let seam=ease_x8(-0.01,0.072,edge+splat8(0.083)*wv)*ease_x8(0.36,0.061,edge)*splat8(0.68-0.32*v.late)
+        let wt=sat_x8(splat8(0.99)-wv*splat8(0.55)-splat8(2.9)*edge)
+        sr=mix_x8(sr,mix_x8(splat8(0.362),splat8(1.13),wt),seam)
+        sg=mix_x8(sg,mix_x8(splat8(0.242),splat8(0.722),wt),seam)
+        sb=mix_x8(sb,mix_x8(splat8(0.39),splat8(0.507),wt),seam)
+    }
+    let op=splat8(v.opening)
+    (mix_x8(br,sr,op),mix_x8(bg,sg,op),mix_x8(bb,sb,op))
+}
+
+// Single-pass front-to-back opening realm clouds (405x173x270) in 8-wide AVX2 SIMD!
+// Simultaneously computes BOTH:
+//   - Foreground mist up to fg_stop (for pixels with foreground geometry)
+//   - Full background clouds up to bg_stop (ONLY if need_bg lane is true!)
+// Eliminates redundant marching behind opaque actors AND halves per-step noise calls!
+struct MistPair10 {
+    br:simd<f32,8>,bg:simd<f32,8>,bb:simd<f32,8>,bt:simd<f32,8>,
+    fr:simd<f32,8>,fg:simd<f32,8>,fb:simd<f32,8>,ft:simd<f32,8>
+}
+
+priv fn sky_mist_dual10_x8(v:SkyView9,s:SkyData9,scx:simd<f32,8>,scz:simd<f32,8>,
+                           fg_stop:simd<f32,8>,bg_stop:simd<f32,8>,jit:simd<f32,8>) -> MistPair10 {
+    let z8=splat8(0.0);let one=splat8(1.0)
+    let empty=MistPair10 {br:z8,bg:z8,bb:z8,bt:one,fr:z8,fg:z8,fb:z8,ft:one}
+    if v.vanish>=0.993 || s.realm.len()==0 {return empty}
+    let max_stop=std.simd.f32x8.max(fg_stop,bg_stop)
+    if !std.simd.boolx8.any(max_stop>=splat8(-816.0)) {return empty}
+    let px=scx;let pz=scz
+    let ax=px-splat8(520.0);let az=pz-splat8(148.0)
+    let dist=std.simd.f32x8.sqrt(ax*ax+az*az)
+    let shx=px-splat8(1448.0);let shz=pz-splat8(460.0)
+    let shelf=ease_x8(593.0,132.0,std.simd.f32x8.sqrt(shx*shx+shz*shz))*splat8(ease(9.39,8.53,v.t))
+    let wave=bell_x8((dist-splat8(v.radius))*splat8(1.0/115.0))*splat8(v.burst)*(one-shelf)
+    let wake=ease_x8(v.radius+190.0,v.radius-65.0,dist)*splat8(v.pressure)*(one-shelf)
+    if std.simd.boolx8.any((wake>z8)|(wave>z8)) {
+        let invd=one/std.simd.f32x8.max(dist,splat8(1.0e-7))
+        let push=wake*splat8(103.0)*ease_x8(5.0,620.0,dist)+wave*splat8(91.0)
+        px=px-ax*invd*push;pz=pz-az*invd*push
+        let wn=noise_x8(px*splat8(0.004)+splat8(v.t*0.41),splat8(v.t*0.41),pz*splat8(0.004)+splat8(v.t*0.41))
+        pz=pz+wake*(splat8(80.0)+splat8(62.0)*wn)
+    }
+    if v.breakup>0.0 {
+        let bn=noise_x8(px*splat8(0.0027)+splat8(0.32*v.t),splat8(0.32*v.t),pz*splat8(0.0027)+splat8(0.32*v.t))
+        let pza=std.simd.f32x8.to_array(pz)
+        let pxa=std.simd.f32x8.to_array(px)
+        let sn:[f32;8]=[0.0;8];let cs:[f32;8]=[0.0;8]
+        for l in 0u64..8 {sn[l]=(0.004*pza[l]+v.phase).sin();cs[l]=(pxa[l]*0.0048+v.phase).cos()}
+        px=px-splat8(v.breakup)*(splat8(437.0)+splat8(104.0)*bn+splat8(115.0)*std.simd.f32x8.from_array(sn))
+        pz=pz+splat8(v.breakup)*(splat8(183.0)+splat8(81.0)*std.simd.f32x8.from_array(cs)+splat8(84.0)*bn)
+    }
+    if v.clear>0.0 {
+        let clx=px-splat8(1350.0);let clz=(pz-splat8(463.0))*splat8(0.46)
+        pz=pz+splat8(v.clear*118.0)*ease_x8(525.0,192.0,std.simd.f32x8.sqrt(clx*clx+clz*clz))
+    }
+    let inv14=splat8(1.0/14.0)
+    let gx=(px-splat8(-1886.5))*inv14
+    let gz=(pz-splat8(-842.5))*inv14
+    let gxa=std.simd.f32x8.to_array(gx);let gza=std.simd.f32x8.to_array(gz)
+    let mstp=std.simd.f32x8.to_array(max_stop)
+    let start_min=4000.0f32;let end_max=-2000.0f32
+    let start_a:[f32;8]=[4000.0;8];let end_a:[f32;8]=[-2000.0;8]
+    for l in 0u64..8 {
+        if gxa[l]>=1.0 && gza[l]>=1.0 && gxa[l]<404.0 && gza[l]<269.0 {
+            let ext=gxa[l].to_u64()+gza[l].to_u64()*405
+            let st=s.near[ext]
+            let en=lo(s.far[ext],mstp[l])
+            if st<en {
+                start_a[l]=st;end_a[l]=en
+                if st<start_min {start_min=st}
+                if en>end_max {end_max=en}
+            }
+        }
+    }
+    if start_min>=end_max {return empty}
+    let fade=ease_x8(1.0,15.5,std.simd.f32x8.min(gx,splat8(404.0)-gx))*
+             ease_x8(1.0,12.0,splat8(270.0)-gz)*splat8(1.0-v.vanish)
+    let golden=splat8(v.charge*0.58)*bell_x8((splat8(v.lamp.x)-scx)*splat8(1.0/418.0))*
+               bell_x8((splat8(v.lamp.z)-scz)*splat8(1.0/427.0))
+    let delta=if v.chase>0.0 && v.chase<1.0 {22.0f32} else {15.0f32}
+    let gap=splat8(delta*0.072*(1.0-ease(0.0,1.0,v.vanish)))
+    let pxa=std.simd.f32x8.to_array(px);let pza=std.simd.f32x8.to_array(pz)
+    let cpx=0.5*(pxa[0]+pxa[7]);let cpz=0.5*(pza[0]+pza[7])
+    let y0=(start_min/117.0).floor()*117.0
+    let drift0=sky_drift9(cpx,y0,cpz,v.phase)
+    let drift1=sky_drift9(cpx,y0+117.0,cpz,v.phase)
+    let y_base=(start_min/delta).floor()*delta
+    let y_v=splat8(y_base)+jit*splat8(delta)
+    let end_v=std.simd.f32x8.from_array(end_a)
+    let through=one
+    let br=z8;let bg=z8;let bb=z8
+    let fr=z8;let fg=z8;let fb=z8;let ft=one
+    let ed_x=splat8(v.eddies.x);let ed_y=splat8(v.eddies.y);let ed_z=splat8(v.eddies.z)
+    let has_erode=std.simd.boolx8.any((wake>z8)|(splat8(v.vanish)>z8))
+    let has_gw=std.simd.boolx8.any((golden>z8)|(wave>z8))
+    let any_fg=std.simd.boolx8.any(fg_stop>splat8(-816.0))
+    let cells=s.realm.view_of()
+    let y_cur=y_base
+    while y_cur<end_max && std.simd.boolx8.any((y_v<end_v)&(through>splat8(0.015))) {
+        if y_cur>y0+117.0 {
+            y0+=117.0
+            drift0=drift1
+            drift1=sky_drift9(cpx,y0+117.0,cpz,v.phase)
+        }
+        let dr=mix(drift0,drift1,(y_cur-y0)/117.0)
+        let y_step=y_v
+        let ptx=px-splat8(dr.x);let pty=y_step-splat8(dr.y);let ptz=pz-splat8(dr.z)
+        y_v=y_v+splat8(delta);y_cur+=delta
+        let rx=(ptx-splat8(-1886.5))*inv14
+        let ry=(pty-splat8(-896.5))*inv14
+        let rz=(ptz-splat8(-842.5))*inv14
+        let rxa=std.simd.f32x8.to_array(rx);let rya=std.simd.f32x8.to_array(ry);let rza=std.simd.f32x8.to_array(rz)
+        let yva=std.simd.f32x8.to_array(y_step);let tha=std.simd.f32x8.to_array(through)
+        let dax:[f32;8]=[0.0;8];let day:[f32;8]=[0.0;8]
+        let any_hit=false
+        for l in 0u64..8 {
+            if yva[l]<start_a[l] || yva[l]>=end_a[l] || tha[l]<=0.015 {continue}
+            let x=rxa[l];let y=rya[l];let z=rza[l]
+            if x<0.0 || y<0.0 || z<0.0 || x>=404.0 || y>=172.0 || z>=269.0 {continue}
+            let idx=(x+0.5).to_u64()+405*((y+0.5).to_u64()+173*(z+0.5).to_u64())
+            if (cells[idx]&255)==0 {continue}
+            let (dx,dy)=sky_tex10(cells,405,70065,x,y,z)
+            dax[l]=dx;day[l]=dy;any_hit=true
+        }
+        if !any_hit {continue}
+        let dv=std.simd.f32x8.from_array(dax)
+        let lv=std.simd.f32x8.from_array(day)
+        let cx=ptx*splat8(0.035)+ed_x;let cy=pty*splat8(0.035)+ed_y;let cz=ptz*splat8(0.035)+ed_z
+        let n0=noise_x8(cx,cy,cz)
+        let n1=noise_x8(cx*splat8(2.21)+splat8(7.0),cy*splat8(2.21)+splat8(9.0),cz*splat8(2.21)+splat8(12.0))
+        let fuzz=std.simd.f32x8.fma(splat8(0.54),n1,n0)
+        let erosion=wake*splat8(1.074)+splat8(1.23*v.vanish)
+        if has_erode {
+            erosion=erosion*(splat8(0.67)+splat8(0.39)*n0+splat8(0.13)*fuzz)
+        }
+        let sigma=fade*sat_x8(dv*(one+splat8(0.54)*fuzz)+splat8(0.061)*fuzz-erosion)*ease_x8(0.0,0.28,dv)
+        let active=(sigma>=splat8(0.001))&(dv>z8)
+        if !std.simd.boolx8.any(active) {continue}
+        let alpha=std.simd.f32x8.select(active,one-exp_neg_x8(sigma*gap),z8)
+        let nl=noise_x8(ptx*splat8(0.018),pty*splat8(0.018),ptz*splat8(0.018))
+        let lval=sat_x8(lv+splat8(0.111)*fuzz+splat8(0.083)*nl-splat8(0.026))
+        let ei=ease_x8(0.04,0.702,lval);let ep=ease_x8(0.544,1.008,lval)
+        let pr=mix_x8(mix_x8(splat8(0.132),splat8(0.534),ei),splat8(1.23),ep)
+        let pg=mix_x8(mix_x8(splat8(0.121),splat8(0.385),ei),splat8(0.991),ep)
+        let pb=mix_x8(mix_x8(splat8(0.18),splat8(0.32),ei),splat8(0.756),ep)
+        let ey=ease_x8(150.0,1060.0,pty);let ez=ease_x8(510.0,140.0,ptz)
+        pr=pr+splat8(0.11)*ey+splat8(0.05)*ez+splat8(0.148*v.pressure)*lval
+        pg=pg+splat8(0.135)*ey+splat8(0.035)*ez+splat8(0.035*v.pressure)*lval
+        pb=pb+splat8(0.157)*ey+splat8(0.02)*ez+splat8(0.004*v.pressure)*lval
+        if has_gw {
+            let gw=golden*bell_x8((splat8(v.lamp.y)-pty)*splat8(1.0/610.0))+wave*splat8(1.7)
+            pr=pr+gw;pg=pg+splat8(0.57)*gw;pb=pb+splat8(0.026)*gw
+        }
+        let wt=alpha*through
+        br=std.simd.f32x8.fma(pr,wt,br)
+        bg=std.simd.f32x8.fma(pg,wt,bg)
+        bb=std.simd.f32x8.fma(pb,wt,bb)
+        through=through*(one-alpha)
+        // Snapshot foreground mist contribution for lanes still in front of fg_stop!
+        if any_fg {
+            let in_fg=y_step<fg_stop
+            if std.simd.boolx8.any(in_fg) {
+                fr=std.simd.f32x8.select(in_fg,br,fr)
+                fg=std.simd.f32x8.select(in_fg,bg,fg)
+                fb=std.simd.f32x8.select(in_fg,bb,fb)
+                ft=std.simd.f32x8.select(in_fg,through,ft)
+            }
+        }
+    }
+    MistPair10 {br,bg,bb,bt:through,fr,fg,fb,ft}
+}
+
+priv fn sky_dome10_x8(v:SkyView9,dx:simd<f32,8>,dy:simd<f32,8>,dz:simd<f32,8>,dot_sun:simd<f32,8>) -> (simd<f32,8>,simd<f32,8>,simd<f32,8>) {
+    let z8=splat8(0.0);let one=splat8(1.0)
+    let halo=std.simd.f32x8.max(z8,one-dot_sun)
+    let h=dz
+    let n=fractal_x8(dx*splat8(6.0)+splat8(11.0),dy*splat8(6.0)+splat8(4.0),dz*splat8(37.0),3)*splat8(0.5)
+    let eh=ease_x8(0.52,-0.087,h+n*splat8(0.033))
+    let sn=sat_x8(n+splat8(0.11))
+    let sr=mix_x8(splat8(0.035),splat8(1.17),eh)+splat8(0.24)*sn
+    let sg=mix_x8(splat8(0.13),splat8(0.528),eh)+splat8(0.23)*sn
+    let sb=mix_x8(splat8(0.363),splat8(0.351),eh)+splat8(0.235)*sn
+    if std.simd.boolx8.any(h<splat8(0.19)) {
+        let f=fractal_x8(dx*splat8(6.0)+splat8(28.0),dy*splat8(7.0)+splat8(21.0),dz*splat8(61.0)+splat8(44.0),3)
+        let cl=ease_x8(0.117,-0.18,h+splat8(0.055)*f)
+        let clm=std.simd.f32x8.select(h<splat8(0.19),cl,z8)
+        let sf=sat_x8(splat8(0.69)+f*splat8(0.44))
+        sr=mix_x8(sr,mix_x8(splat8(0.392),splat8(1.32),sf),clm)
+        sg=mix_x8(sg,mix_x8(splat8(0.341),splat8(0.924),sf),clm)
+        sb=mix_x8(sb,mix_x8(splat8(0.456),splat8(0.686),sf),clm)
+    }
+    let rx=dx-splat8(v.light.x)*dot_sun
+    let ry=dy-splat8(v.light.y)*dot_sun
+    let rz=dz-splat8(v.light.z)*dot_sun
+    let invr=one/std.simd.f32x8.max(std.simd.f32x8.sqrt(rx*rx+ry*ry+rz*rz),splat8(1.0e-7))
+    let rdx=rx*invr;let rdy=ry*invr;let rdz=rz*invr
+    let ray=splat8(0.085)*noise_x8(rdx*splat8(22.0)+splat8(v.clock*0.042),rdy*splat8(22.0)+splat8(v.clock*0.042),rdz*splat8(22.0)+splat8(v.clock*0.042))+
+            splat8(0.038)*noise_x8(rdx*splat8(81.0),rdy*splat8(81.0),rdz*splat8(81.0))
+    let g1=(splat8(0.49)+ray)/(one+halo*splat8(23.0))+(splat8(0.83)+ray)/(one+halo*splat8(235.0))
+    let g2=ease_x8(0.00042,0.00029,halo)+splat8(0.37)/(one+halo*splat8(2059.0))
+    sr=sr+g1+splat8(5.1)*g2;sg=sg+splat8(0.555)*g1+splat8(4.3)*g2;sb=sb+splat8(0.198)*g1+splat8(2.46)*g2
+    let west=smooth(26.37,27.91,v.clock)
+    if west>0.0 {
+        let edge=bell_x8((h-splat8(0.048)+splat8(0.031)*n)*splat8(1.0/0.144))
+        let ec=ease_x8(0.31,-0.104,h+n*splat8(0.036))
+        let sn2=sat_x8(n+splat8(0.18))
+        let cr=mix_x8(splat8(0.058),splat8(1.24),ec)+splat8(0.30)*edge+splat8(0.195)*sn2
+        let cg=mix_x8(splat8(0.155),splat8(0.609),ec)+splat8(0.431)*(splat8(0.30)*edge+splat8(0.195)*sn2)
+        let cb=mix_x8(splat8(0.375),splat8(0.437),ec)+splat8(0.127)*(splat8(0.30)*edge+splat8(0.195)*sn2)
+        let w74=splat8(west*0.74)
+        sr=mix_x8(sr,cr,w74);sg=mix_x8(sg,cg,w74);sb=mix_x8(sb,cb,w74)
+    }
+    (sr,sg,sb)
+}
+
+struct PathPair10 {
+    tr:simd<f32,8>,tg:simd<f32,8>,tb:simd<f32,8>,tt:simd<f32,8>,depth:simd<f32,8>,
+    fr:simd<f32,8>,fg:simd<f32,8>,fb:simd<f32,8>,ft:simd<f32,8>
+}
+
+// Interleaved Gradient Noise (Jimenez 2014): eliminates both white-noise clumping and Bayer grid patterns!
+@inline(always)
+priv fn ign10(x:u64,y:u64) -> f32 {
+    fract(52.9829189*fract(0.06711056*x.to_f32()+0.00583715*y.to_f32()))
+}
+
+priv fn sky_path10_x8(v:SkyView9,rx:simd<f32,8>,ry:simd<f32,8>,rz:simd<f32,8>,
+                       scatter:simd<f32,8>,stop:f32,fg_stop:f32,want_fg:bool,
+                       jit:simd<f32,8>,cells:[u16],sea:bool) -> PathPair10 {
+    let z8=splat8(0.0);let one=splat8(1.0)
+    if cells.len()==0 {
+        return PathPair10 {tr:z8,tg:z8,tb:z8,tt:one,depth:splat8(98.0),fr:z8,fg:z8,fb:z8,ft:one}
+    }
+    let ox=if sea {-17.385f32} else {-20.9425f32}
+    let oy=if sea {177.115f32} else {-4.9425f32}
+    let oz=if sea {-2.885f32} else {-12.9425f32}
+    let inv_cell=splat8(if sea {1.0/0.345} else {1.0/0.23})
+    let lim_x=if sea {121.0f32} else {183.0f32}
+    let lim_y=if sea {793.0f32} else {1191.0f32}
+    let lim_z=if sea {87.0f32} else {131.0f32}
+    let nx=if sea {122u64} else {184u64}
+    let plane=if sea {10736u64} else {24288u64}
+    let lit_r=splat8(0.83)+splat8(0.69)*scatter
+    let lit_g=splat8(0.498)+splat8(0.42)*scatter
+    let lit_b=splat8(0.50)+splat8(0.17)*scatter
+    let wx=splat8(0.31*v.clock);let wy=splat8(0.09*v.clock);let wz=splat8(0.12*v.clock)
+    let ex=splat8(v.eye.x);let ey=splat8(v.eye.y);let ez=splat8(v.eye.z)
+    let crossfade=(v.chase>0.0 && v.chase<1.0) || (v.ocean>0.0 && v.ocean<1.0)
+    let hop=if crossfade {0.31f32} else {0.22f32}
+    let step_grow=if crossfade {0.025f32} else {0.018f32}
+    let step_cap=if crossfade {1.05f32} else {0.76f32}
+    let d=splat8(0.21)+splat8(hop)*jit
+    let d_scalar=0.21f32
+    let depth=z8;let through=one
+    let tr=z8;let tg=z8;let tb=z8
+    let fr=z8;let fg=z8;let fb=z8;let ft=one
+    let fg_v=splat8(fg_stop)
+    let parting=v.clock>31.32
+    while d_scalar<stop && std.simd.boolx8.any((d<splat8(stop))&(through>splat8(0.018))) {
+        let step_s=hop+lo(step_cap,step_grow*d_scalar)
+        let step=splat8(step_s)
+        let px=std.simd.f32x8.fma(rx,d,ex)
+        let py=std.simd.f32x8.fma(ry,d,ey)
+        let pz=std.simd.f32x8.fma(rz,d,ez)
+        if parting {
+            let fx=px-splat8(3.66);let fz=pz-splat8(12.26)
+            let kv=splat8(v.clock-31.32)-splat8(0.013)*(py-splat8(321.0))
+            let fl=std.simd.f32x8.sqrt(fx*fx+fz*fz)
+            let uk=sat_x8((kv-splat8(0.023))*splat8(1.0/(0.78-0.023)))
+            let sm=uk*uk*uk*(splat8(10.0)+uk*(splat8(6.0)*uk-splat8(15.0)))
+            let pf=splat8(0.49)*sm*ease_x8(13.0,1.0,fl)
+            px=px-fx*pf;pz=pz-fz*pf
+        }
+        let gx=(px-splat8(ox))*inv_cell;let gy=(py-splat8(oy))*inv_cell;let gz=(pz-splat8(oz))*inv_cell
+        let gxa=std.simd.f32x8.to_array(gx);let gya=std.simd.f32x8.to_array(gy);let gza=std.simd.f32x8.to_array(gz)
+        let tha=std.simd.f32x8.to_array(through)
+        let dax:[f32;8]=[0.0;8];let day:[f32;8]=[0.0;8]
+        let any_in=false;let any_hit=false
+        for l in 0u64..8 {
+            let x=gxa[l];let y=gya[l];let z=gza[l]
+            if x<0.0 || y<0.0 || z<0.0 || x>=lim_x || y>=lim_y || z>=lim_z {continue}
+            any_in=true
+            if tha[l]<=0.012 {continue}
+            let idx=(x+0.5).to_u64()+nx*(z+0.5).to_u64()+plane*(y+0.5).to_u64()
+            if (cells[idx]&255)<2 {continue}
+            let (dx,dy)=sky_tex10(cells,nx,plane,x,z,y)
+            dax[l]=dx;day[l]=dy;any_hit=true
+        }
+        if !any_in && d_scalar>4.0 {break}
+        if any_hit {
+            let dv=std.simd.f32x8.from_array(dax)
+            let lv=std.simd.f32x8.from_array(day)
+            let cx=px*splat8(4.62)+wx;let cy=py*splat8(4.62)+wy;let cz=pz*splat8(4.62)+wz
+            let n0=noise_x8(cx,cy,cz)
+            let n1=noise_x8(cx*splat8(2.24)+splat8(11.0),cy*splat8(2.24)+splat8(3.0),cz*splat8(2.24)+splat8(6.0))
+            let f=std.simd.f32x8.fma(splat8(0.52),n1,n0)
+            let density=dv+splat8(0.18)*f
+            let active=(density>=splat8(0.008))&(dv>z8)&(d<splat8(stop))
+            if std.simd.boolx8.any(active) {
+                let alpha=std.simd.f32x8.select(active,through*(one-exp_neg_x8(step*splat8(3.55)*sat_x8(density)*ease_x8(0.0,0.168,dv))),z8)
+                let nl=noise_x8(px*splat8(1.9),py*splat8(1.9),pz*splat8(1.9))
+                let lval=sat_x8(lv+splat8(0.123)*f+splat8(0.10)*nl)
+                let silver=lval*lval*(splat8(0.97)+scatter)
+                let el=ease_x8(0.008,0.66,lval);let ez=ease_x8(-4.0,3.0,pz);let ed=ease_x8(0.0,49.0,d)*splat8(0.74)
+                let cr=mix_x8(mix_x8(splat8(0.051),splat8(0.501),el)+splat8(1.21)*silver+splat8(0.048)*ez,lit_r,ed)
+                let cg=mix_x8(mix_x8(splat8(0.053),splat8(0.354),el)+splat8(0.91)*silver+splat8(0.034)*ez,lit_g,ed)
+                let cb=mix_x8(mix_x8(splat8(0.133),splat8(0.359),el)+splat8(0.587)*silver+splat8(0.054)*ez,lit_b,ed)
+                let sc_term=scatter*(splat8(0.12)+splat8(0.58)*lval)+splat8(0.10)*sat_x8(f+splat8(0.16))*lval
+                cr=cr+sc_term;cg=cg+splat8(0.574)*sc_term;cb=cb+splat8(0.217)*sc_term
+                tr=std.simd.f32x8.fma(cr,alpha,tr)
+                tg=std.simd.f32x8.fma(cg,alpha,tg)
+                tb=std.simd.f32x8.fma(cb,alpha,tb)
+                depth=std.simd.f32x8.fma(d,alpha,depth)
+                through=through-alpha
+                if want_fg && d_scalar<=fg_stop {
+                    let in_fg=d<=fg_v
+                    if std.simd.boolx8.any(in_fg) {
+                        fr=std.simd.f32x8.select(in_fg,tr,fr)
+                        fg=std.simd.f32x8.select(in_fg,tg,fg)
+                        fb=std.simd.f32x8.select(in_fg,tb,fb)
+                        ft=std.simd.f32x8.select(in_fg,through,ft)
+                    }
+                }
+            }
+        }
+        let adv=if !any_hit && d_scalar>3.0 {step_s*1.40} else {step_s}
+        d=d+splat8(adv);d_scalar+=adv
+    }
+    PathPair10 {tr,tg,tb,tt:through,depth:std.simd.f32x8.fma(splat8(98.0),through,depth),fr,fg,fb,ft}
+}
+
+priv fn sky_step10_x8(v:SkyView9,px:simd<f32,8>,pz:simd<f32,8>,stop_v:simd<f32,8>,
+                      jit:simd<f32,8>,shoes:V) -> (simd<f32,8>,simd<f32,8>,simd<f32,8>,simd<f32,8>,simd<f32,8>) {
+    let z8=splat8(0.0);let one=splat8(1.0)
+    let x=(px-splat8(1347.0))*splat8(1.0/326.0)
+    let dissolve=smooth(11.01,11.75,v.clock)
+    let on=smooth(7.9,8.36,v.clock)*(1.0-dissolve)
+    let mask=splat8(on)*ease_x8(1.24,0.7,std.simd.f32x8.abs(x))*ease_x8(215.0,320.0,pz)
+    let active=(std.simd.f32x8.abs(x)<=splat8(1.24))&(pz<=splat8(500.0))&(pz>=splat8(215.0))&(stop_v>=splat8(-235.0))&(mask>=splat8(0.002))
+    if !std.simd.boolx8.any(active) {return (z8,z8,z8,one,z8)}
+    let mask_a=std.simd.f32x8.select(active,mask,z8)
+    let shadow=(bell_x8((px-splat8(shoes.x))*splat8(1.0/48.0))+bell_x8((px-splat8(shoes.y))*splat8(1.0/48.0)))*
+               splat8(fast_bell((shoes.z-439.0)/34.0))*bell_x8((pz-splat8(439.0))*splat8(1.0/16.0))
+    let end_v=std.simd.f32x8.min(splat8(186.0),stop_v)
+    let end_max=std.simd.f32x8.reduce_max(end_v)
+    let ptx=px-splat8(23.0*v.clock);let ptz=pz+splat8(140.0*dissolve)
+    let edge0=splat8(445.0)-splat8(30.0)*x*x-ptz
+    let y=splat8(-185.0)+splat8(14.0)*jit
+    let y_s=-185.0f32
+    let through=one
+    let sr=z8;let sg=z8;let sb=z8
+    while y_s<end_max && std.simd.boolx8.any((y<end_v)&(through>splat8(0.018))&active) {
+        let dy=y-splat8(33.0)
+        let edge=edge0-splat8(0.0039)*dy*dy
+        let n=noise_x8(ptx*splat8(0.023)+splat8(0.36*v.clock),y*splat8(0.023)+splat8(0.12*v.clock),ptz*splat8(0.023))
+        let m=noise_x8(ptx*splat8(0.047)+splat8(1.12)*n,y*splat8(0.047)+splat8(1.12)*n,ptz*splat8(0.047)+splat8(1.12)*n)
+        let alpha=std.simd.f32x8.select((y<end_v)&active,splat8(0.64)*ease_x8(-13.0,22.0,edge+splat8(11.0)*n+splat8(8.5)*m),z8)
+        if std.simd.boolx8.any(alpha>z8) {
+            let lit=sat_x8(splat8(0.74)+splat8(0.27)*n+splat8(0.29)*m-splat8(0.0061)*edge-splat8(0.44)*shadow)
+            let l2=lit*lit
+            let cr=mix_x8(splat8(0.169),splat8(1.94),l2)
+            let cg=mix_x8(splat8(0.141),splat8(1.37),l2)
+            let cb=mix_x8(splat8(0.218),splat8(0.87),l2)
+            let wt=through*alpha
+            sr=std.simd.f32x8.fma(cr,wt,sr)
+            sg=std.simd.f32x8.fma(cg,wt,sg)
+            sb=std.simd.f32x8.fma(cb,wt,sb)
+            through=through*(one-alpha)
+        }
+        y=y+splat8(14.0);y_s+=14.0
+    }
+    (sr,sg,sb,through,mask_a)
+}
+
+// Single-pass unified sky + foreground mist + step shelf!
+// Zero per-frame heap allocations; skips occluded background rays behind opaque actors!
+fn sky_composite10(mut film:Film10,vols:SkyData9,time_sec:f32,q:[f32],clouds_on:bool) needs {std.tasks.Tasks} {
+    let w=film.w;let h=film.h
+    let sw=film.sky_w;let sh=film.sky_h
+    let v=sky_view_at10(time_sec,q)
+    let step_on=clouds_on && v.clock>7.9 && v.clock<11.75
+    let do_fg_mist=clouds_on && v.chase<1.0 && v.vanish<0.993
+    let px_ro=film.px.view_of()
+    // Shoe contact probe (subsampled every 4px -> <0.02 ms)
+    let shoes=V {}
+    if step_on {
+        let split=if q.len()>28 {q[28]} else {1347.0f32}
+        let left=vec(-5000.0,0.0,1.0e8);let right=left
+        let row=0u64
+        while row<h {
+            let y=(row.to_f32()+0.5)/h.to_f32()
+            let col=0u64
+            while col<w {
+                if px_ro[row*w+col].grp==3 {
+                    let p=sky_stage9(v,(col.to_f32()+0.5)/w.to_f32(),y)
+                    if p.x<split {if p.z<left.z {left=p}}
+                    else if p.z<right.z {right=p}
+                }
+                col+=4
+            }
+            row+=4
+        }
+        shoes=vec(left.x,right.x,lo(left.z,right.z))
+    }
+    // Pass 1: Zero-alloc 576x324 Quincunx Checkerboard AVX2 raymarch!
+    // Marches exact Flight 0.9 resolution (576x324 >= 560x315) on (cx+sy)&1 == 0!
+    let chase_fg_stop=lo(66.0,v.stop)
+    let chase_fg=clouds_on && v.chase>0.0
+    std.tasks.par_for_chunks_mut<SkyCell10>(mut film.sky_cells,sw*2,|band:u64,mut part:[SkyCell10]| {
+        let r0=band*2
+        let rows=part.len()/sw
+        let inv_sw=1.0/sw.to_f32();let inv_sh=1.0/sh.to_f32()
+        let z8=splat8(0.0);let one=splat8(1.0)
+        for row in 0u64..rows {
+            let sy_i=r0+row
+            let y=(sy_i.to_f32()+0.5)*inv_sh
+            let by=(0.5-y)*v.span*0.5625
+            let fy_c=(sy_i*h+h/2)/sh
+            let fy0=if fy_c>=3 {fy_c-3} else {0u64}
+            let fy1=if fy_c+4<h {fy_c+4} else {h-1}
+            let col_base=sy_i&1
+            let col=0u64
+            while col+16<=sw {
+                let xa:[f32;8]=[0.0;8]
+                let ja:[f32;8]=[0.0;8]
+                let fg_z:[f32;8]=[-1.0e8;8]
+                let bg_z:[f32;8]=[-1.0e8;8]
+                let step_z:[f32;8]=[186.0;8]
+                let any_bg=false
+                let any_chase_fg=false
+                for l in 0u64..8 {
+                    let cx=col+col_base+l*2
+                    xa[l]=(cx.to_f32()+0.5)*inv_sw
+                    ja[l]=0.16+0.68*ign10(cx,sy_i)
+                    let fx_c=(cx*w+w/2)/sw
+                    let fx0=if fx_c>=3 {fx_c-3} else {0u64}
+                    let fx1=if fx_c+4<w {fx_c+4} else {w-1}
+                    let p0=px_ro[fy_c*w+fx_c]
+                    let p1=px_ro[fy0*w+fx0];let p2=px_ro[fy0*w+fx1]
+                    let p3=px_ro[fy1*w+fx0];let p4=px_ro[fy1*w+fx1]
+                    let has_sky=p0.grp>=5 || p1.grp>=5 || p2.grp>=5 || p3.grp>=5 || p4.grp>=5
+                    if has_sky {bg_z[l]=3400.0;any_bg=true}
+                    if p0.grp<=1 || p1.grp<=1 || p2.grp<=1 || p3.grp<=1 || p4.grp<=1 {any_chase_fg=true}
+                    let fz=-1.0e8f32
+                    if p0.grp<5 {
+                        fz=p0.z
+                    } else {
+                        let best=1.0e8f32
+                        if p1.grp<5 && p1.z<best {best=p1.z}
+                        if p2.grp<5 && p2.z<best {best=p2.z}
+                        if p3.grp<5 && p3.z<best {best=p3.z}
+                        if p4.grp<5 && p4.z<best {best=p4.z}
+                        if best<1.0e7 {fz=best}
+                    }
+                    fg_z[l]=fz
+                    if fz> -1.0e7 {step_z[l]=lo(186.0,fz)}
+                }
+                let xv=std.simd.f32x8.from_array(xa)
+                let jit=std.simd.f32x8.from_array(ja)
+                let cr=z8;let cg=z8;let cb=z8;let dp=splat8(98.0)
+                let f_mr=z8;let f_mg=z8;let f_mb=z8;let f_mt=one
+                let f_sr=z8;let f_sg=z8;let f_sb=z8;let f_st=one;let f_sm=z8
+                if v.chase<1.0 {
+                    let av=(xv-splat8(0.5))*splat8(v.span)
+                    let sx=splat8(v.aim.x)+av*splat8(v.c)-splat8(by*v.s)
+                    let sz=splat8(v.aim.z)+av*splat8(v.s)+splat8(by*v.c)
+                    if clouds_on {
+                        let mp=sky_mist_dual10_x8(v,vols,sx,sz,std.simd.f32x8.from_array(fg_z),std.simd.f32x8.from_array(bg_z),jit)
+                        let ar=z8;let ag=z8;let ab=z8
+                        if any_bg && std.simd.boolx8.any(mp.bt>splat8(0.012)) {
+                            let (r0a,g0a,b0a)=sky_air10_x8(v,xv,y,sx,sz)
+                            ar=r0a;ag=g0a;ab=b0a
+                        }
+                        cr=std.simd.f32x8.fma(ar,mp.bt,mp.br)
+                        cg=std.simd.f32x8.fma(ag,mp.bt,mp.bg)
+                        cb=std.simd.f32x8.fma(ab,mp.bt,mp.bb)
+                        f_mr=mp.fr;f_mg=mp.fg;f_mb=mp.fb;f_mt=mp.ft
+                    } else if any_bg {
+                        let (r0a,g0a,b0a)=sky_air10_x8(v,xv,y,sx,sz)
+                        cr=r0a;cg=g0a;cb=b0a
+                    }
+                    if step_on {
+                        let (sr1,sg1,sb1,st1,sm1)=sky_step10_x8(v,sx,sz,std.simd.f32x8.from_array(step_z),jit,shoes)
+                        f_sr=sr1;f_sg=sg1;f_sb=sb1;f_st=st1;f_sm=sm1
+                    }
+                }
+                if v.chase>0.0 && (any_bg || (clouds_on && any_chase_fg)) {
+                    let bx=(xv-splat8(0.5))*splat8(v.width)
+                    let bz=splat8((0.5-y)*v.width*0.5625)
+                    let rrx=splat8(v.lens.x.x)*bx+splat8(v.lens.y.x)+splat8(v.lens.z.x)*bz
+                    let rry=splat8(v.lens.x.y)*bx+splat8(v.lens.y.y)+splat8(v.lens.z.y)*bz
+                    let rrz=splat8(v.lens.x.z)*bx+splat8(v.lens.y.z)+splat8(v.lens.z.z)*bz
+                    let invr=one/std.simd.f32x8.max(std.simd.f32x8.sqrt(rrx*rrx+rry*rry+rrz*rrz),splat8(1.0e-7))
+                    let dx=rrx*invr;let dy=rry*invr;let dz=rrz*invr
+                    let facing=dx*splat8(v.light.x)+dy*splat8(v.light.y)+dz*splat8(v.light.z)
+                    let glare=std.simd.f32x8.max(z8,one-facing)
+                    let scatter=splat8(0.28)/(one+glare*splat8(14.0))+splat8(0.91)/(one+glare*splat8(196.0))
+                    let march_stop=if any_bg {66.0f32} else {chase_fg_stop}
+                    let hr=z8;let hg=z8;let hb=z8;let hd=splat8(98.0)
+                    let cmr=z8;let cmg=z8;let cmb=z8;let cmt=one
+                    if clouds_on {
+                        let ptr=z8;let ptg=z8;let ptb=z8;let ptt=one
+                        if v.ocean<1.0 {
+                            let pb=sky_path10_x8(v,rrx,rry,rrz,scatter,march_stop,chase_fg_stop,any_chase_fg,jit,vols.banks,false)
+                            ptr=pb.tr;ptg=pb.tg;ptb=pb.tb;ptt=pb.tt;hd=pb.depth
+                            cmr=pb.fr;cmg=pb.fg;cmb=pb.fb;cmt=pb.ft
+                        }
+                        if v.ocean>0.0 {
+                            let po=sky_path10_x8(v,rrx,rry,rrz,scatter,march_stop,chase_fg_stop,any_chase_fg,jit,vols.ocean,true)
+                            if v.ocean>=1.0 {
+                                ptr=po.tr;ptg=po.tg;ptb=po.tb;ptt=po.tt;hd=po.depth
+                                cmr=po.fr;cmg=po.fg;cmb=po.fb;cmt=po.ft
+                            } else {
+                                let oc=splat8(v.ocean)
+                                ptr=mix_x8(ptr,po.tr,oc);ptg=mix_x8(ptg,po.tg,oc);ptb=mix_x8(ptb,po.tb,oc)
+                                ptt=mix_x8(ptt,po.tt,oc);hd=mix_x8(hd,po.depth,oc)
+                                cmr=mix_x8(cmr,po.fr,oc);cmg=mix_x8(cmg,po.fg,oc);cmb=mix_x8(cmb,po.fb,oc);cmt=mix_x8(cmt,po.ft,oc)
+                            }
+                        }
+                        if any_bg {
+                            let dr=z8;let dg=z8;let db=z8
+                            if std.simd.boolx8.any(ptt>splat8(0.012)) {
+                                let (d0r,d0g,d0b)=sky_dome10_x8(v,dx,dy,dz,facing)
+                                dr=d0r;dg=d0g;db=d0b
+                            }
+                            hr=std.simd.f32x8.fma(dr,ptt,ptr)
+                            hg=std.simd.f32x8.fma(dg,ptt,ptg)
+                            hb=std.simd.f32x8.fma(db,ptt,ptb)
+                        }
+                    } else if any_bg {
+                        let (d0r,d0g,d0b)=sky_dome10_x8(v,dx,dy,dz,facing)
+                        hr=d0r;hg=d0g;hb=d0b
+                    }
+                    let ch=splat8(v.chase)
+                    cr=mix_x8(cr,hr,ch);cg=mix_x8(cg,hg,ch);cb=mix_x8(cb,hb,ch);dp=hd
+                    if v.chase>=0.999 {
+                        f_mr=cmr;f_mg=cmg;f_mb=cmb;f_mt=cmt
+                    }
+                }
+                let ra=std.simd.f32x8.to_array(cr);let ga=std.simd.f32x8.to_array(cg)
+                let ba=std.simd.f32x8.to_array(cb);let da=std.simd.f32x8.to_array(dp)
+                let mra=std.simd.f32x8.to_array(f_mr);let mga=std.simd.f32x8.to_array(f_mg)
+                let mba=std.simd.f32x8.to_array(f_mb);let mta=std.simd.f32x8.to_array(f_mt)
+                let sra=std.simd.f32x8.to_array(f_sr);let sga=std.simd.f32x8.to_array(f_sg)
+                let sba=std.simd.f32x8.to_array(f_sb);let sta=std.simd.f32x8.to_array(f_st)
+                let sma=std.simd.f32x8.to_array(f_sm)
+                let base_r=row*sw+col+col_base
+                for l in 0u64..8 {
+                    part[base_r+l*2]=SkyCell10 {
+                        r:ra[l],g:ga[l],b:ba[l],depth:da[l],
+                        mr:mra[l],mg:mga[l],mb:mba[l],mt:mta[l],
+                        sr:sra[l],sg:sga[l],sb:sba[l],st:sta[l],sm:sma[l]
+                    }
+                }
+                col+=16
+            }
+        }
+    })
+    // Pass 2: Edge-preserving quincunx checkerboard reconstruction + anti-jitter polish
+    // into compact 16-byte SkyBg10 (and SkyFg10 / SkyStep10 only when active)!
+    let raw_ro=film.sky_cells.view_of()
+    let has_depth=v.chase>0.0
+    std.tasks.par_for_chunks_mut<SkyBg10>(mut film.sky_bg,sw*8,|band:u64,mut dst:[SkyBg10]| {
+        let r0=band*8
+        let rows=dst.len()/sw
+        for r in 0u64..rows {
+            let y=r0+r
+            let yu=if y>0 {y-1} else {y+1}
+            let yd=if y+1<sh {y+1} else {y-1}
+            let row_c=y*sw;let row_u=yu*sw;let row_d=yd*sw
+            let drow=r*sw
+            for x in 0u64..sw {
+                let xl=if x>0 {x-1} else {x+1}
+                let xr=if x+1<sw {x+1} else {x-1}
+                if ((x+y)&1)==0 {
+                    // Traced pixel: subtle depth-aware diagonal anti-jitter blend
+                    let c=raw_ro[row_c+x]
+                    if !has_depth || y==0 || y+1>=sh || x==0 || x+1>=sw {
+                        dst[drow+x]=SkyBg10 {r:c.r,g:c.g,b:c.b,depth:c.depth}
+                    } else {
+                        let a0=raw_ro[row_u+xl];let a1=raw_ro[row_u+xr]
+                        let a2=raw_ro[row_d+xl];let a3=raw_ro[row_d+xr]
+                        let w0=0.07/(1.0+0.4*absf(a0.depth-c.depth))
+                        let w1=0.07/(1.0+0.4*absf(a1.depth-c.depth))
+                        let w2=0.07/(1.0+0.4*absf(a2.depth-c.depth))
+                        let w3=0.07/(1.0+0.4*absf(a3.depth-c.depth))
+                        let wc=1.0-(w0+w1+w2+w3)
+                        dst[drow+x]=SkyBg10 {
+                            r:c.r*wc+a0.r*w0+a1.r*w1+a2.r*w2+a3.r*w3,
+                            g:c.g*wc+a0.g*w0+a1.g*w1+a2.g*w2+a3.g*w3,
+                            b:c.b*wc+a0.b*w0+a1.b*w1+a2.b*w2+a3.b*w3,
+                            depth:c.depth
+                        }
+                    }
+                } else {
+                    // Untraced checkerboard pixel: reconstruct from 4 orthogonal traced neighbors!
+                    let cl=raw_ro[row_c+xl];let cr2=raw_ro[row_c+xr]
+                    let cu=raw_ro[row_u+x];let cd=raw_ro[row_d+x]
+                    if !has_depth {
+                        dst[drow+x]=SkyBg10 {
+                            r:(cl.r+cr2.r+cu.r+cd.r)*0.25,
+                            g:(cl.g+cr2.g+cu.g+cd.g)*0.25,
+                            b:(cl.b+cr2.b+cu.b+cd.b)*0.25,
+                            depth:98.0
+                        }
+                    } else {
+                        let dm=(cl.depth+cr2.depth+cu.depth+cd.depth)*0.25
+                        let wl=1.0/(1.0+0.25*absf(cl.depth-dm))
+                        let wr=1.0/(1.0+0.25*absf(cr2.depth-dm))
+                        let wu=1.0/(1.0+0.25*absf(cu.depth-dm))
+                        let wd=1.0/(1.0+0.25*absf(cd.depth-dm))
+                        let inv=1.0/(wl+wr+wu+wd)
+                        dst[drow+x]=SkyBg10 {
+                            r:(cl.r*wl+cr2.r*wr+cu.r*wu+cd.r*wd)*inv,
+                            g:(cl.g*wl+cr2.g*wr+cu.g*wu+cd.g*wd)*inv,
+                            b:(cl.b*wl+cr2.b*wr+cu.b*wu+cd.b*wd)*inv,
+                            depth:(cl.depth*wl+cr2.depth*wr+cu.depth*wu+cd.depth*wd)*inv
+                        }
+                    }
+                }
+            }
+        }
+    })
+    if do_fg_mist || chase_fg {
+        std.tasks.par_for_chunks_mut<SkyFg10>(mut film.sky_fg,sw*8,|band:u64,mut dst:[SkyFg10]| {
+            let r0=band*8
+            let rows=dst.len()/sw
+            for r in 0u64..rows {
+                let y=r0+r
+                let yu=if y>0 {y-1} else {y+1}
+                let yd=if y+1<sh {y+1} else {y-1}
+                let row_c=y*sw;let row_u=yu*sw;let row_d=yd*sw
+                let drow=r*sw
+                for x in 0u64..sw {
+                    if ((x+y)&1)==0 {
+                        let c=raw_ro[row_c+x]
+                        dst[drow+x]=SkyFg10 {mr:c.mr,mg:c.mg,mb:c.mb,mt:c.mt}
+                    } else {
+                        let xl=if x>0 {x-1} else {x+1}
+                        let xr=if x+1<sw {x+1} else {x-1}
+                        let cl=raw_ro[row_c+xl];let cr2=raw_ro[row_c+xr]
+                        let cu=raw_ro[row_u+x];let cd=raw_ro[row_d+x]
+                        dst[drow+x]=SkyFg10 {
+                            mr:(cl.mr+cr2.mr+cu.mr+cd.mr)*0.25,
+                            mg:(cl.mg+cr2.mg+cu.mg+cd.mg)*0.25,
+                            mb:(cl.mb+cr2.mb+cu.mb+cd.mb)*0.25,
+                            mt:(cl.mt+cr2.mt+cu.mt+cd.mt)*0.25
+                        }
+                    }
+                }
+            }
+        })
+    }
+    if step_on {
+        std.tasks.par_for_chunks_mut<SkyStep10>(mut film.sky_step,sw*8,|band:u64,mut dst:[SkyStep10]| {
+            let r0=band*8
+            let rows=dst.len()/sw
+            for r in 0u64..rows {
+                let y=r0+r
+                let yu=if y>0 {y-1} else {y+1}
+                let yd=if y+1<sh {y+1} else {y-1}
+                let row_c=y*sw;let row_u=yu*sw;let row_d=yd*sw
+                let drow=r*sw
+                for x in 0u64..sw {
+                    if ((x+y)&1)==0 {
+                        let c=raw_ro[row_c+x]
+                        dst[drow+x]=SkyStep10 {sr:c.sr,sg:c.sg,sb:c.sb,st:c.st,sm:c.sm}
+                    } else {
+                        let xl=if x>0 {x-1} else {x+1}
+                        let xr=if x+1<sw {x+1} else {x-1}
+                        let cl=raw_ro[row_c+xl];let cr2=raw_ro[row_c+xr]
+                        let cu=raw_ro[row_u+x];let cd=raw_ro[row_d+x]
+                        dst[drow+x]=SkyStep10 {
+                            sr:(cl.sr+cr2.sr+cu.sr+cd.sr)*0.25,
+                            sg:(cl.sg+cr2.sg+cu.sg+cd.sg)*0.25,
+                            sb:(cl.sb+cr2.sb+cu.sb+cd.sb)*0.25,
+                            st:(cl.st+cr2.st+cu.st+cd.st)*0.25,
+                            sm:(cl.sm+cr2.sm+cu.sm+cd.sm)*0.25
+                        }
+                    }
+                }
+            }
+        })
+    }
+    // Pass 3: Fast bilinear composite from compact 16-byte SkyBg10/SkyFg10 onto Film10.px!
+    let wf=w.to_f32();let hf=h.to_f32()
+    let swf=sw.to_f32();let shf=sh.to_f32()
+    let bg_ro=film.sky_bg.view_of()
+    let fg_ro=film.sky_fg.view_of()
+    let st_ro=film.sky_step.view_of()
+    let chase_haze=ease(2.0,35.0,v.stop)*0.47
+    std.tasks.par_for_chunks_mut<Pixel10>(mut film.px,w*8,|band:u64,mut part:[Pixel10]| {
+        let rows=part.len()/w
+        for r in 0u64..rows {
+            let y_i=band*8+r
+            let fy=hi(0.0,lo((sh-1).to_f32(),(y_i.to_f32()+0.5)*shf/hf-0.5))
+            let sy0=fy.to_u64()
+            let sy1=if sy0+1<sh {sy0+1} else {sy0}
+            let ty=fract(fy)
+            let off0=sy0*sw;let off1=sy1*sw
+            let dx_step=swf/wf
+            let fx_cur=0.5*dx_step-0.5
+            let max_fx=swf-1.001
+            for x_i in 0u64..w {
+                let k=r*w+x_i
+                let p=part[k]
+                let fx=if fx_cur<0.0 {0.0f32} else if fx_cur>max_fx {max_fx} else {fx_cur}
+                fx_cur+=dx_step
+                let left=fx.to_u64()
+                let tx=fx-left.to_f32()
+                let i00=off0+left;let i01=i00+1
+                let i10=off1+left;let i11=i10+1
+                if p.grp>=5 {
+                    let a=bg_ro[i00];let b=bg_ro[i01];let c=bg_ro[i10];let d=bg_ro[i11]
+                    let cr=mixf(mixf(a.r,b.r,tx),mixf(c.r,d.r,tx),ty)
+                    let cg=mixf(mixf(a.g,b.g,tx),mixf(c.g,d.g,tx),ty)
+                    let cb=mixf(mixf(a.b,b.b,tx),mixf(c.b,d.b,tx),ty)
+                    let col=vec(cr,cg,cb)
+                    if has_depth {
+                        p.z=930.0*mixf(mixf(a.depth,b.depth,tx),mixf(c.depth,d.depth,tx),ty)
+                    }
+                    if step_on {
+                        let sa=st_ro[i00];let sb=st_ro[i01];let sc=st_ro[i10];let sd=st_ro[i11]
+                        let sm=mixf(mixf(sa.sm,sb.sm,tx),mixf(sc.sm,sd.sm,tx),ty)
+                        if sm>0.001 {
+                            let sr=mixf(mixf(sa.sr,sb.sr,tx),mixf(sc.sr,sd.sr,tx),ty)
+                            let sg=mixf(mixf(sa.sg,sb.sg,tx),mixf(sc.sg,sd.sg,tx),ty)
+                            let sb2=mixf(mixf(sa.sb,sb.sb,tx),mixf(sc.sb,sd.sb,tx),ty)
+                            let st=mixf(mixf(sa.st,sb.st,tx),mixf(sc.st,sd.st,tx),ty)
+                            let stc=vec(sr+col.x*st,sg+col.y*st,sb2+col.z*st)
+                            col=mix(col,stc,sm)
+                        }
+                    }
+                    p.r=col.x;p.g=col.y;p.b=col.z
+                    part[k]=p
+                } else {
+                    let col=vec(p.r,p.g,p.b)
+                    if do_fg_mist {
+                        let a=fg_ro[i00];let b=fg_ro[i01];let c=fg_ro[i10];let d=fg_ro[i11]
+                        let mr=mixf(mixf(a.mr,b.mr,tx),mixf(c.mr,d.mr,tx),ty)
+                        let mg=mixf(mixf(a.mg,b.mg,tx),mixf(c.mg,d.mg,tx),ty)
+                        let mb=mixf(mixf(a.mb,b.mb,tx),mixf(c.mb,d.mb,tx),ty)
+                        let mt=mixf(mixf(a.mt,b.mt,tx),mixf(c.mt,d.mt,tx),ty)
+                        col=vec(mr+col.x*mt,mg+col.y*mt,mb+col.z*mt)
+                    }
+                    if chase_fg && p.grp<=1 {
+                        let a=fg_ro[i00];let b=fg_ro[i01];let c=fg_ro[i10];let d=fg_ro[i11]
+                        let start_c=mix(vec(p.r,p.g,p.b),vec(0.57,0.418,0.48),chase_haze)
+                        let mr=mixf(mixf(a.mr,b.mr,tx),mixf(c.mr,d.mr,tx),ty)
+                        let mg=mixf(mixf(a.mg,b.mg,tx),mixf(c.mg,d.mg,tx),ty)
+                        let mb=mixf(mixf(a.mb,b.mb,tx),mixf(c.mb,d.mb,tx),ty)
+                        let mt=mixf(mixf(a.mt,b.mt,tx),mixf(c.mt,d.mt,tx),ty)
+                        let out_c=vec(mr+start_c.x*mt,mg+start_c.y*mt,mb+start_c.z*mt)
+                        let far=mix(start_c,out_c,0.84)
+                        col=mix(col,far,v.chase)
+                    }
+                    if step_on {
+                        let sa=st_ro[i00];let sb=st_ro[i01];let sc=st_ro[i10];let sd=st_ro[i11]
+                        let sm=mixf(mixf(sa.sm,sb.sm,tx),mixf(sc.sm,sd.sm,tx),ty)
+                        if sm>0.001 {
+                            let sr=mixf(mixf(sa.sr,sb.sr,tx),mixf(sc.sr,sd.sr,tx),ty)
+                            let sg=mixf(mixf(sa.sg,sb.sg,tx),mixf(sc.sg,sd.sg,tx),ty)
+                            let sb2=mixf(mixf(sa.sb,sb.sb,tx),mixf(sc.sb,sd.sb,tx),ty)
+                            let st=mixf(mixf(sa.st,sb.st,tx),mixf(sc.st,sd.st,tx),ty)
+                            let stc=vec(sr+col.x*st,sg+col.y*st,sb2+col.z*st)
+                            col=mix(col,stc,sm)
+                        }
+                    }
+                    p.r=col.x;p.g=col.y;p.b=col.z
+                    part[k]=p
+                }
+            }
+        }
+    })
+}

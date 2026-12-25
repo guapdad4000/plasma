@@ -1,0 +1,185 @@
+namespace plasma
+trait Shader { fn shade(scene: Self, i:u64, j:u64, size:u64, s:Samples) -> V }
+
+// Rows stay independent across both passes. The complete pilot image is
+// immutable until every horizontal and vertical edge test is finished.
+@derive(Copy)
+struct RenderOptions {
+    size: u64,
+    // Height stays in size so existing shaders preserve their field of view.
+    width: u64 = 0,
+    spp: u32,
+    workers: u64,
+    tolerance: f32 = 0.0,
+    seed: u32 = 0
+}
+struct FilmRow { colors: Vec<V>, edges: Vec<u8>, samples: u64, finite: bool }
+struct Frame { rows: Vec<FilmRow>, samples: u64 }
+fn contrast(delta: V, mean: V, tolerance: f32) -> bool {
+    let span = divv(delta,add(splat(0.04),vmax(mean,V {})))
+    hi(span.x,hi(span.y,span.z)) > tolerance
+}
+fn contrast_pair(a: V, b: V, t: f32) -> bool {
+    contrast(sub(vmax(a,b),vmin(a,b)),scale(add(a,b),0.5),t)
+}
+fn render_row<S: Shader>(scene: S, opt: RenderOptions, y: u64, pilot: [FilmRow], origin:u64) -> FilmRow {
+    let w = if opt.width == 0 {opt.size} else {opt.width}
+    let row = y-origin
+    let refine = pilot.len() > 0
+    let adaptive = opt.tolerance > 0.0 && opt.spp > 8
+    let colors: Vec<V> = Vec.with_capacity(w)
+    let edges: Vec<u8> = Vec.with_capacity(if adaptive && !refine {w} else {0})
+    let finite = true
+    let count: u64 = 0
+    let stop: u32 = if adaptive && !refine { 8 } else { opt.spp }
+    let first: u32 = if refine { 8 } else { 0 }
+    for x in 0u64..w {
+        let sum = V {}
+        if refine {
+            let v = pilot[row].colors[x]
+            if pilot[row].edges[x] == 0 &&
+               !(x > 0 && contrast_pair(v,pilot[row].colors[x-1],opt.tolerance)) &&
+               !(y > 0 && contrast_pair(v,pilot[row-1].colors[x],opt.tolerance)) &&
+               !(x+1 < w && contrast_pair(v,pilot[row].colors[x+1],opt.tolerance)) &&
+               !(y+1 < opt.size && contrast_pair(v,pilot[row+1].colors[x],opt.tolerance)) {
+                colors.push(v)
+                continue
+            }
+            sum = scale(v,8.0)
+        }
+        let pixel = hash32((y*w+x).to_u32() ^ opt.seed)
+        let low = splat(10.0)
+        let high = splat(-1.0e30)
+        for j in first..stop {
+            let raw = scene.shade(x,y,opt.size,Samples { pixel:pixel, step:j })
+            if !(raw.x+raw.y+raw.z).is_finite() { finite = false }
+            let c = vmin(raw,splat(10.0))
+            sum = add(sum,c)
+            if adaptive && !refine {
+                low = vmin(low,c)
+                high = vmax(high,c)
+            }
+        }
+        count += (stop-first).to_u64()
+        let mean = over(sum,stop.to_f32())
+        colors.push(mean)
+        if adaptive && !refine {
+            edges.push(if contrast(sub(high,low),mean,opt.tolerance) { 1 } else { 0 })
+        }
+    }
+    FilmRow { colors:move colors, edges:move edges, finite:finite, samples:count }
+}
+fn integrate<S: std.Shareable + Shader>(scene: S, opt: RenderOptions) -> Frame
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    if opt.size == 0 || opt.size > 8192 || opt.width > 8192 || opt.spp == 0 || opt.spp > 4096 ||
+       opt.workers == 0 || opt.workers > 128 || !(opt.tolerance >= 0.0 && opt.tolerance <= 1.0) {
+        fail std.Malformed { at:0 }
+    }
+    let pilot = std.tasks.for_n_bounded(opt.size,opt.workers,{ y =>
+        let empty: Vec<FilmRow> = []
+        render_row(scene,opt,y,empty,0)
+    })
+    let count: u64 = 0
+    for row in pilot {
+        if !row.finite { fail std.Malformed { at:1 } }
+        count += row.samples
+    }
+    if opt.spp <= 8 || opt.tolerance == 0.0 {
+        return Frame { rows:move pilot, samples:count }
+    }
+    let rows = std.tasks.for_n_bounded(opt.size,opt.workers,{ y =>
+        render_row(scene,opt,y,pilot,0)
+    })
+    for row in rows {
+        if !row.finite { fail std.Malformed { at:2 } }
+        count += row.samples
+    }
+    Frame { rows:move rows, samples:count }
+}
+
+// Print with a shoulder in linear light, then convert once to sRGB.
+fn print_channel(linear: f32) -> u8 {
+    let x = hi(linear,0.0)
+    if x > 0.56 { x = 1.0-0.44*(-((x-0.56)/0.44)).exp() }
+    let srgb = if x < 0.0031308 { 12.92*x } else { 1.055*x.pow(1.0f32/2.4f32)-0.055 }
+    lo(255.0,hi(0.0,255.0*srgb+0.5)).to_u8()
+}
+fn ppm(frame: Frame, w:u64, h:u64) -> std.bytes.Bytes fails { std.Malformed } {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || h != frame.rows.len() { fail std.Malformed { at:0 } }
+    let data = std.bytes.Bytes.with_capacity(3*w*h+32)
+    data.push_str("P6\n$w $h\n255\n")
+    for row in frame.rows {
+        if row.colors.len() != w { fail std.Malformed { at:1 } }
+        for c in row.colors {
+            if !(c.x+c.y+c.z).is_finite() { fail std.Malformed { at:2 } }
+            data.push_byte(print_channel(c.x))
+            data.push_byte(print_channel(c.y))
+            data.push_byte(print_channel(c.z))
+        }
+    }
+    data
+}
+
+// Keep a band of linear pilot pixels and a one-row halo on each side.
+// Move the two boundary rows forward rather than tracing overlap twice.
+// Refined linear rows are converted to sRGB immediately on the worker.
+struct Encoded { data:std.bytes.Bytes, samples:u64, finite:bool }
+fn blank_row() -> FilmRow { FilmRow {colors:[],edges:[],samples:0,finite:true} }
+fn encode_row(r:FilmRow) -> Encoded {
+    let data=std.bytes.Bytes.with_capacity(3*r.colors.len())
+    for c in r.colors {
+        data.push_byte(print_channel(c.x))
+        data.push_byte(print_channel(c.y))
+        data.push_byte(print_channel(c.z))
+    }
+    Encoded { data:move data, samples:r.samples, finite:r.finite }
+}
+fn integrate_ppm<S: std.Shareable + Shader>(scene:S,opt:RenderOptions) -> Encoded
+    needs {std.tasks.Tasks} fails {std.Malformed} {
+    let h=opt.size
+    let w=if opt.width==0 {h} else {opt.width}
+    if h==0 || h>8192 || w>8192 || opt.spp==0 || opt.spp>4096 || opt.workers==0 ||
+       opt.workers>128 || !(opt.tolerance>=0.0 && opt.tolerance<=1.0) {fail std.Malformed {at:0}}
+    let adaptive=opt.spp>8 && opt.tolerance>0.0
+    let data=std.bytes.Bytes.with_capacity(w*h*3+32)
+    data.push_str("P6\n$w $h\n255\n")
+    let samples:u64=0
+    let y:u64=0
+    let halo:Vec<FilmRow> = []
+    while y<h {
+        let band:u64=192
+        let end=if h-y<=band {h} else {y+band}
+        let origin=if y>0 && adaptive {y-1} else {y}
+        let pilot:Vec<FilmRow> = std.mem.replace(mut halo,[])
+        if adaptive {
+            let start=origin+pilot.len()
+            let limit=if end<h {end+1} else {end}
+            let fresh=std.tasks.for_n_bounded(limit-start,opt.workers,{ i =>
+                let empty:Vec<FilmRow> = []
+                render_row(scene,opt,start+i,empty,0)
+            })
+            for row in fresh {
+                if !row.finite {fail std.Malformed {at:1}}
+                samples+=row.samples
+            }
+            pilot.append_move(move fresh)
+        }
+        let rows=std.tasks.for_n_bounded(end-y,opt.workers,{ i =>
+            encode_row(render_row(scene,opt,y+i,pilot,origin))
+        })
+        for row in rows {
+            if !row.finite {fail std.Malformed {at:2}}
+            data.push_bytes(row.data.view_of())
+            samples+=row.samples
+        }
+        if end<h && adaptive {
+            for j in (pilot.len()-2)..pilot.len() {
+                let r=blank_row()
+                std.mem.swap(mut r,mut pilot[j])
+                halo.push(move r)
+            }
+        }
+        y=end
+    }
+    Encoded {data:move data,samples,finite:true}
+}

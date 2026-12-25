@@ -1,0 +1,146 @@
+namespace plasma
+
+fn scene_frame(j:Job,c:Controls) -> Encoded needs {std.tasks.Tasks} fails {std.Malformed} {
+    let name=j.name
+    let opt=j.opts
+    if name=="pinstripe" {
+        let shot=native_shot(c.time,c.yaw,j.lens)?
+        if !build(mut shot.mesh) {fail std.Malformed {at:0}}
+        return integrate_ppm(shot,opt)?
+    }
+    if name=="knot" || name=="glass" {return knot_frame(name,opt,c)?}
+    if name=="triangle" {return triangle_frame(name,opt,c)?}
+    if pop_name(name) {return pop_frame(name,opt,c)?}
+    if coin_name(name) {return coins_frame(name,opt,c)?}
+    if atelier_name(name) {
+        if j.mark.count==0 {return atelier_frame(name,opt,c)?}
+        let bottle=at_scene(name,c)?
+        bottle.mark=j.mark
+        return integrate_ppm(bottle,opt)?
+    }
+    if ruby_name(name) {return ruby_frame(name,opt,c)?}
+    if name=="nectar" {return nectar_frame(name,opt,c)?}
+    if lab_name(name) {return lab_frame(name,opt,c)?}
+    fail std.Malformed {at:1}
+}
+fn scene_mesh(n:str) -> Mesh fails {std.Malformed} {
+    if n=="pinstripe" {
+        let model=pinstripe()
+        let pose=walk_pose(model.anchors,-1.0)
+        return pose_mesh(move model,pose)
+    }
+    if n=="knot" || n=="glass" {return knot_mesh()}
+    if n=="triangle" {return triangle_mesh()}
+    if pop_name(n) {return pop_mesh(n)}
+    if coin_name(n) {return coins_mesh()}
+    if ruby_name(n) && n!="velvet" {return ruby_mesh()}
+    if atelier_name(n) {return atelier_mesh(n)?}
+    if n=="nectar" {return nectar_mesh()}
+    fail std.Malformed {at:1}
+}
+
+fn encode_to(file:std.sys.AtomicFile,j:Job,index:u64,f:Encoded)
+    needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let side=j.opts.size
+    let bytes=f.data.view_of()
+    let meta=ppm_layout(bytes)?
+    if !f.finite || meta.width!=side || meta.height!=side {fail std.Malformed {at:index}}
+    let frame=png_frame(bytes[meta.start..bytes.len()],side,side,index,j.count,j.fps)?
+    file.write_all(frame.view_of())?
+}
+fn write_png_movie(file:std.sys.AtomicFile,j:Job) -> u64
+    needs {std.tasks.Tasks,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let hdr=png_header(j.opts.size,j.opts.size,j.count)
+    file.write_all(hdr.view_of())?
+    let samples:u64=0
+    if j.count>1 && j.name=="pinstripe" {
+        let actor=pin_player()
+        for i in 0u64..j.count {
+            let c=animate_controls(j,i)
+            let f=pin_step(mut actor,c.time,c.yaw,j.lens,j.opts)?
+            encode_to(file,j,i,f)?
+            samples+=f.samples
+        }
+    } else if j.count>1 && j.name=="water" {
+        let player=LabWater {}
+        for i in 0u64..j.count {
+            let f=lab_water_frame(mut player,j.opts,animate_controls(j,i))?
+            encode_to(file,j,i,f)?
+            samples+=f.samples
+        }
+    } else if j.count>1 && ruby_name(j.name) {
+        let scene=ruby_scene(j.name,j.ctl)?
+        for i in 0u64..j.count {
+            if i>0 {ruby_reframe(mut scene,animate_controls(j,i))?}
+            let f=integrate_ppm(scene,j.opts)?
+            encode_to(file,j,i,f)?
+            samples+=f.samples
+        }
+    } else if j.count>1 && atelier_name(j.name) {
+        let scene=at_scene(j.name,j.ctl)?
+        scene.mark=j.mark
+        for i in 0u64..j.count {
+            if i>0 {at_reframe(mut scene,animate_controls(j,i))?}
+            let f=integrate_ppm(scene,j.opts)?
+            encode_to(file,j,i,f)?
+            samples+=f.samples
+        }
+    } else {
+        for i in 0u64..j.count {
+            let f=scene_frame(j,animate_controls(j,i))?
+            encode_to(file,j,i,f)?
+            samples+=f.samples
+        }
+    }
+    samples
+}
+
+fn save_job(j:Job,path:str) -> u64 needs {std.tasks.Tasks,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if j.mode=="mesh" {
+        let m=scene_mesh(j.name)?
+        if std.text.ends_with(path,".glb") {
+            let output=static_glb(m,if j.name=="crown" {"coins"} else {j.name})?
+            std.sys.Fs.write_atomic(path,output.view_of())?
+        } else {
+            let output=obj(m)?
+            std.sys.Fs.write_atomic(path,std.bytes.of_str(output))?
+        }
+        return 0
+    }
+    if j.mode=="rig" {
+        let data=export_glb(pinstripe())?
+        std.sys.Fs.write_atomic(path,data.view_of())?
+        return 0
+    }
+    if j.mode=="points" {
+        let data=lab_ply(j.name,j.ctl)?
+        std.sys.Fs.write_atomic(path,data.view_of())?
+        return 0
+    }
+    if std.text.ends_with(path,".ppm") {
+        let f=scene_frame(j,j.ctl)?
+        std.sys.Fs.write_atomic(path,f.data.view_of())?
+        return f.samples
+    }
+    let file=std.sys.AtomicFile.create(path,420)?
+    let n={
+        errdefer std.sys.AtomicFile.abort(move file)
+        write_png_movie(file,j)?
+    }
+    std.sys.AtomicFile.commit(move file)?
+    n
+}
+fn run_job(j:Job,path:str) needs {std.tasks.Tasks,std.sys.Clock,std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError,std.Malformed} {
+    let start=std.sys.Clock.now()
+    let samples=save_job(j,path)?
+    let elapsed=std.sys.Clock.now()-start
+    let mode=j.mode
+    let scene=j.name
+    let count=j.count
+    let line=std.bytes.Bytes.with_capacity(200)
+    line.push_str("{\"mode\":\"$mode\",\"scene\":\"$scene\",\"output\":")
+    std.json.push_str(mut line,path)
+    line.push_str(",\"frames\":$count,\"samples\":$samples,\"elapsed_ns\":$elapsed}\n")
+    std.sys.Stdio.write_out(std.text.from_utf8_slice(line.view_of())?)?
+}

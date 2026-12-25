@@ -1,0 +1,122 @@
+namespace plasma
+
+// Depth-aware contact lighting and thin edge antialiasing. Freeze two
+// rows at once so opposite edges receive symmetric weights, independent
+// of traversal order. This pass never modifies selection or depth.
+@inline(always)
+fn raster_luma(c:u32) -> i32 {
+    (((c>>16)&255)+((c>>7)&510)+(c&255)).to_i32()
+}
+@inline(always)
+fn raster_av(a:u32,b:u32) -> u32 {(a&b)+(((a^b)&0xfefefe)>>1)}
+@inline(always)
+fn raster_dim(p:u32,gain:u32) -> u32 {
+    ((((p&0xff00ff)*gain)>>8)&0xff00ff) | ((((p&0xff00)*gain)>>8)&0xff00)
+}
+// IDs are zero outside the union of the visible projected bounds. Visit
+// one extra pixel for the antialiasing fringe and copy its read halo.
+fn smooth5(mut pixels:Vec<u32>,depth:[f32],ids:[u32],cam:View4,dirty:Box,mut src:Vec<u32>) {
+    if dirty.lo.x>dirty.hi.x || dirty.lo.y>dirty.hi.y {return}
+    let w=cam.width
+    let h=cam.height
+    if w<9 || h<9 || w>16384 || h>16384 {return}
+    let len=w*h
+    if pixels.len()<len || depth.len()<len || ids.len()<len {return}
+    let left_edge=within4(dirty.lo.x-1.0,1.0,(w-1).to_f32()).to_u64()
+    let right_edge=within4(dirty.hi.x+2.0,1.0,(w-1).to_f32()).to_u64()
+    let top=within4(dirty.lo.y-1.0,1.0,(h-1).to_f32()).to_u64()
+    let bottom=within4(dirty.hi.y+2.0,1.0,(h-1).to_f32()).to_u64()
+    // Only the current and previous rows need preserving. The row below
+    // is still unmodified because traversal always proceeds top to bottom.
+    if src.len()!=2*w {src=Vec.filled(2*w,0u32)}
+    let count=right_edge+2-left_edge
+    let start=left_edge-1
+    src.items.copy_from_slice(start,pixels,(top-1)*w+start,count)
+    let prior=0u64
+    let pitch=raster_scale(cam)
+    for y in top..bottom {
+        let row=y*w
+        let current=w-prior
+        src.items.copy_from_slice(current+start,pixels,row+start,count)
+        for x in left_edge..right_edge {
+            let j=row+x
+            if ids[j]==0 && ids[j+1]==0 && ids[j-1]==0 && ids[j+w]==0 && ids[j-w]==0 {continue}
+            let c=src[current+x]
+            let left=src[current+x-1]
+            let right=src[current+x+1]
+            let up=src[prior+x]
+            let down=pixels[j+w]
+            let out=filter6(depth,ids,w,h,x,y,j,pitch,cam.stitch6,cam.upper7,c,left,right,up,down)
+            pixels.items.set(j,out)
+        }
+        prior=current
+    }
+}
+
+@inline(always)
+fn filter6(depth:[f32],ids:[u32],w:u64,h:u64,x:u64,y:u64,j:u64,pitch:f32,mask:u64,upper:u64,
+           c:u32,left:u32,right:u32,up:u32,down:u32) -> u32 {
+    let gx=(raster_luma(left)-raster_luma(right)).abs()
+    let gy=(raster_luma(up)-raster_luma(down)).abs()
+    let out=c
+    let id=ids[j].to_u64()
+    let thin=id<128 && ((if id<64 {mask} else {upper})&(1u64<<(id&63)))!=0
+    if gx+gy>118 || (thin && (4*raster_luma(c)-raster_luma(left)-raster_luma(right)-raster_luma(up)-raster_luma(down)).abs()>470) {
+        let blend=raster_av(raster_av(left,right),raster_av(up,down))
+        out=raster_av(c,blend)
+    }
+    if ids[j]!=0 && x>=4 && x+4<w && y>=4 && y+4<h {
+        let base=depth[j]
+        // Opposed pairs reject ordinary slopes. Local cavities stay
+        // slightly darker than the surrounding material.
+        let dx=(depth[j-4]+depth[j+4]-base*2.0)*pitch
+        let dy=(depth[j-w*4]+depth[j+w*4]-base*2.0)*pitch
+        let shade=hi(sat((dx-1.0)*0.116)*sat(1.31-dx*0.003),sat((dy-1.0)*0.116)*sat(1.31-dy*0.003))
+        if shade>0.0 {out=raster_dim(out,256-(56.0*shade).to_u32())}
+    }
+    out
+}
+
+// Each worker reads from the same unsmoothed image. Bound the scratch
+// by visible coverage and fall back to two scan lines for big exports.
+fn smooth6(mut pixels:Vec<u32>,depth:[f32],ids:[u32],cam:View4,box:Box,mut scratch:Vec<u32>) needs {std.tasks.Tasks} {
+    if box.hi.x<box.lo.x || box.hi.y<box.lo.y {return}
+    let w=cam.width
+    let h=cam.height
+    if w<9 || h<9 || w>16384 || h>16384 || pixels.len()<w*h || depth.len()<w*h || ids.len()<w*h {return}
+    let x0=within4(box.lo.x-1.0,1.0,(w-1).to_f32()).to_u64()
+    let x1=within4(box.hi.x+2.0,1.0,(w-1).to_f32()).to_u64()
+    let y0=within4(box.lo.y-1.0,1.0,(h-1).to_f32()).to_u64()
+    let y1=within4(box.hi.y+2.0,1.0,(h-1).to_f32()).to_u64()
+    let width=x1-x0
+    let n=width*(y1-y0)
+    if n<36000 || n>900000 {
+        smooth5(mut pixels,depth,ids,cam,box,mut scratch)
+        return
+    }
+    let pitch=raster_scale(cam)
+    let bands=std.tasks.for_n_bounded((y1-y0+15)/16,12,{ band =>
+        let start=y0+band*16
+        let end=if start+16<y1 {start+16} else {y1}
+        let stripe:Vec<u32> = Vec.with_capacity(width*(end-start))
+        for y in start..end {
+            for x in x0..x1 {
+                let j=w*y+x
+                let c=pixels[j]
+                if ids[j]==0 && ids[j+1]==0 && ids[j-1]==0 && ids[j+w]==0 && ids[j-w]==0 {
+                    stripe.push(c)
+                } else {
+                    stripe.push(filter6(depth,ids,w,h,x,y,j,pitch,cam.stitch6,cam.upper7,c,pixels[j-1],pixels[j+1],pixels[j-w],pixels[j+w]))
+                }
+            }
+        }
+        stripe
+    })
+    let pos=y0*w+x0
+    for band in bands {
+        for k in 0u64..(band.len()/width) {
+            pixels.items.copy_from_slice(pos,band,k*width,width)
+            pos+=w
+        }
+    }
+}

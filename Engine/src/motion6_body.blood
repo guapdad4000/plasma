@@ -1,0 +1,92 @@
+namespace plasma
+
+// Phase moves the cyclic gait. It must not slide the animator's own keys
+// along the timeline, or move a character held in a keyed pose.
+fn motion_tick6(a:Actor4,tick:u64) -> u64 {
+    if a.walk {(tick%384+(a.phase%32)*12)%384} else {tick%384}
+}
+fn actor_time6(a:Actor4,tick:u64) -> f32 {
+    if a.walk {motion_tick6(a,tick).to_f32()/12.0} else {-1.0}
+}
+
+// Steady periodic solution of a spring with linear damping, driven by a
+// harmonic base force. Ratio = drive frequency / natural frequency.
+// Sampling the closed form preserves the same lag after seeking backwards.
+fn spring6(phase:f32,ratio:f32,damping:f32) -> f32 {
+    let a=1.0-ratio*ratio
+    let b=2.0*damping*ratio
+    (a*phase.sin()-b*phase.cos())/hi(0.001,a*a+b*b)
+}
+
+fn motion_pose6(a:Actor4,tick:u64) -> Vec<Joint> {
+    let angles=sample_angles5(a,tick)
+    if a.sway && a.source=="pinstripe" && angles.len()==59 {
+        let u=motion_tick6(a,tick).to_f32()*(TAU/384.0)
+        let drive=if a.walk {1.0f32} else {0.26f32}
+        // A turn of the head also imparts a short angular impulse to the
+        // plaits. Keep the authored rotations as the primary local pose.
+        let earlier=sample_angles5(a,(tick%384+360)%384)
+        let lag=within4(arc4(angles[5].z,earlier[5].z),-18.0,18.0)
+        for strand in 0u64..12u64 {
+            let side=(strand.to_f32()-5.5)/5.5
+            for link in 0u64..3u64 {
+                let j=23+strand*3+link
+                let f=link.to_f32()
+                let ratio=0.40+0.093*f+0.025*side
+                let sway=drive*spring6(u-0.11-0.12*side,ratio,0.54)
+                let bounce=drive*spring6(2.0*u-0.82+0.3*side,2.0*ratio,0.48)
+                let delta=vec(1.65*bounce,-(2.15+0.46*f)*sway-0.18*lag,0.22*lag+0.42*side*bounce)
+                angles.items.set(j,add(angles[j],delta))
+            }
+        }
+    }
+    rig4_pose(a.rig,actor_time6(a,tick),angles)
+}
+
+// Only the unpinned skirt of the jacket deforms. Select in bind space so
+// the selection follows a regenerated actor at either tessellation level.
+// Include thread and closures, omit sleeves, trousers and nearby props.
+fn collect_hem6(mut a:Actor4) {
+    for i in 0u64..a.rest.len() {
+        let v=a.rest[i]
+        let p=v.p
+        if p.z<0.848 || p.z>1.109 {continue}
+        let mat=v.attr.z
+        if mat!=7.0 && mat!=8.0 && mat!=17.0 {continue}
+        let k=a.rig.weights[i].ids[0]
+        if k!=1 && k!=2 && k!=6 && k!=14 {continue}
+        // The tailcoat spans the hips. The trousers are well inside this
+        // contour and share the hip binding with a few of the coat panels.
+        if sq(p.x/0.205)+sq(p.y/0.151)<0.69 {continue}
+        a.hem.push(i.to_u32())
+    }
+}
+
+fn cloth6(mut a:Actor4,tick:u64) {
+    if !a.sway || a.source!="pinstripe" || a.rig.weights.len()!=a.rest.len() ||
+       a.mesh.points.len()!=a.rest.len() || a.joints.len()!=59 {return}
+    if a.hem.len()==0 {collect_hem6(mut a)}
+    let u=motion_tick6(a,tick).to_f32()*(TAU/384.0)
+    let drive=if a.walk {1.0f32} else {0.25f32}
+    let lateral=drive*0.013*spring6(u-0.11,0.59,0.6)
+    let lift=drive*0.006*spring6(2.0*u-1.06,1.18,0.55)
+    let turn=drive*0.009*spring6(u+1.55,0.79,0.52)
+    let folds=drive*0.003*spring6(3.0*u+0.28,1.15,0.46)
+    let basis=a.joints[1].rotation
+    for id in a.hem {
+        let i=id.to_u64()
+        if i>=a.rest.len() {continue}
+        let r=a.rest[i].p
+        let t=sat((1.109-r.z)/0.255)
+        let x=r.x*4.8
+        let y=r.y*6.6
+        let side=lateral-turn*y
+        let back=x*turn+folds*(4.0*x*x-2.0)
+        let d=basis_mul(basis,vec(side,back,lift*(1.0+0.28*x)))
+        let v=a.mesh.points[i]
+        v.p=add(v.p,scale(d,t*t))
+        // Approximate the deformed normal by the shear's inverse transpose.
+        v.n=unit(add(v.n,scale(basis.z,2.0*t*dot(v.n,d)/0.255)))
+        a.mesh.points.items.set(i,v)
+    }
+}

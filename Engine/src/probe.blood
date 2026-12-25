@@ -1,0 +1,28 @@
+namespace plasma
+
+// A quick check of the shipped binary, independent of Pinstripe assets.
+// Generate an opaque capped cylinder and probe the surface from outside.
+fn probe_mesh() -> bool {
+    let mesh = mesh_new()
+    let rng = Stream { state:0xffffffff }
+    if rng.next().to_bits() != 0x3f24f789 { return false }
+    for j in 0u32..4u32 {
+        for i in 0u32..32u32 {
+            let a = TAU*i.to_f32()/32.0
+            let p = vec(a.cos(),j.to_f32()-1.5,a.sin())
+            put(mut mesh,Vertex { p, local:rng.rnd() })
+        }
+    }
+    rings(mut mesh,0,32,4,SOLID)
+    if !build(mut mesh) || mesh.faces.len() != 252 { return false }
+    for i in 0..128 {
+        let a = rng.between(0.0,TAU)
+        let r = vec(a.cos(),0.0,a.sin())
+        let ray = Ray { o:add(scale(r,2.0),V { y:rng.between(-1.4,1.4) }), d:neg(r) }
+        let h = trace(mesh,ray,VISIBLE,1.1,false)
+        if h.id < 0 || absf(h.t-1.0) > 0.005 || dot(sample(mesh,h).n,r) < 0.99 { return false }
+        if trace(mesh,ray,1u32 << AIR,3.0,true).id >= 0 { return false }
+        if trace(mesh,ray,SOLID_MASK,0.9,true).id >= 0 { return false }
+    }
+    true
+}

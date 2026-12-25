@@ -1,0 +1,116 @@
+namespace plasma
+
+fn parse_level7(name:str) -> u32 fails {std.Malformed} {
+    if name=="full" {return 0}
+    if name=="stage" {return 1}
+    if name=="crowd" {return 2}
+    fail std.Malformed {at:2}
+}
+fn level7(a:Actor4) -> u32 {if a.crowd {2} else if a.stage {1} else {0}}
+
+// A small family of repeated fabrics and complementary metal colors.
+// The loop offset, glance keys, skeleton and skin remain independent.
+fn wardrobe7(mut a:Actor4,k:u64) {
+    let wool:[u32;9]=[0x2d273c,0xbf1937,0xeee3d8,0x394e81,0x5d284a,0xd49258,0x284f59,0x8d8aa8,0x221b2b]
+    let metal:[u32;3]=[0xffca6d,0xf4f2ff,0xff8868]
+    let brass=metal[k%3]
+    let dye=wool[k%9]
+    a.sway=true
+    a.phase=(4+11*k)%32
+    a.look.stripes=1.18
+    a.look.parts[0]=Coat6 {kind:1,rgb:dye,amount:0.91,rough:0.58}
+    a.look.parts[1]=Coat6 {kind:2,rgb:if k%9==2 {0x462133} else {0xffefdc},amount:0.91,rough:0.32}
+    a.look.parts[2]=Coat6 {kind:3,rgb:brass,amount:1.0,rough:0.17}
+    a.look.parts[3]=Coat6 {kind:2,rgb:dye,amount:0.47,rough:0.26}
+    a.look.parts[6]=Coat6 {kind:if k%2==0 {4} else {5},rgb:dye,amount:0.85,rough:0.24}
+    a.look.parts[7]=Coat6 {kind:2,rgb:brass,amount:1.0,rough:0.12}
+    shape6(mut a)
+    let glance=(k*5)%32
+    let angle=7.0+0.14*k.to_f32()
+    actor_key4(mut a,5,glance,vec(-2.0,0.0,angle))
+    actor_key4(mut a,5,(glance+16)%32,vec(2.0,0.0,-angle))
+}
+
+// Stage on shallow risers. Fit every row in the editor's safe area.
+// Layout depends only on count, so every detail level gets the same shot.
+fn cast7(n:u64,level:u32) -> World4 fails {std.Malformed} {
+    if n==0 || n>96 || level>2 || (level==0 && n>8) || (level==1 && n>37) {
+        fail std.Malformed {at:n}
+    }
+    let w=World4 {hdr:true,grid:false,director:Director6 {water:true,particles:true}}
+    let rows=if n<=4 {1u64} else if n<=16 {2u64} else if n<=34 {3u64} else if n<=56 {4u64} else if n<=83 {5u64} else {6u64}
+    let cols=(n+rows-1)/rows
+    let step=if n<=3 {0.94f32} else {0.83f32}
+    let spread=step*(cols-1).to_f32()+0.86
+    let tall=2.14*rows.to_f32()
+    let z=lo(2.27/spread,1.88/tall)
+    let r=(rows-1).to_f32()*0.5
+    for j in 0u64..rows {
+        let count=n/rows+(if j<n%rows {1u64} else {0u64})
+        for i in 0u64..count {
+            let x=i.to_f32()-0.5*(count-1).to_f32()
+            let k=w.objects.len()
+            let a=if level==2 {crowd_pin7()} else if level==1 {stage_pin6()} else {pin_actor4()}
+            a.position=vec(step*x,j.to_f32()*1.12+absf(x)*0.11,j.to_f32()*2.04)
+            a.rotation.z= -17.0*x/hi(1.0,(count-1).to_f32()*0.5)
+            wardrobe7(mut a,k)
+            world_add4(mut w,move a)?
+        }
+    }
+    w.selected=(cols-1)/2
+    w.center=vec(0.0,r*1.12,0.916+r*2.04)
+    for k in 0u64..4u64 {
+        let t=k.to_f32()*TAU*0.25
+        w.frame=k*8
+        w.pitch=5.8+1.3*t.sin()
+        w.yaw= -t.cos()*(if n<=3 {8.0f32} else {2.8f32})
+        w.zoom=z*(1.01-0.021*t.cos())
+        w.light= -13.0-27.0*t.cos()+7.0*t.sin()
+        set_shot6(mut w)
+    }
+    w.frame=0
+    apply_shot6(mut w,0)
+    w
+}
+
+// Count fragments from each real draw ID at 16 points around the loop,
+// excluding the dock and timeline. No animation, storage or exports change.
+fn audit7(mut app:Editor) needs {std.tasks.Tasks,std.sys.Stdio} fails {std.sys.IoError} {
+    let n=app.world.objects.len()
+    let least=Vec.filled(n,app.width*app.height)
+    for sample in 0u64..16u64 {
+        app.world.frame=sample*2
+        apply_shot6(mut app.world,sample*24)
+        draw_world4(mut app,true)
+        std.mem.swap(mut app.pixels,mut app.pad.pixels)
+        let hist=Vec.filled(n+1,0u64)
+        for y in 62u64..(app.height-101) {
+            for x in 191u64..(app.width-245) {
+                let j=app.ids[y*app.width+x].to_u64()
+                hist.items.set(j,hist[j]+1)
+            }
+        }
+        for i in 0u64..n {if hist[i+1]<least[i] {least.items.set(i,hist[i+1])}}
+    }
+    let visible=0u64
+    let total=0u64
+    let verts=0u64
+    let joints=0u64
+    let moving=0u64
+    let minimum=app.width*app.height
+    for i in 0u64..n {
+        let a=app.world.objects[i]
+        if least[i]>0 {visible+=1}
+        if least[i]<minimum {minimum=least[i]}
+        total+=a.mesh.faces.len()
+        verts+=a.mesh.points.len()
+        joints+=a.rig.rest.len()
+        if a.sway && stepping6(a) {moving+=1}
+    }
+    let d=app.world.director
+    let water=flag4(d.water)
+    let particles=flag4(d.particles)
+    let hdr=flag4(app.world.hdr)
+    let shot=d.keys.len()
+    std.sys.Stdio.write_out("{\"actors\":$n,\"visible_all_16_samples\":$visible,\"min_actor_pixels\":$minimum,\"triangles\":$total,\"vertices\":$verts,\"joints\":$joints,\"walking_with_sway\":$moving,\"water\":$water,\"particles\":$particles,\"hdr\":$hdr,\"shot_keys\":$shot}\n")?
+}

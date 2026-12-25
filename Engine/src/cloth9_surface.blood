@@ -1,0 +1,162 @@
+namespace plasma
+
+// Flight's vertex order is fixed by each source patch. Select a small
+// sample of that patch to follow its moving centroid and projected size.
+// Actor motion is prescribed, so contact impulses are one-way.
+fn guard_silk9(mut guards:Vec<Guard9>,k:u64,points:[Vertex],first:u64,n:u64,pad:f32) {
+    let box=box_empty()
+    for j in 0u64..43u64 {box=box_point(box,points[first+n*j/43].p)}
+    let p=mix(box.lo,box.hi,0.5)
+    let span=sub(box.hi,box.lo)
+    let r=pad+0.5*hi(span.x,hi(span.y,span.z))
+    if guards.len()==k {guards.push(Guard9 {old:p,p,r})}
+    else {guards.items.set(k,Guard9 {old:guards[k].p,p,r})}
+}
+fn colliders9(mut cloth:Cloth9,body:[Vertex],rider:[Vertex]) {
+    if body.len()!=321848 || rider.len()!=84441 || !cloth.enabled {
+        cloth.guards.clear()
+        return
+    }
+    for i in 0u64..13 {
+        let guard=guard_span9(i)
+        if i<4 {guard_silk9(mut cloth.guards,i,body,guard.start,guard.count,guard.pad)}
+        else {guard_silk9(mut cloth.guards,i,rider,guard.start,guard.count,guard.pad)}
+    }
+}
+
+@derive(Copy)
+struct GuardSpan9 {start:u64,count:u64,pad:f32}
+fn guard_span9(i:u64) -> GuardSpan9 {
+    // Guap's hands and shoe, then the rider's head, body, hands and shoes.
+    let spans=[
+        GuardSpan9 {start:296908,count:3762,pad:0.004},
+        GuardSpan9 {start:301895,count:221,pad:0.012},
+        GuardSpan9 {start:309663,count:3192,pad:0.004},
+        GuardSpan9 {start:292283,count:1628,pad:0.004},
+        GuardSpan9 {start:0,count:3285,pad:0.016},
+        GuardSpan9 {start:63243,count:2691,pad:0.007},
+        GuardSpan9 {start:68670,count:1426,pad:0.002},
+        GuardSpan9 {start:70339,count:1426,pad:0.002},
+        GuardSpan9 {start:72008,count:325,pad:0.007},
+        GuardSpan9 {start:73565,count:325,pad:0.007},
+        GuardSpan9 {start:74735,count:378,pad:0.006},
+        GuardSpan9 {start:78448,count:1032,pad:0.008},
+        GuardSpan9 {start:83112,count:1032,pad:0.008}
+    ]
+    spans[i]
+}
+
+// Catmull-Rom interpolation of DISPLACEMENTS only. Interpolating the whole
+// surface instead would discard the artist's narrow flutes and rolled edges.
+@inline(always)
+fn silk_curve9(a:V,b:V,c:V,d:V,t:f32) -> V {
+    let u=1.0-t
+    add(mix(b,c,t*t*(3.0-2.0*t)),scale(add(scale(sub(c,a),u),scale(sub(b,d),t)),0.5*t*u))
+}
+@inline(always)
+fn silk_delta9(n:Knot9) -> V {sub(n.p,n.rest)}
+// Remove wavelengths shorter than a control cell before transferring
+// motion onto the much denser mesh. Keep both endpoints and every fine
+// crease of the sculpt intact. Leave the collision solver state untouched.
+fn transfer9(nodes:[Knot9],grid:Loom9,x:u64,y:u64) -> V {
+    let i=grid.base+y*(grid.nu+1)+x
+    let p=silk_delta9(nodes[i])
+    if x==0 || x==grid.nu {return p}
+    let a=if x>1 {i-2} else {i-1}
+    let b=if x+1<grid.nu {i+2} else {i+1}
+    let near=add(silk_delta9(nodes[i-1]),silk_delta9(nodes[i+1]))
+    let far=add(silk_delta9(nodes[a]),silk_delta9(nodes[b]))
+    add(scale(p,0.375),add(scale(near,0.25),scale(far,0.0625)))
+}
+fn smooth_silk9(nodes:[Knot9],mut scratch:[V],raw:[V],mut out:[V],grid:Loom9,shift:V) {
+    let width=grid.du*grid.nu+1
+    for y in 0u64..(grid.nv+1) {
+        let base=grid.base+y*(grid.nu+1)
+        for x in 0u64..grid.nu {
+            let a=transfer9(nodes,grid,if x==0 {x} else {x-1},y)
+            let b=transfer9(nodes,grid,x,y)
+            let c=transfer9(nodes,grid,x+1,y)
+            let d=transfer9(nodes,grid,if x+1==grid.nu {x+1} else {x+2},y)
+            for k in 0u64..grid.du {
+                scratch[y*width+x*grid.du+k]=silk_curve9(a,b,c,d,k.to_f32()/grid.du.to_f32())
+            }
+        }
+        scratch[(y+1)*width-1]=silk_delta9(nodes[base+grid.nu])
+    }
+    for y in 0u64..(grid.nv*grid.dv+1) {
+        let row=y/grid.dv
+        let t=(y%grid.dv).to_f32()/grid.dv.to_f32()
+        let b=row*width
+        let a=if row==0 {b} else {b-width}
+        let c=if row==grid.nv {b} else {b+width}
+        let d=if row+1>=grid.nv {c} else {c+width}
+        let j=grid.offset+y*width
+        for x in 0u64..width {
+            let delta=silk_curve9(scratch[a+x],scratch[b+x],scratch[c+x],scratch[d+x],t)
+            out[j+x]=add(add(raw[j+x],delta),shift)
+        }
+    }
+}
+
+// Input and output contain just the dense cloth meshes. Movie time drives
+// the fixed-step solver even while the shot's main trajectory is on hold.
+// For a random seek with moving contacts replay colliders from the start.
+fn cloth9(mut cloth:Cloth9,rest:[V],mut out:[V],seconds:f32) fails {std.Malformed} {
+    if rest.len()!=SILK_COUNT9 || out.len()!=SILK_COUNT9 || !(seconds>=0.0 && seconds<=34.0) ||
+       !(cloth.wind>=0.0 && cloth.wind<=4.0 && cloth.stiffness>=0.1 && cloth.stiffness<=8.0 &&
+         cloth.gravity>=0.0 && cloth.gravity<=25.0 && cloth.density>=0.03 && cloth.density<=1.0) {
+        fail std.Malformed {at:rest.len()}
+    }
+    let t=lo(seconds,9.0)
+    if !cloth.enabled {
+        cloth.nodes.clear()
+        cloth.guards.clear()
+        cloth.links.clear()
+        cloth.steps=0
+        cloth.contacts=0
+        let a=silk_track9(0,t)
+        let b=silk_track9(1,t)
+        for i in 0u64..rest.len() {out[i]=add(rest[i],if i<38715 {a} else {b})}
+        return
+    }
+    let target=SILK_PRE9+(t*SILK_RATE9).round().to_u64()
+    if cloth.nodes.len()==0 || target<cloth.steps {
+        rig_silk9(mut cloth,rest)
+        for g in mut cloth.guards {g.old=g.p}
+    }
+    let begin=cloth.steps
+    while cloth.steps<target {
+        let blend=(cloth.steps+1-begin).to_f32()/(target-begin).to_f32()
+        silk_step9(mut cloth,blend)
+    }
+    for panel in 0u64..2u64 {
+        smooth_silk9(cloth.nodes,mut cloth.scratch,rest,mut out,loom9(panel),silk_track9(panel,t))
+    }
+}
+
+@derive(Copy)
+struct ClothStats9 {
+    particles:u64=0,links:u64=0,pins:u64=0,contacts:u64=0,steps:u64=0,
+    rms:f32=0.0,max_offset:f32=0.0,pin_error:f32=0.0,mean_strain:f32=0.0,max_strain:f32=0.0
+}
+fn cloth_stats9(cloth:Cloth9) -> ClothStats9 {
+    let m=ClothStats9 {particles:cloth.nodes.len(),links:cloth.links.len(),contacts:cloth.contacts,steps:cloth.steps}
+    for n in cloth.nodes {
+        let offset=length(silk_delta9(n))
+        m.rms+=sq(offset)
+        m.max_offset=hi(m.max_offset,offset)
+        if n.inv==0.0 {m.pins+=1;m.pin_error=hi(m.pin_error,offset)}
+    }
+    if m.particles>0 {m.rms=(m.rms/m.particles.to_f32()).sqrt()}
+    let count=0u64
+    for l in cloth.links {
+        if l.compliance>0.000001 {continue}
+        let d=length(sub(cloth.nodes[l.a.to_u64()].p,cloth.nodes[l.b.to_u64()].p))
+        let strain=absf(d/l.rest-1.0)
+        m.mean_strain+=strain
+        m.max_strain=hi(m.max_strain,strain)
+        count+=1
+    }
+    if count>0 {m.mean_strain/=count.to_f32()}
+    m
+}

@@ -1,0 +1,28 @@
+namespace plasma
+
+test "Berry POP studio card centers retain HDR energy and opposing rays stay dark" {
+    let left=unit(vec(-0.65,0.72,0.48))
+    let right=unit(vec(0.96,0.2,-0.28))
+    let warm=studio_radiance5(left)
+    let rim=studio_radiance5(right)
+    assert warm.x>3.4 && warm.x>warm.y && warm.y>warm.z
+    assert rim.x>1.65 && rim.z>1.26 && rim.y<0.8
+    assert studio_card5(neg(left),left,0.83,0.61)==0.0
+    let ground=studio_radiance5(V {y: -1.0})
+    assert absf(ground.x-0.28)<0.00001 && absf(ground.z-0.20)<0.00001
+}
+test "linear studio keeps Pinstripe details and responds to grazing normals" {
+    let n=unit(add(V {z:1.0},unit(vec(-0.65,0.72,0.48))))
+    let dark=studio_light5(splat(0.01),n,splat(0.01))
+    let stripe=studio_light5(splat(0.07),n,splat(0.07))
+    assert dark.x<0.035 && stripe.x-dark.x>0.05
+    let gel=vec(0.76,0.006,0.009)
+    let lit=studio_light5(gel,n,gel)
+    let unlit=studio_light5(gel,V {z:1.0},gel)
+    assert lit.x>unlit.x && lit.y>unlit.y && lit.x>lit.y*6.0
+    for i in 0u64..129u64 {
+        let a=PI*i.to_f32()/128.0
+        let c=studio_light5(gel,vec(a.cos(),0.0,a.sin()),gel)
+        assert valid_v(c) && c.x>=0.0 && c.y>=0.0 && c.z>=0.0
+    }
+}

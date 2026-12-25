@@ -1,0 +1,184 @@
+namespace plasma
+
+// Joint IDs are parent-first. 255 is reserved for the root's parent.
+// The same mesh bindings and transforms serve procedural and imported rigs.
+const RIG4_LIMIT:u64=128
+@derive(Copy)
+struct Sole4 {index:u64,p:V}
+struct Rig4 {
+    soles:Vec<Sole4> = [],ground:f32=0.0,
+    rest:Vec<Joint> = [], names:Vec<str> = [], weights:Vec<Bind> = [],
+    kind:u32=0, anchors:[V;36]=[V {};36]
+}
+fn rig4_empty() -> Rig4 {Rig4 {}}
+fn rig4_pin(move weights:Vec<Bind>,anchors:[V;36]) -> Rig4 {
+    let rig=Rig4 {weights:move weights,anchors,kind:2}
+    let base=walk_pose(anchors,-1.0)
+    for i in 0u64..59u64 {
+        rig.rest.push(base.joints[i])
+        rig.names.push(glb_name(i))
+    }
+    rig
+}
+
+@derive(Copy)
+struct Rig4Bend {middle:V,end:V}
+// Intersect spheres centered at the first pivot and the desired tip.
+// Clamp to the reach annulus and choose a solution in the pole plane.
+fn rig4_bend(a:V,b:V,c:V,target:V,pole:V) -> Rig4Bend {
+    let upper=length(sub(b,a))
+    let lower=length(sub(c,b))
+    let dist=length(sub(target,a))
+    let eps=hi(length(sub(c,b)),upper)*0.00001
+    let d=lo(upper+lower,hi(hi(absf(upper-lower),eps),dist))
+    let n=if dist>eps {unit(sub(target,a))} else {unit(sub(b,a))}
+    let x=(sq(upper)-sq(lower)+sq(d))/(2.0*d)
+    let height=hi(0.0,sq(upper)-sq(x)).sqrt()
+    let ortho=sub(pole,scale(n,dot(n,pole)))
+    let y=if length(ortho)<0.00001 {perp(n)} else {unit(ortho)}
+    Rig4Bend {middle:add(add(a,scale(n,x)),scale(y,height)),end:add(a,scale(n,d))}
+}
+
+// A fitted biped can be taller, shorter or originally modeled with its
+// arms extended. Map bind directions into the gait before applying motion.
+fn rig4_gait(rig:Rig4,time:f32) -> Vec<Joint> {
+    let result:Vec<Joint> = Vec.with_capacity(rig.rest.len())
+    let source=walk_pose(rig.anchors,time)
+    if rig.kind==2 {
+        for j in source.joints {result.push(j)}
+        return result
+    }
+    let step_scale=length(sub(rig.rest[1].origin,rig.rest[0].origin))/0.925
+    for i in 0u64..rig.rest.len() {
+        let j=rig.rest[i]
+        if i>0 {
+            let parent=result[j.parent.to_u64()]
+            j.pos=place(parent,j.origin)
+            if i<22 {
+                let reference=source.joints[i]
+                let adjust=Basis {}
+                if i==1 {j.pos=add(j.pos,scale(sub(reference.pos,reference.origin),step_scale))}
+                if i==11 || i==12 || i==13 || i==19 || i==20 || i==21 {
+                    let k=if i==13 || i==21 {i-1} else {i}
+                    adjust=rig4_aim(sub(rig.rest[k+1].origin,rig.rest[k].origin),
+                                    sub(source.joints[k+1].origin,source.joints[k].origin))
+                }
+                j.rotation=compose(reference.rotation,adjust)
+            } else {j.rotation=parent.rotation}
+        }
+        result.push(j)
+    }
+    // Replant ankles in the new bind frame while preserving actual bone
+    // lengths. Extra descendants follow the retargeted joints below.
+    for i in [6u64,14u64] {
+        let a=result[i]
+        let b=result[i+1]
+        let c=result[i+2]
+        let foot=source.joints[i+2]
+        let side:f32=if i==6 {-1.0} else {1.0}
+        let dx=side*0.056*step_scale
+        let goal=add(c.origin,scale(sub(foot.pos,foot.origin),step_scale))
+        goal.x+=dx
+        let sol=rig4_bend(a.pos,b.pos,c.pos,goal,vec(side*0.13,-1.0,0.0))
+        a.rotation=rig4_aim(sub(b.origin,a.origin),sub(sol.middle,a.pos))
+        b.rotation=rig4_aim(sub(c.origin,b.origin),sub(sol.end,sol.middle))
+        b.pos=place(a,b.origin)
+        c.pos=place(b,c.origin)
+        let toe=result[i+3]
+        toe.pos=place(c,toe.origin)
+        result.items.set(i,a)
+        result.items.set(i+1,b)
+        result.items.set(i+2,c)
+        result.items.set(i+3,toe)
+    }
+    for i in 22u64..result.len() {
+        let j=result[i]
+        let parent=result[j.parent.to_u64()]
+        j.pos=place(parent,j.origin)
+        j.rotation=parent.rotation
+        result.items.set(i,j)
+    }
+    // Resolve the fitted actor's own sole height. Retargeting the ankle
+    // alone cannot account for a different toe length or shoe thickness.
+    // Apply this to the base gait before FK so a keyed kick still lifts.
+    if rig.soles.len()>0 {
+        let z=1.0e20f32
+        for sole in rig.soles {
+            let b=rig.weights[sole.index]
+            let at=0.0f32
+            for k in 0u64..4u64 {
+                if b.weights[k]<=0.0 {break}
+                let j=result[b.ids[k].to_u64()]
+                at+=place(j,sole.p).z*b.weights[k]
+            }
+            z=lo(z,at)
+        }
+        for joint in mut result {joint.pos.z+=rig.ground-z}
+    }
+    result
+}
+
+fn rig4_pose(rig:Rig4,time:f32,angles:[V]) -> Vec<Joint> {
+    let base=if time>=0.0 && time.is_finite() && rig.kind!=0 {rig4_gait(rig,time)}
+             else {rig.rest.clone()}
+    // Keep the unedited gait bit-exact. Propagate a scene-space delta only
+    // down an edited branch. A pivot's own offset cannot move its origin.
+    let changes:[Basis;128]=[Basis {};128]
+    let active:[bool;128]=[false;128]
+    let prior:[V;128]=[V {};128]
+    for i in 0u64..base.len() {
+        let j=base[i]
+        let parent=j.parent.to_u64()
+        prior[i]=j.pos
+        let applied=i<angles.len() && dot(angles[i],angles[i])>0.0
+        let inherited=parent<i && active[parent]
+        if !applied && !inherited {continue}
+        let original=j.rotation
+        if inherited {
+            j.pos=add(base[parent].pos,basis_mul(changes[parent],sub(j.pos,prior[parent])))
+            j.rotation=compose(changes[parent],original)
+        }
+        if applied {
+            j.rotation=compose(j.rotation,rig4_rot(angles[i]))
+            changes[i]=compose(j.rotation,rig4_inverse(original))
+        } else {changes[i]=changes[parent]}
+        active[i]=true
+        base.items.set(i,j)
+    }
+    base
+}
+
+// Write the solution back as ordinary local rotation controls. Subsequent
+// FK edits, key recording and export need no special IK playback path.
+fn rig4_ik(rig:Rig4,time:f32,mut angles:Vec<V>,tip:u64,target:V) -> bool {
+    if tip>=rig.rest.len() || angles.len()<rig.rest.len() ||
+       !valid_v(target) || length(target)>1.0e8 {return false}
+    let mid=rig.rest[tip].parent.to_u64()
+    if mid>=tip {return false}
+    let root=rig.rest[mid].parent.to_u64()
+    if root>=mid {return false}
+    let pose=rig4_pose(rig,time,angles)
+    let a=pose[root]
+    let b=pose[mid]
+    let c=pose[tip]
+    let upper=sub(b.pos,a.pos)
+    let lower=sub(c.pos,b.pos)
+    if length(upper)<0.000001 || length(lower)<0.000001 {return false}
+    let axis_now=unit(sub(c.pos,a.pos))
+    let bend=sub(upper,scale(axis_now,dot(axis_now,upper)))
+    let pole=if length(bend)>0.0001*length(upper) {unit(bend)}
+             else if rig.kind!=0 && (tip==8 || tip==16) {V {y: -1.0}} else {V {y:1.0}}
+    let solution=rig4_bend(a.pos,b.pos,c.pos,target,pole)
+    let first=rig4_aim(upper,sub(solution.middle,a.pos))
+    let second=rig4_aim(basis_mul(first,lower),sub(solution.end,solution.middle))
+    let a0=compose(a.rotation,rig4_inverse(rig4_rot(angles[root])))
+    let b0=compose(first,compose(b.rotation,rig4_inverse(rig4_rot(angles[mid]))))
+    let a1=compose(first,a.rotation)
+    let b1=compose(second,compose(first,b.rotation))
+    let e0=rig4_euler(compose(rig4_inverse(a0),a1),angles[root])
+    let e1=rig4_euler(compose(rig4_inverse(b0),b1),angles[mid])
+    if !valid_v(e0) || !valid_v(e1) {return false}
+    angles.items.set(root,e0)
+    angles.items.set(mid,e1)
+    true
+}

@@ -1,0 +1,101 @@
+namespace plasma
+
+// Lab 01 scene.mjs, model(0). Recreate the source generator's unsigned
+// 32-bit LCG and round to f32 only at its original typed-array boundary.
+fn ruby_random(mut seed: u32) -> f64 {
+    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    seed.to_f64()/4294967296.0
+}
+
+struct RubyCell {
+    angle: f64, radius: f64, y: f64, width: f64, height: f64, depth: f64,
+    phase: f64, side: f64 = 0.0, len: f64 = 0.0
+}
+
+fn ruby_point(cell: RubyCell, style: bool, u: f64, t: f64) -> DPoint {
+    let offset = DPoint {}
+    if style {
+        let b = 0.0032*(1.0-0.55*t)+0.005*t.pow(20.0)
+        offset = dp(cell.side*t*t+b*u.cos(),0.026-cell.len*t+b*u.sin(),
+                    cell.depth*0.86+0.094*(1.0-(-5.0*t).exp())+0.038*t*t)
+    } else {
+        let f = (t-0.5)*(D_PI-0.003)
+        let q = f.cos().pow(0.86)*(1.0+0.031*(3.0*u+cell.phase).sin()*f.cos()+0.024*(4.0*u+f).cos())
+        offset = dp(cell.width*q*u.cos()+0.017*(2.0*f+cell.phase).sin(),
+                    cell.height*f.sin(),-cell.depth*q*u.sin()+0.028*(f+cell.phase).sin())
+    }
+    let s = cell.angle.sin()
+    let c = cell.angle.cos()
+    let r = cell.radius+offset.z
+    let p = dp(r*s+offset.x*c,cell.y+offset.y,r*c-offset.x*s)
+    let tilted = dscale(drotz(drotx(p,0.29),-0.089),0.934)
+    tilted.y -= 0.062
+    tilted
+}
+
+fn ruby_surface(mut mesh: Mesh, cell: RubyCell, style: bool) {
+    let n: u32 = if style { 6 } else { 24 }
+    let m: u32 = if style { 10 } else { 16 }
+    let base = mesh.points.len().to_u32()
+    let kind = if style { ACCENT } else { GEL }
+    let h: f64 = 0.00012
+    for j in 0u32..(m+1) {
+        let t = j.to_f64()/m.to_f64()
+        let t0: f64 = if t < h { 0.0 } else { t-h }
+        let t1 = dmin(1.0,t+h)
+        for i in 0u32..n {
+            let u = i.to_f64()*D_TAU/n.to_f64()
+            let a = dsub(ruby_point(cell,style,u+h,t),ruby_point(cell,style,u-h,t))
+            let b = dsub(ruby_point(cell,style,u,t1),ruby_point(cell,style,u,t0))
+            let norm = down(dunit(dcross(a,b)))
+            let p = down(ruby_point(cell,style,u,t))
+            put(mut mesh,Vertex { p, n:norm, local:p, attr:norm })
+        }
+    }
+    for j in 0u32..m {
+        for i in 0u32..n {
+            let k = base+j*n+i
+            let l = base+j*n+(i+1)%n
+            mesh_face(mut mesh,k,l,k+n,kind)
+            mesh_face(mut mesh,k+n,l,l+n,kind)
+        }
+    }
+    let last = base+m*n
+    for i in 1u32..(n-1) {
+        mesh_face(mut mesh,base,base+i+1,base+i,kind)
+        mesh_face(mut mesh,last,last+i,last+i+1,kind)
+    }
+}
+
+fn ruby_mesh() -> Mesh {
+    let radii: [f64;9] = [0.552,0.633,0.61,0.556,0.492,0.409,0.294,0.146,0.0]
+    let counts: [u32;9] = [13,15,14,13,12,10,7,4,1]
+    let ys: [f64;9] = [0.767,0.546,0.318,0.08,-0.15,-0.373,-0.581,-0.736,-0.818]
+    let seed: u32 = 1924
+    let mesh = mesh_new()
+    mesh.points.reserve(40668)
+    mesh.faces.reserve(80716)
+    // Preserve the material groups' vertex order for triangle-seeded fibres.
+    let styles: Vec<RubyCell> = []
+    for j in 0u64..9u64 {
+        let row = j.to_f64()
+        for k in 0u32..counts[j] {
+            let angle = (k.to_f64()+(j%2).to_f64()*0.45+ruby_random(mut seed)*0.13)*D_TAU/counts[j].to_f64()
+            let radius = radii[j]+0.029*(ruby_random(mut seed)-0.5)
+            let y = ys[j]+0.038*(ruby_random(mut seed)-0.5)+0.026*(3.0*angle+0.7*row).sin()
+            let width = (0.184+0.033*(ruby_random(mut seed)-0.5))*(1.0-0.034*row)
+            let height = 0.173+0.049*ruby_random(mut seed)-0.005*row
+            let depth = 0.198+0.03*ruby_random(mut seed)-0.005*row
+            let phase = ruby_random(mut seed)*6.0
+            let cell = RubyCell { angle, radius, y, width, height, depth, phase }
+            ruby_surface(mut mesh,cell,false)
+            if ruby_random(mut seed) < 0.69 {
+                cell.side = (ruby_random(mut seed)-0.5)*0.18
+                cell.len = 0.10+0.13*ruby_random(mut seed)
+                styles.push(move cell)
+            }
+        }
+    }
+    for style in styles { ruby_surface(mut mesh,style,true) }
+    mesh
+}

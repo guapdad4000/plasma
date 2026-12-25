@@ -1,0 +1,95 @@
+namespace plasma
+
+// Reuse the original BVH across a turntable. Transform the camera and
+// panel rig into object space each frame. Geometry never drifts.
+struct Stage {
+    mesh:Mesh,studio:Studio,angle:f32=0.0,span:f32=2.24,
+    camera:Lens,glaze:Glaze,gel:PopMaterial,look:str
+}
+fn stage_mesh(mut m:Mesh,look:str) fails {std.Malformed} {
+    let box=box_empty()
+    for p in m.points {box=box_point(box,p.p)}
+    let center=scale(add(box.lo,box.hi),0.5)
+    let radius:f32=0.0
+    for p in m.points {radius=hi(radius,length(sub(p.p,center)))}
+    if !(radius>0.0 && radius.is_finite()) {fail std.Malformed {at:0}}
+    for p in mut m.points {
+        p.p=over(sub(p.p,center),radius)
+        p.local=if look=="glaze" {scale(p.p,3.0)} else {p.p}
+    }
+    let kind=if look=="gel" {GEL} else if look=="glass" {CRYSTAL} else {SOLID}
+    for f in mut m.faces {f.kind=kind}
+    if !build(mut m) {fail std.Malformed {at:0}}
+}
+fn stage_setup(move mesh:Mesh,look:str,c:Controls) -> Stage fails {std.Malformed} {
+    stage_mesh(mut mesh,look)?
+    let color=vec(c.red,c.green,c.blue)
+    let .Some(camera)=lens(V {z:3.6},V {},35.0,c.aperture,V {y:1.0})
+        else {fail std.Malformed {at:1}}
+    Stage {mesh:move mesh,studio:studio_new(),look:"$look",span:2.24/c.scale,camera,
+           glaze:Glaze {color,rough:c.rough},gel:PopMaterial {color,rough:c.rough-0.19}}
+}
+fn stage_lights(mut scene:Stage,c:Controls) fails {std.Malformed} {
+    scene.angle=rad(c.yaw)
+    let studio=if scene.look=="gel" {pop_studio()?} else {glaze_studio()?}
+    rotate_panels(mut studio,c.light-c.yaw)
+    std.mem.swap(mut scene.studio,mut studio)
+}
+impl Shader for Stage {
+    fn shade(scene:Stage,i:u64,j:u64,size:u64,s:Samples) -> V {
+        let u=(i.to_f32()+at(s,0))/size.to_f32()
+        let v=(j.to_f32()+at(s,1))/size.to_f32()
+        let t=scene.angle
+        if scene.look=="glass" {
+            let cam=lens_ray(scene.camera,u,v,s)
+            let ray=Ray {o:turn(cam.o,-t),d:turn(cam.d,-t)}
+            let medium=Medium {ior:1.46,absorption:vec(0.22,1.1,3.1)}
+            return transport(scene.mesh,ray,
+                { _vertex,_kind,_front => boundary(medium,Medium {}) },
+                { r,_rough => knot_room(Ray {o:r.o,d:turn(r.d,t)}) },{ _v,_n => V {} },12,1)
+        }
+        let origin=vec((u-0.5)*scene.span,(0.5-v)*scene.span,5.0)
+        let ray=Ray {o:turn(origin,-t),d:turn(V {z: -1.0},-t)}
+        let h=trace(scene.mesh,ray,VISIBLE,1.0e15,false)
+        if scene.look=="gel" {
+            return studio_trace(scene.mesh,scene.studio,ray,h,s,vec(1.72,0.33716,0.592),
+                     { point,kind => scene.gel.finish(point,kind) })
+        }
+        studio_trace(scene.mesh,scene.studio,ray,h,s,vec(0.004,0.007,0.018),
+                     { point,kind => scene.glaze.finish(point,kind) })
+    }
+}
+
+fn render_asset(args:[str]) needs {std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if args.len()<4 || args[1]==args[3] || !std.text.ends_with(args[1],".obj") {fail std.Malformed {at:1}}
+    let look=args[2]
+    if look!="gel" && look!="glass" && look!="glaze" {fail std.Malformed {at:2}}
+    let mode=if args[0]=="spin" {"animate"} else {"still"}
+    let name=if look=="gel" {"raspberry"} else if look=="glaze" {"knot"} else {"glass"}
+    let words:Vec<str> = ["$mode","$name"]
+    for i in 3u64..args.len() {
+        let v=args[i]
+        words.push("$v")
+    }
+    let j=read_job(words)?
+    if j.ctl.macro_view {j.ctl.scale*=2.23}
+    let scene=stage_setup(load_wavefront(args[1])?,look,j.ctl)?
+    if std.text.ends_with(j.output,".ppm") {
+        stage_lights(mut scene,j.ctl)?
+        let f=integrate_ppm(scene,j.opts)?
+        std.sys.Fs.write_atomic(j.output,f.data.view_of())?
+        return
+    }
+    let file=std.sys.AtomicFile.create(j.output,420)?
+    {
+        errdefer std.sys.AtomicFile.abort(move file)
+        let hdr=png_header(j.opts.size,j.opts.size,j.count)
+        file.write_all(hdr.view_of())?
+        for i in 0u64..j.count {
+            stage_lights(mut scene,animate_controls(j,i))?
+            let f=integrate_ppm(scene,j.opts)?
+            encode_to(file,j,i,f)?
+        }
+    }
+    std.sys.AtomicFile.commit(move file)?
+}

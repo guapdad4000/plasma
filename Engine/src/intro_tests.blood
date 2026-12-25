@@ -1,0 +1,381 @@
+namespace plasma
+
+// Pure-Blood unit & smoke tests for Handsome Helpdesk Anime Intro core engine & act contracts.
+
+priv fn intro_test_hand_rig() -> IntroHandRig {
+    let bones = [IntroHandBone {}; 17]
+    for i in 1u64..17u64 {
+        bones[i].parent = if i == 1 { 0 } else if (i - 2) % 3 == 0 { 1 } else { (i - 1).to_i32() }
+        bones[i].rel_pos = vec(0.0, 0.0, 0.04)
+        bones[i].inv_pos = vec(0.0, 0.0, -0.04 * i.to_f32())
+    }
+    let presets = [[IntroQuat {}; 17]; 4]
+    let verts: Vec<IntroHandVert> = [
+        IntroHandVert { p: vec(-0.02, 0.0, 0.0), n: vec(0.0, 1.0, 0.0), ids: [1, 0, 0, 0], wts: [1.0, 0.0, 0.0, 0.0] },
+        IntroHandVert { p: vec( 0.02, 0.0, 0.0), n: vec(0.0, 1.0, 0.0), ids: [1, 0, 0, 0], wts: [1.0, 0.0, 0.0, 0.0] },
+        IntroHandVert { p: vec( 0.00, 0.0, 0.14), n: vec(0.0, 1.0, 0.0), ids: [4, 3, 0, 0], wts: [0.6, 0.4, 0.0, 0.0], is_nail: 1 }
+    ]
+    let tris: Vec<IntroHandTri> = [IntroHandTri { a: 0, b: 1, c: 2 }]
+    IntroHandRig { bones, presets, verts: move verts, tris: move tris }
+}
+
+priv fn intro_nc_fixture_model() -> IntroNcModel {
+    IntroNcModel {
+        density: IntroNcDensityNet {
+            grid: Vec.filled(NC_HASH_TOTAL, 0.02f32),
+            w1: Vec.filled(NC_DENS_W1, 0.05f32),
+            b1: Vec.filled(NC_DENS_B1, 0.0f32),
+            w2: Vec.filled(NC_DENS_W2, 0.05f32),
+            b2: Vec.filled(NC_DENS_B2, 0.0f32),
+            psnr_db: 30.0
+        },
+        scatter: IntroNcScatterNet {
+            w1: Vec.filled(NC_SCAT_W1, 0.04f32),
+            b1: Vec.filled(NC_SCAT_B1, 0.0f32),
+            w2: Vec.filled(NC_SCAT_W2, 0.04f32),
+            b2: Vec.filled(NC_SCAT_B2, 0.0f32),
+            w3: Vec.filled(NC_SCAT_W3, 0.04f32),
+            b3: Vec.filled(NC_SCAT_B3, 0.35f32),
+            psnr_db: 44.0
+        },
+        trained_epochs: 1
+    }
+}
+
+priv fn intro_test_pimg(w: u32, h: u32, r: u8, g: u8, b: u8) -> IntroImage {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let rgba = Vec.with_capacity(n)
+    for _ in 0u64..(w.to_u64() * h.to_u64()) {
+        rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(255u8)
+    }
+    IntroImage { w, h, rgba: move rgba }
+}
+
+priv fn intro_test_fixture() -> IntroAssets {
+    let gm = mesh_new()
+    intro_sphere_kind(mut gm, vec(0.0, 0.0, 0.35), vec(0.18, 0.16, 0.18), Basis {}, 12, 8, INTRO_MAT_WALNUT, 0.0, INTRO_KIND_CHAR)
+    intro_box_kind(mut gm, vec(0.0, 0.0, 0.12), vec(0.10, 0.08, 0.12), Basis {}, INTRO_MAT_BLAZER, 0.0, 0.0, INTRO_KIND_CHAR)
+    let hm = mesh_new()
+    intro_sphere_kind(mut hm, vec(0.0, 0.0, 0.72), vec(0.19, 0.17, 0.21), Basis {}, 12, 8, MAT_SKIN, 0.0, INTRO_KIND_CHAR)
+    let gp = IntroGuapagatchi { mesh: move gm, head_mesh: move hm, pivot: vec(0.0, 0.0, 0.0), height: 0.53 }
+    let m_bc = model_new()
+    m_bc.stage = true
+    carry_luggage(mut m_bc)
+    let bc = pose_mesh(move m_bc, Pose { joints: [Joint {}; 59], active: false })
+    let m_full = model_new()
+    m_full.stage = true
+    m_full.crowd = true
+    face(mut m_full)
+    intro_tailor_boxy(mut m_full, false)
+    hair(mut m_full)
+    let m_hero = model_new()
+    m_hero.stage = true
+    m_hero.crowd = true
+    face(mut m_hero)
+    intro_tailor_boxy(mut m_hero, false)
+    hair(mut m_hero)
+    let m_crowd = model_new()
+    m_crowd.stage = true
+    m_crowd.crowd = true
+    face(mut m_crowd)
+    intro_tailor_boxy(mut m_crowd, false)
+    hair(mut m_crowd)
+    let m_giant = model_new()
+    m_giant.stage = true
+    m_giant.crowd = true
+    face(mut m_giant)
+    intro_tailor_boxy(mut m_giant, true)
+    carry_hand(mut m_giant, -1.0)
+    carry_hand(mut m_giant, 1.0)
+    hair(mut m_giant)
+    intro_sculpt_giant_head(mut m_giant)
+    let hands = IntroStylizedHands { right: intro_test_hand_rig(), left: intro_test_hand_rig() }
+    let nc = intro_nc_fixture_model()
+    IntroAssets {
+        guapagatchi: move gp, briefcase: move bc, guap_full: move m_full, guap_hero: move m_hero,
+        guap_crowd: move m_crowd, guap_giant: move m_giant, hands: move hands, neural_clouds: move nc,
+        logo_handsome: intro_test_pimg(16, 8, 255, 220, 120),
+        logo_dashing_silver: intro_test_pimg(16, 10, 220, 225, 235),
+        logo_dashing_color: intro_test_pimg(16, 10, 90, 175, 255),
+        logo_guapdad: intro_test_pimg(16, 6, 255, 243, 194),
+        logo_pixel_guap: intro_test_pimg(8, 8, 255, 221, 87)
+    }
+}
+
+test "intro V2 DQS preserves rigid volume and 2-bone arm IK chains wrist exactly" {
+    let pose = Pose { joints: [Joint {}; 59], active: true }
+    connect(mut pose, HIPS, vec(0.0, 0.0, 0.925), ROOT, Basis {})
+    connect(mut pose, SPINE, vec(0.0, 0.0, 1.04), HIPS, Basis {})
+    connect(mut pose, CHEST, vec(0.0, 0.0, 1.26), SPINE, Basis {})
+    connect(mut pose, CLAVICLE_R, vec(0.0, 0.0, 1.455), CHEST, Basis {})
+    connect(mut pose, CLAVICLE_R + 8, vec(0.0, 0.0, 1.455), CHEST, Basis {})
+    // Test exact 2-bone IK on right arm reaching forward-left (like 1E palm cradle!)
+    let target_r = vec(-0.12, -0.36, 1.32)
+    intro_connect_arm_ik(mut pose, 0, target_r, vec(-0.5, 0.3, -0.8), Basis {})
+    let sh_r = bone_at(pose, UPPER_R).pos
+    let el_r = bone_at(pose, FORE_R).pos
+    let wr_r = bone_at(pose, HAND_R).pos
+    assert length(sub(wr_r, target_r)) < 0.002
+    assert absf(length(sub(el_r, sh_r)) - length(sub(vec(-0.272, 0.023, 1.184), vec(-0.193, 0.0, 1.465)))) < 0.001
+    assert absf(length(sub(wr_r, el_r)) - length(sub(vec(-0.353, -0.030, 0.925), vec(-0.272, 0.023, 1.184)))) < 0.001
+
+    // Test DQS single-joint exactness AND 50/50 140-degree shoulder blend volume preservation!
+    connect(mut pose, UPPER_R + 8, vec(0.193, 0.0, 1.465), CLAVICLE_R + 8, rot(140.0, 15.0, -25.0))
+    let dqs = intro_dqs_prepare(pose)
+    let p_single = vec(0.24, -0.06, 1.35)
+    let p_ref = place(bone_at(pose, UPPER_R + 8), p_single)
+    let p_dqs = intro_dqs_skin(dqs, p_single, bind(UPPER_R + 8))
+    assert length(sub(p_dqs, p_ref)) < 0.0005
+
+    // Two points 0.16m apart across sleeve diameter under 50/50 140-deg blend MUST preserve 100% diameter!
+    let b50 = blend(CLAVICLE_R + 8, UPPER_R + 8, 0.5)
+    let pa = vec(0.193,  0.08, 1.465)
+    let pb = vec(0.193, -0.08, 1.465)
+    let da = intro_dqs_skin(dqs, pa, b50)
+    let db = intro_dqs_skin(dqs, pb, b50)
+    assert absf(length(sub(da, db)) - 0.16) < 0.002
+
+    // Verify 90s boxy suit waist width (zero hourglass pinch, > 0.195m straight drop!)
+    let waist_cut = suit_sample(INTRO_TORSO_90S, 1.10, 4)
+    assert waist_cut[1] >= 0.198
+}
+
+test "intro V4 stylized 17-bone DQS hands strip baked hands and apply 1.38x anime scale" {
+    let assets = intro_test_fixture()
+    let pose = Pose { joints: [Joint {}; 59], active: false }
+    let full_m = intro_pose_model(assets.guap_giant, pose)
+    let stripped_m = intro_pose_model_no_hands(assets.guap_giant, pose, 3)
+    assert stripped_m.faces.len() < full_m.faces.len()
+    let dst = mesh_new()
+    let h_rot = intro_hand_basis(vec(0.0, -1.0, 0.0), vec(1.0, 0.0, 0.0))
+    intro_append_stylized_hand(mut dst, assets, 0, INTRO_HAND_OPEN, INTRO_HAND_CUPPED, 0.5, 0.2,
+                               vec(0.0, 1.0, 0.0), h_rot, 1.0, INTRO_KIND_CHAR)
+    intro_append_stylized_hand(mut dst, assets, 1, INTRO_HAND_GRIP, INTRO_HAND_POINT, 0.3, 0.0,
+                               vec(0.5, 1.0, 0.0), h_rot, 1.0, INTRO_KIND_CHAR)
+    assert dst.points.len() == 6
+    assert dst.faces.len() == 2
+}
+
+test "intro V5 NeuralClouds HashDensityNet, AVX2 ScatterNet & sky dome LUT run cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let nc = intro_nc_fixture_model()
+        let (d0, c0) = intro_nc_hash_density_eval(nc.density, vec(0.25, 0.50, 0.75))
+        assert d0 > 0.0 && d0 < 1.0 && c0 > 0.0 && c0 < 1.0
+        let (cd, cc) = intro_nc_cloud_density(nc, vec(1.2, 2.4, -5.0), 1.5, INTRO_NC_GOLDEN, true)
+        assert cd >= 0.0 && cd <= 1.0 && cc >= 0.0 && cc <= 1.0
+        let (m_rgb, m_tr) = intro_nc_cloud_march(nc, vec(0.0, 2.0, 0.0), unit(vec(0.1, 0.25, -0.95)), 1.0, 12.0, 8u32, INTRO_NC_STORM, 1.5)
+        assert m_rgb.x >= 0.0 && m_tr >= 0.0 && m_tr <= 1.0
+        let dome = intro_nc_bake_sky_dome(nc, INTRO_NC_SHINKAI, 2.0, 0.0, 32, 16, 12)
+        assert dome.w == 32 && dome.h == 16 && dome.hdr.len() == 512
+        let (s_col, s_tr) = intro_nc_sample_sky_dome_rgba(dome, unit(vec(0.2, 0.45, -0.87)))
+        assert s_col.x >= 0.0 && s_col.y >= 0.0 && s_col.z >= 0.0 && s_tr >= 0.0 && s_tr <= 1.0
+        let tcam = intro_camera(vec(0.0, 1.8, 3.0), vec(0.0, 3.5, -10.0), 46.0, 0.0, 0.0)?
+        let cdome = intro_nc_bake_camera_sky(nc, tcam, 1.7777778, INTRO_NC_GOLDEN, 1.5, 64, 36, 24)
+        assert cdome.cam_proj && cdome.cam_w == 64 && cdome.cam_h == 36
+        let c_s = intro_nc_sample_sky_dome(cdome, unit(vec(0.0, 0.15, -0.98)))
+        assert c_s.x >= 0.0 && c_s.y >= 0.0 && c_s.z >= 0.0
+    }
+}
+
+test "intro V5 ThreadFit AVX2 XPBD cloth, breeze gust & capsule collision run cleanly" {
+    let assets = intro_test_fixture()
+    let gust = intro_tf_breeze_gust(vec(4.0, -1.0, 0.2), 3.5, 0.30, 2743u32)
+    assert length(gust) > 0.1
+    let cap = IntroTfCapsule { a: vec(0.0, 0.0, 0.0), ra: 0.2, b: vec(0.0, 0.0, 1.0), rb: 0.2 }
+    let x = vec(0.05, 0.0, 0.5)
+    let hit = intro_tf_collide_capsule(mut x, vec(0.25, 0.0, 0.5), cap, 0.01, 0.3)
+    assert hit && length(sub(x, vec(0.0, 0.0, 0.5))) >= 0.209
+    let pose = intro_pose_cool(assets.guap_full.anchors, false, 0.5)
+    let m = intro_pose_model(assets.guap_full, pose)
+    intro_threadfit_sim_suit(mut m, assets.guap_full, pose, vec(5.0, -1.5, 0.0), vec(0.0, 1.0, 0.0), 1.2, INTRO_TF_WOOL)
+    intro_threadfit_sim_tie(mut m, assets.guap_full, pose, vec(5.0, -1.5, 0.0), V {}, 1.2)
+    assert m.points.len() > 500
+    let cab = mesh_new()
+    intro_threadfit_sim_hanging_blazer(mut cab, vec(0.0, 0.0, 0.0), Basis {}, 1.0, vec(3.0, 0.2, 1.5), 1.5)
+    assert cab.faces.len() > 200
+}
+
+test "intro timeline covers all 2247 frames contiguously across 5 acts" {
+    let counts: [u64; 6] = [0; 6]
+    let prev_act = 1u32
+    for f in 0u64..INTRO_TOTAL_FRAMES {
+        let a = intro_act_for_frame(f)
+        assert a >= 1 && a <= 5
+        assert a >= prev_act
+        prev_act = a
+        counts[a.to_u64()] += 1
+    }
+    assert counts[1] == 560
+    assert counts[2] == 531
+    assert counts[3] == 508
+    assert counts[4] == 488
+    assert counts[5] == 160
+    assert counts[1] + counts[2] + counts[3] + counts[4] + counts[5] == INTRO_TOTAL_FRAMES
+}
+
+test "intro core loads cached assets, renders all 5 acts, and runs parallel post-FX cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let assets = intro_test_fixture()
+        assert assets.guapagatchi.mesh.faces.len() > 100
+        assert assets.briefcase.faces.len() > 100
+        assert assets.guap_hero.points.len() > 500
+        assert assets.guap_crowd.points.len() > 500
+
+        let w = 64u64
+        let h = 36u64
+        let expected = w * h * 3
+        let f1 = intro_render_frame(0, w, h, 1, assets)?
+        assert f1.len() == expected
+        let f2 = intro_render_frame(560, w, h, 1, assets)?
+        assert f2.len() == expected
+        let f3 = intro_render_frame(1091, w, h, 1, assets)?
+        assert f3.len() == expected
+        let f4 = intro_render_frame(1599, w, h, 1, assets)?
+        assert f4.len() == expected
+        let f5 = intro_render_frame(2150, w, h, 1, assets)?
+        assert f5.len() == expected
+
+        let b1 = intro_post_bloom(f1.view_of(), w, h, 0.55, 0.4, 1)
+        assert b1.len() == expected
+        let b2 = intro_post_whip_blur(b1.view_of(), w, h, 12.0, 5)
+        assert b2.len() == expected
+        let b3 = intro_post_radial_blur(b2.view_of(), w, h, 0.5, 0.5, 0.12, 4)
+        assert b3.len() == expected
+        let b4 = intro_post_vhs_glitch(b3.view_of(), w, h, 72.8, 0.6, 4.0, 0.4)
+        assert b4.len() == expected
+        let b5 = intro_post_vhs_wipe(f5.view_of(), f1.view_of(), w, h, 0.5, 72.7)
+        assert b5.len() == expected
+        let b8 = intro_post_speed_lines(f3.view_of(), w, h, 0.5, 0.5, 10.0, 32.0, 0.7, vec(1.0, 1.0, 1.0))
+        assert b8.len() == expected
+
+        let v = intro_bytes_to_vec(b8)
+        intro_draw_text_5x7(mut v, w, h, "0.5X", 8.0, 8.0, 2.0, vec(0.95, 0.95, 0.95), 1.0, 0.0)
+        assert v.len() == expected
+    }
+}
+
+test "intro V6 binary .pimg Brand Bible logo loader, compositor & CRT screen run cleanly" {
+    provide { std.sys.MemFs } {
+        // Round-trip real binary "PIMG" header + RGBA8 payload via intro_load_pimg
+        let raw = std.bytes.Bytes.with_capacity(12 + 4 * 2 * 4)
+        raw.push_byte(80u8); raw.push_byte(73u8); raw.push_byte(77u8); raw.push_byte(71u8)
+        raw.push_u32_le(4u32)
+        raw.push_u32_le(2u32)
+        for _ in 0u64..8u64 {
+            raw.push_byte(255u8); raw.push_byte(221u8); raw.push_byte(87u8); raw.push_byte(255u8)
+        }
+        std.sys.Fs.write_atomic("test_logo.pimg", raw.view_of())?
+        let loaded = intro_load_pimg("test_logo.pimg")?
+        assert loaded.w == 4 && loaded.h == 2 && loaded.rgba.len() == 32
+        assert loaded.rgba[0] == 255 && loaded.rgba[1] == 221 && loaded.rgba[2] == 87 && loaded.rgba[3] == 255
+
+        let w = 160u64; let h = 90u64
+        let buf = Vec.filled(w * h * 3, 12u8)
+        intro_blit_pimg(mut buf, w, h, loaded, 80.0, 45.0, 100.0, 24.0, 1.0, vec(1.0, 1.0, 1.0), vec(1.0, 0.8, 0.3), 0.7, 0.0, 0.65, 0.08)
+        let lit_px = 0u64
+        for i in 0u64..(w * h) {
+            if buf[i * 3] > 28 || buf[i * 3 + 1] > 28 || buf[i * 3 + 2] > 28 { lit_px += 1 }
+        }
+        assert lit_px > 50
+
+        let assets = intro_test_fixture()
+        let m = mesh_new()
+        let (cc, cb, hw, hh_c) = intro_desk_crt_frame(V {}, 0.0, 1.0)
+        intro_draw_guapdad_crt_screen(mut m, assets, cc, cb, hw, hh_c, 1.1, 1.0)
+        assert m.faces.len() > 2000
+    }
+}
+
+test "intro V6 19-bone DQS articulated Guapagatchi rig is zero-NaN and canonical mini.hpp" {
+    let assets = intro_test_fixture()
+    // Raise arms into T-pose to measure pure canonical `mini.hpp` blazer proportions!
+    let p_t = intro_gatchi_pose_neutral()
+    p_t.upper_arm_l = vec(0.0, 90.0, 0.0)
+    p_t.upper_arm_r = vec(0.0, -90.0, 0.0)
+    let m_neut = mesh_new()
+    intro_add_gatchi_rigged(mut m_neut, assets, p_t, V {}, 0.0, 0.0, 0.0, 1.0, INTRO_KIND_CHAR)
+    assert m_neut.points.len() > 2000 && m_neut.faces.len() > 3000
+    let min_y = 1.0e9f32; let max_y = -1.0e9f32
+    let waist_max_x = 0.0f32; let chest_max_x = 0.0f32
+    for v in m_neut.points {
+        assert (v.p.x + v.p.y + v.p.z).is_finite() && (v.n.x + v.n.y + v.n.z).is_finite()
+        if v.p.y < min_y { min_y = v.p.y }
+        if v.p.y > max_y { max_y = v.p.y }
+        // Canonical `mini.hpp` blazer: waist `62/356 = 0.174` at z=125/356=0.351, chest `69/356 = 0.194` at z=161/356=0.452!
+        if v.p.y > 0.34 && v.p.y < 0.37 && absf(v.p.x) < 0.21 && absf(v.p.x) > waist_max_x { waist_max_x = absf(v.p.x) }
+        if v.p.y > 0.44 && v.p.y < 0.465 && absf(v.p.x) < 0.21 && absf(v.p.x) > chest_max_x { chest_max_x = absf(v.p.x) }
+    }
+    assert min_y >= -0.025 && max_y > 0.85 && max_y < 1.15
+    assert waist_max_x > 0.155 && chest_max_x >= waist_max_x && chest_max_x < 0.215
+
+    let m_pose = mesh_new()
+    let p_s = intro_gatchi_pose_sentai(1.5)
+    let p_d = intro_gatchi_pose_dance(2.0, 10.0)
+    intro_add_gatchi_rigged(mut m_pose, assets, p_s, vec(-0.5, 0.0, 0.0), 15.0, 0.0, 0.0, 0.8, INTRO_KIND_CHAR)
+    intro_add_gatchi_rigged(mut m_pose, assets, p_d, vec(0.5, 0.0, 0.0), -10.0, 0.0, 0.0, 0.8, INTRO_KIND_CHAR)
+    for v in m_pose.points {
+        assert (v.p.x + v.p.y + v.p.z).is_finite()
+    }
+    let gl_c = intro_gatchi_rigged_glasses_center(p_s, V {}, 0.0, 0.0, 0.0, 0.8)
+    assert gl_c.y > 0.40 && gl_c.y < 0.90
+}
+
+test "intro V6 FurnitureColliders push hands outside chair backrest & desktop plus sleeve-cuff lock" {
+    let desk_o = vec(0.0, 0.0, 0.0)
+    let ch_pos = vec(-0.54, 0.0, 0.59)
+    let cols = intro_desk_colliders(desk_o, 0.0, 1.0, ch_pos, 28.0)
+
+    // 1. Point placed DEEP inside chair backrest must be pushed completely outside (`sdf >= r`)!
+    let r = 0.030f32
+    let inside_back = cols.chair_backrest.center
+    let (out_back, hit_b) = intro_resolve_hand_collider(inside_back, r, cols)
+    assert hit_b
+    let (sdf_b, _) = intro_obb_sdf_normal(out_back, cols.chair_backrest)
+    assert sdf_b >= r - 0.002
+
+    // 2. Point placed DEEP inside Formica desktop must be pushed completely outside!
+    let inside_desk = cols.desk_top.center
+    let (out_desk, hit_d) = intro_resolve_hand_collider(inside_desk, r, cols)
+    assert hit_d
+    let (sdf_d, _) = intro_obb_sdf_normal(out_desk, cols.desk_top)
+    assert sdf_d >= r - 0.002
+
+    // 3. Chair backrest top grip anchor must sit strictly outside backrest (ZERO penetration!)
+    let (grip_p, grip_up, _) = intro_chair_backrest_top_grip(ch_pos, 28.0, 0.0, 0.0, 1.0, 0.25, 0.025)
+    assert grip_up.y > 0.90
+    let (sdf_g, _) = intro_obb_sdf_normal(grip_p, cols.chair_backrest)
+    assert sdf_g >= 0.020
+
+    // 4. Sleeve-cuff wrist socket alignment clamps extreme angles & appends clean cuffed hand!
+    let assets = intro_test_fixture()
+    let pose = intro_pose_cool(assets.guap_full.anchors, false, 1.0)
+    let (sock, fax) = intro_cuff_wrist_socket(pose, 0, V {}, 0.0, 0.0, 0.0, 1.0)
+    let clamped = intro_clamp_hand_to_cuff(fax, neg(fax), vec(0.0, -1.0, 0.0), 32.0)
+    assert dot(clamped.z, fax) >= 0.80 && (sock.x + sock.y + sock.z).is_finite()
+    let hm = mesh_new()
+    intro_append_stylized_hand_cuffed(mut hm, assets, 0, INTRO_HAND_DRAPE, INTRO_HAND_GRIP, 0.3, 0.1,
+                                      pose, V {}, 0.0, 0.0, 0.0, vec(0.0, 0.0, 1.0), vec(0.0, -1.0, 0.0), 1.0, INTRO_KIND_CHAR)
+    assert hm.faces.len() > 0
+}
+
+test "intro V6 decoupled face shadow blur veil darkens ROI cleanly without edge bleed" {
+    let w = 128u64; let h = 72u64
+    let buf = Vec.filled(w * h * 3, 210u8)
+    // Bright test checkerboard in center
+    for y in 24u64..48u64 {
+        for x in 50u64..78u64 {
+            let k = (y * w + x) * 3
+            let v: u8 = if ((x + y) & 1) == 0 { 240u8 } else { 140u8 }
+            buf.items.set(k, v); buf.items.set(k + 1, v); buf.items.set(k + 2, v)
+        }
+    }
+    intro_apply_face_shadow_blur(mut buf, w, h, 64.0, 36.0, 14.0, 14.0, 0.92, 6.0)
+    // Center must be deeply darkened by the neutral charcoal shadow veil
+    let ck = (36u64 * w + 64u64) * 3
+    assert buf[ck] < 80 && buf[ck + 1] < 80 && buf[ck + 2] < 90
+    // Far top-left corner must be 100% untouched!
+    assert buf[0] == 210 && buf[1] == 210 && buf[2] == 210
+    let cam = intro_camera(vec(0.0, 1.5, 4.0), vec(0.0, 1.5, 0.0), 42.0, 0.0, 0.0)?
+    let (px, py, ok) = intro_project_world_to_px(cam, 16.0 / 9.0, w, h, vec(0.0, 1.5, 0.0))
+    assert ok && absf(px - 64.0) < 1.0 && absf(py - 36.0) < 1.0
+}

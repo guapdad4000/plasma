@@ -1,0 +1,70 @@
+namespace plasma
+
+fn face_preset8(i:u32) -> Expression8 {
+    if i==1 {Expression8 {smile:0.82,brow:0.44}}
+    else if i==2 {Expression8 {smile: -0.58,brow: -0.75}}
+    else if i==3 {Expression8 {smile:0.12,brow:0.94,gaze:0.65}}
+    else {Expression8 {}}
+}
+
+fn face_panel8(mut p:Pad4,w:World4,x:i32) {
+    let f=w.objects[w.selected].face
+    wing6(mut p,x,375)
+    label4(mut p,x,98,4,PAPER4,"Face")
+    pill4(mut p,x+109,78,85,26,1200,"Character",false)
+    let names:[str;4]=["Neutral","Smile","Stern","Curious"]
+    for j in 0u64..4u64 {
+        let v=face_preset8(j.to_u32())
+        let on=f.smile==v.smile && f.brow==v.brow && f.gaze==v.gaze
+        pill4(mut p,x+(j%2).to_i32()*100,122+(j/2).to_i32()*33,94,27,1202+j.to_u32(),names[j],on)
+    }
+    let names2:[str;3]=["Smile","Brow","Gaze"]
+    let values:[f32;3]=[f.smile,f.brow,f.gaze]
+    for j in 0u64..3u64 {
+        let y=210+j.to_i32()*44
+        let value=values[j]
+        meter6(mut p,x,y,1150+j.to_u32(),names2[j],value,(value+1.0)*0.5,2)
+        tile4(mut p,x+96,y+19,2,3,1,DIM4)
+    }
+    pill4(mut p,x,339,94,28,1206,"Blink",f.blink)
+    pill4(mut p,x+100,339,94,28,1207,"Alive",f.alive)
+    label4(mut p,x,388,1,DIM4,"Space to play motion")
+    pill4(mut p,x,403,127,30,113,"Portrait    3",false)
+    pill4(mut p,x+133,403,61,30,1201,"Reset",false)
+}
+
+// Changes are confined to the selected Pinstripe. Leave the bind cache
+// intact and invalidate the sampled pose even when playback is paused.
+fn face_drag8(mut a:Actor4,id:u32,f:f32) {
+    if a.source!="pinstripe" {return}
+    let v=if absf(f-0.5)<0.012 {0.0f32} else {f*2.0-1.0}
+    if id==1150 {a.face.smile=v}
+    if id==1151 {a.face.brow=v}
+    if id==1152 {a.face.gaze=v}
+    a.cache= -2
+}
+fn face_action8(mut app:Editor,id:u32) {
+    let i=app.world.selected
+    let pin=app.world.objects[i].source=="pinstripe"
+    if id==1200 {
+        let close=app.ui.mode==3 && app.ui.facePanel
+        if app.ui.mode!=3 {change_mode6(mut app,3)}
+        app.ui.fullscreen=false
+        app.ui.facePanel=pin && !close
+        return
+    }
+    if !pin {return}
+    let f=app.world.objects[i].face
+    if id==1201 {f=Expression8 {}}
+    else if id==1206 {f.blink= !f.blink}
+    else if id==1207 {f.alive= !f.alive}
+    else if id>=1202 && id<=1205 {
+        let v=face_preset8(id-1202)
+        f.smile=v.smile
+        f.brow=v.brow
+        f.gaze=v.gaze
+    }
+    remember4(mut app)
+    app.world.objects[i].face=f
+    app.world.objects[i].cache= -2
+}
