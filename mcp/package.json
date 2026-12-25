@@ -1,0 +1,25 @@
+{
+  "name": "plasma-3d-mcp",
+  "version": "1.0.0",
+  "description": "Zero-dependency stdio MCP server for the Plasma 1.0 pure-Blood 3D engine",
+  "type": "module",
+  "bin": {
+    "plasma-mcp": "./plasma-mcp.mjs"
+  },
+  "files": [
+    "plasma-mcp.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "plasma",
+    "blood",
+    "3d",
+    "raytracer",
+    "animation",
+    "ai-agents"
+  ]
+}

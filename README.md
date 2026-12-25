@@ -117,6 +117,27 @@ Change the cloth line in the copy to `cloth 1 0.55 1.45 1` for a calmer take, ke
 
 ---
 
+## AI Agents & MCP Server
+
+AI coding agents can drive Plasma 1.0 directly from the CLI or through the zero-dependency stdio MCP server in [`mcp/`](mcp/). Start with the compact one-shot reference [`AGENT_SPEC.md`](AGENT_SPEC.md), which covers setup, the core CLI commands, the minimal `.p4` scene grammar, and the recommended agent loop.
+
+The server exposes five tools, each mapped to real Plasma CLI commands:
+
+- `plasma_catalog` — list the 23 built-in presets, their flags and export formats, plus the example `.p4` scenes.
+- `plasma_render` — render a preset (`still`) or a `.p4` scene (`snapshot`, `trace`, `cinema`) to PNG, from a file path or inline `sceneSource`.
+- `plasma_inspect` — audit a `.p4` scene (actors, triangles, vertices, joints, visibility), with an optional `bench5` frame-rate run.
+- `plasma_export` — export `.obj`, rigged animated `.glb`, `.rig4` skeletons, or `.ply` point clouds.
+- `plasma_scene` — scaffold (`new`), crowd-cast (`cast`), fit an `.obj` (`fit`), or validate a `.plasma` batch (`validate`).
+
+```bash
+./scripts/build
+node mcp/plasma-mcp.mjs
+```
+
+Point your MCP client at `node /absolute/path/to/plasma/mcp/plasma-mcp.mjs`. See [`mcp/README.md`](mcp/README.md) for client configuration and binary lookup options.
+
+---
+
 ## Documentation Map
 
 | Document | Purpose |
