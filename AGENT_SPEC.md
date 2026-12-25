@@ -28,7 +28,7 @@ Set `PLASMA_BIN` if your binary is not at `Engine/bin/plasma`, or pass `--plasma
 | Tool | Wraps | Use for |
 |---|---|---|
 | `plasma_catalog` | `plasma catalog` + `Examples/` | Discover all 23 presets, valid flags, export formats, and example `.p4` scenes. |
-| `plasma_render` | `still`, `snapshot`, `trace`, `cinema` | Render a preset or `.p4` scene (file path OR inline `sceneSource`) to PNG. Returns dimensions, bytes, elapsed ms. |
+| `plasma_render` | `still`, `snapshot`, `trace`, `cinema` | Render a preset or `.p4` scene (file path OR inline `sceneSource`) to PNG. Returns the PNG inline as an MCP image block (plus JSON: size, ms, pixel `diff`). |
 | `plasma_inspect` | `audit` (+ optional `bench5`) | Get exact JSON geometry/visibility diagnostics (actors, triangles, vertices, joints, 16-sample visibility) and optional steady-state FPS. |
 | `plasma_export` | `bake`, `skin`, `skin60`, `bones`, `mesh`, `rig`, `points` | Export `.obj`, rigged animated `.glb`, `.rig4` skeleton, or `.ply` point cloud. |
 | `plasma_scene` | `new`, `cast`, `fit`, `validate` | Scaffold a `.p4` scene, populate up to 96 actors (`full`/`stage`/`crowd`), fit an `.obj` mesh, or validate a `.plasma` batch. |
@@ -87,5 +87,6 @@ select 0 5 0
 
 1. Call `plasma_catalog` once to see valid presets and `Examples/*.p4`.
 2. Author or edit a `.p4` scene and pass it as `sceneSource` to `plasma_inspect` — check `visible_all_16_samples == 1` and `min_actor_pixels > 0`.
-3. Preview fast with `plasma_render(mode="snapshot")` (~215 ms), then upgrade to `trace` or `cinema` for final path-traced output.
-4. Export to Blender/web/game engines with `plasma_export(target="skin_glb")` or `bake_obj`.
+3. Preview fast with `plasma_render(mode="snapshot")` (~215 ms) and view the inline PNG. After each edit, check `diff` (vs the previous render of the same scene/preset, or `compareTo`): `identical: true` means nothing visible changed; otherwise `changedPixelsPct` and `changedBbox` show how much moved and where. Then upgrade to `trace` or `cinema` for final path-traced output.
+4. On a bad argument, the JSON error lists `validOptions` — fix it in one step.
+5. Export to Blender/web/game engines with `plasma_export(target="skin_glb")` or `bake_obj`.

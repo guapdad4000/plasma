@@ -1,18 +1,54 @@
-# Plasma 1.0 — Pure-Blood 3D Engine, XPBD Cloth & Neural Volumetric Clouds
+<p align="center"><img src="docs/media/plasma-logo.gif" width="420" alt="Plasma 1.0"></p>
 
-**A real-time 60 fps 3D studio renderer, AVX2 XPBD cloth physics engine, and trainable Instant-NGP neural volumetric cloud shader — written 100% in pure [Blood](https://github.com/anomalyco/blood) (`71,932 LOC` across `232` `.blood` files, `210/210` core tests passing, `0` lint findings), with zero C++, zero GLSL shaders, and zero external graphics or ML libraries.**
+# Plasma 1.0 — Full 3D Studio + MCP in 4.8 MB of Pure Blood
 
-[Benchmarks & Proof](BENCHMARKS.md) · [Developer & AI Agent Authoring Guide](AGENT_AUTHORING_GUIDE.md) · [Credits & Licensing](CREDITS.md) · [Repo Provenance](REPO_LEDGER.md) · [Release Checklist](RELEASE_CHECKLIST.md) · [Flight Measurements](RESULTS.md) · [Offline Review Player](Review/index.html)
+![Plasma 1.0 — Full 3D Studio + MCP in 4.8 MB of Pure Blood](docs/media/hero-banner.png)
 
-![Plasma 1.0 interactive 60 fps Flight viewport with Living Vascular Studio UI](Images/Flight-live.png)
+**A complete 3D studio, real-time 60 fps viewport, 120 Hz AVX2 XPBD cloth physics engine, trainable Instant-NGP neural volumetric cloud shader, and zero-dependency MCP server — written 100% in pure [Blood](https://github.com/anomalyco/blood) (`71,932 LOC` across `232` `.blood` files, `210/210` core tests passing, `0` lint findings), with zero C++, zero GLSL shaders, and zero external graphics or ML libraries.**
+
+[Why Plasma?](#why-plasma-10) · [Live Demos](#live-showcase) · [vs. Bob, Sculta & Blender](#full-3d-suite-vs-script-only-tools) · [AI Agents & MCP](#ai-agents--mcp-server) · [Benchmarks](BENCHMARKS.md) · [Agent Spec](AGENT_SPEC.md) · [Credits & Licensing](CREDITS.md)
 
 ---
 
 ## Why Plasma 1.0?
 
-Most 3D engines split their brain across C++, Python glue, GLSL/HLSL shaders, and gigabyte runtimes. **Plasma 1.0** puts the entire creative stack — procedural character modeling, 59-joint FK/IK/DQS rigging, 120 Hz AVX2 XPBD cloth physics, trainable Instant-NGP neural volumetric clouds, BVH path tracing, 60 fps band rasterization, optical post-FX, and a native X11 studio GUI — into a **single `4.8 MiB` memory-safe Pure Blood binary**.
+Huge LLMs have been burning tokens trying to drive bloated Blender setups. Newer lightweight agent-3D tools like **Bob** (`Bndrwe/bob`) and **Sculta** (formerly Forma) let an agent sculpt basic geometry, and then you still have to pull the export into another renderer or studio to animate, dress, light, or finish it — **they aren't a full suite, and despite their tiny binary sizes, they aren't even faster.**
 
-### Real Measured Performance (AMD Ryzen AI 9 HX PRO 370 · 24 Logical CPUs)
+**Plasma 1.0** puts the **entire 3D studio** into a single **4.8 MB** memory-safe Pure Blood binary — procedural character tailoring, 59-joint FK/IK/DQS rigging, 120 Hz AVX2 XPBD cloth physics, trainable Instant-NGP neural volumetric clouds, HDR CPU BVH path tracing, 60 fps band rasterization, optical post-FX, and a native X11 studio GUI — now exposed through a zero-dependency **MCP server** ([`mcp/plasma-mcp.mjs`](mcp/plasma-mcp.mjs)) and a ~1k-token [`AGENT_SPEC.md`](AGENT_SPEC.md).
+
+Connect an AI agent to the Plasma MCP and get back **fully rendered, rigged, animated 3D on regular consumer hardware** — with faster render times and a fraction of the RAM.
+
+---
+
+## Live Showcase
+
+| Real-Time Flight & Neural Volumetric Clouds | `.p4` Studio Character & 59-Joint Rig Editor |
+| :---: | :---: |
+| ![Real-time Flight volumetric clouds demo](docs/media/demo-flight.gif) | ![Plasma Studio Character Editor demo](docs/media/demo-studio-ui.gif) |
+| **60 fps Flight Engine** — volumetric clouds, optical flares & holographic props | **Native `.p4` Studio** — live materials, 59-joint FK/IK skeleton & timeline |
+
+| Living Vascular Native X11 UI & 120 Hz Cloth | *Handsome Helpdesk* Pure-Blood Anime Intro |
+| :---: | :---: |
+| ![Living Vascular UI and 120 Hz silk cloth demo](docs/media/demo-vascular-ui.gif) | ![Handsome Helpdesk Intro rendered in Plasma 1.0](docs/media/demo-anime-intro.gif) |
+| **Vascular UI** — pulsing heart playhead, live wind/stiffness & 120 Hz XPBD silk | **Full Production Scenes** — procedural characters, grass fields & post-FX |
+
+---
+
+## Full 3D Suite vs. Script-Only Tools
+
+![Plasma 1.0 vs. Bob v1.3, Sculta, and Blender 5.2.3](docs/media/vs-competitors.png)
+
+### Head-to-Head vs. Bob v1.3 (`8-vCPU Intel Xeon VM · 800×800 · 4 spp · Cold CLI → PNG`)
+3-trial median cold CLI wall time & peak RSS on the same 8-vCPU Linux VM (separate hardware from the 24-thread Ryzen 9 suite below):
+
+| Scene | Plasma 1.0 (Pure Blood) | Bob v1.3 (`1.25 MB`) | Result |
+| --- | --- | --- | --- |
+| **Trefoil Knot** (procedural mesh) | **`741 ms`** · **`12.9 MiB`** RSS | `1,029 ms` · `75.5 MiB` RSS | **1.39× faster**, **82.9% less RAM** |
+| **613k-Tri Hero Character** (`Pinstripe`, path trace) | **`646 ms`** · **`81.0 MiB`** RSS | `1,633 ms` · `382.4 MiB` RSS | **2.53× faster**, **78.8% less RAM** |
+| **613k-Tri Hero Character** (`Pinstripe`, snapshot) | **`215 ms`** · **`81.6 MiB`** RSS | `1,633 ms` · `382.4 MiB` RSS | **7.61× faster**, **78.7% less RAM** |
+| **Interactive Steady-State** (`bench5`, `1120×760`) | **`108.3 fps`** (`9.2 ms/f`) | Headless only (no GUI) | **Real-time 613k-tri viewport** |
+
+### Full Suite Measured Performance (`AMD Ryzen AI 9 HX PRO 370 · 24 Logical CPUs`)
 All numbers reproduced via [`./scripts/bench_all`](scripts/bench_all) & [`benchmarks/bench_micro_engines.py`](benchmarks/bench_micro_engines.py), stored in [`benchmarks/results.json`](benchmarks/results.json) & [`benchmarks/micro_engines_results.json`](benchmarks/micro_engines_results.json) (full methodology & parity checks in [`BENCHMARKS.md`](BENCHMARKS.md)):
 
 | Benchmark | Pure Blood (`Plasma 1.0`) | Reference Baseline | Result |
@@ -26,6 +62,41 @@ All numbers reproduced via [`./scripts/bench_all`](scripts/bench_all) & [`benchm
 | **NeuralClouds Instant-NGP + AVX2 ScatterNet** | `569.8 ms/f` · **`10.92 MiB`** RSS | Rust 1.95 `511.7 ms/f` · C++ strict `403.1 ms/f` | **89.8% of Rust speed** (`93.97 dB` PSNR parity) |
 | **1080p 4-spp Raytrace (`eclipse`, 596k tris)** | **`3.68 s`** wall · **`80.0 MiB`** RSS | Blender 5.2.3 Cycles CPU 4 spp (`4.89 s` · `972.8 MiB`) | **1.33× faster end-to-end**, **91.8% less RAM** |
 | **1080p Real-Time `Flight` (954k tris + Cloth)** | **`60.4 ms/f`** (`0.96 s` cold wall) | Blender Cycles 4 spp (`3.19 s`) / 64 spp (`42.83 s`) | **52.8× faster frame than Cycles 4 spp** |
+
+---
+
+## AI Agents & MCP Server
+
+![Agent to Plasma MCP to Consumer Hardware to Finished 3D](docs/media/mcp-workflow.png)
+
+AI coding agents can drive Plasma 1.0 directly from the CLI or through the zero-dependency stdio MCP server in [`mcp/`](mcp/). Start with the compact one-shot reference [`AGENT_SPEC.md`](AGENT_SPEC.md) (~1,076 tokens, also served as MCP resource `plasma://agent-spec`), which covers setup, the core CLI commands, the minimal `.p4` scene grammar, and the recommended agent loop.
+
+The server exposes five tools, each mapped 1:1 to real Plasma CLI commands:
+
+- `plasma_catalog` — list the 23 built-in presets, their flags and export formats, plus the example `.p4` scenes.
+- `plasma_render` — render a preset (`still`) or a `.p4` scene (`snapshot`, `trace`, `cinema`) to PNG, from a file path or inline `sceneSource`. The PNG comes back inline in the MCP response so vision models see it immediately, and the JSON includes a pixel `diff` against the previous render (or a `compareTo` image) so an agent knows whether its edit changed the image and where.
+- `plasma_inspect` — audit a `.p4` scene (actors, triangles, vertices, joints, visibility), with an optional `bench5` frame-rate run.
+- `plasma_export` — export `.obj`, rigged animated `.glb`, `.rig4` skeletons, or `.ply` point clouds.
+- `plasma_scene` — scaffold (`new`), crowd-cast (`cast`), fit an `.obj` (`fit`), or validate a `.plasma` batch (`validate`).
+
+```bash
+./scripts/build
+node mcp/plasma-mcp.mjs
+```
+
+Point your MCP client at `node /absolute/path/to/plasma/mcp/plasma-mcp.mjs`. See [`mcp/README.md`](mcp/README.md) for client configuration and binary lookup options.
+
+---
+
+## Screenshots & Real Renders
+
+| Native `.p4` Character & Rig Studio | Living Vascular 60 fps Flight UI |
+| :---: | :---: |
+| ![Plasma 1.0 Native .p4 Character Studio](docs/media/screenshot-studio.png) | ![Plasma 1.0 Living Vascular X11 UI](docs/media/screenshot-vascular-ui.png) |
+
+| 613k-Tri Rigged Hero Path Trace (`646 ms`) | Procedural Trefoil Knot Path Trace (`741 ms · 12.9 MiB`) |
+| :---: | :---: |
+| ![Pinstripe 613k-tri path trace render](docs/media/render-pinstripe.png) | ![Trefoil knot path trace render](docs/media/render-knot.png) |
 
 ---
 
@@ -117,31 +188,12 @@ Change the cloth line in the copy to `cloth 1 0.55 1.45 1` for a calmer take, ke
 
 ---
 
-## AI Agents & MCP Server
-
-AI coding agents can drive Plasma 1.0 directly from the CLI or through the zero-dependency stdio MCP server in [`mcp/`](mcp/). Start with the compact one-shot reference [`AGENT_SPEC.md`](AGENT_SPEC.md), which covers setup, the core CLI commands, the minimal `.p4` scene grammar, and the recommended agent loop.
-
-The server exposes five tools, each mapped to real Plasma CLI commands:
-
-- `plasma_catalog` — list the 23 built-in presets, their flags and export formats, plus the example `.p4` scenes.
-- `plasma_render` — render a preset (`still`) or a `.p4` scene (`snapshot`, `trace`, `cinema`) to PNG, from a file path or inline `sceneSource`.
-- `plasma_inspect` — audit a `.p4` scene (actors, triangles, vertices, joints, visibility), with an optional `bench5` frame-rate run.
-- `plasma_export` — export `.obj`, rigged animated `.glb`, `.rig4` skeletons, or `.ply` point clouds.
-- `plasma_scene` — scaffold (`new`), crowd-cast (`cast`), fit an `.obj` (`fit`), or validate a `.plasma` batch (`validate`).
-
-```bash
-./scripts/build
-node mcp/plasma-mcp.mjs
-```
-
-Point your MCP client at `node /absolute/path/to/plasma/mcp/plasma-mcp.mjs`. See [`mcp/README.md`](mcp/README.md) for client configuration and binary lookup options.
-
----
-
 ## Documentation Map
 
 | Document | Purpose |
 | --- | --- |
+| [AGENT_SPEC.md](AGENT_SPEC.md) | ~1k-token one-shot CLI & `.p4` reference for AI coding agents (also `plasma://agent-spec`) |
+| [mcp/README.md](mcp/README.md) | Zero-dependency Node stdio MCP server setup & tool reference |
 | [BENCHMARKS.md](BENCHMARKS.md) | Complete Blood vs. C++ vs. Rust vs. Blender 5.2.3 LTS benchmark results & methodology |
 | [AGENT_AUTHORING_GUIDE.md](AGENT_AUTHORING_GUIDE.md) | Handbook for developers & AI coding agents to build Blender-like 3D in pure Blood |
 | [CREDITS.md](CREDITS.md) | Full upstream attribution (BloodLang, Prisma, ThreadFit, NeuralClouds, papers) & licensing boundaries |
@@ -160,5 +212,5 @@ Point your MCP client at `node /absolute/path/to/plasma/mcp/plasma-mcp.mjs`. See
 ## Licensing & Attribution Notice
 
 - **Blood Compiler (`0.0.20`)** is developed by Anomaly under the MIT License — notices preserved in [Engine/notices/](Engine/notices/).
-- **Plasma Engine Core, `NeuralClouds/`, `ThreadFit/`, `benchmarks/`** are pure-Blood engine code prepared for open-source release (see [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)).
+- **Plasma Engine Core, `NeuralClouds/`, `ThreadFit/`, `benchmarks/`, `mcp/`** are pure-Blood engine & tooling code released under the MIT License (see [LICENSE](LICENSE)).
 - **Proprietary Brand & Private Production Assets:** GUAP.DAD, Handsome Helpdesk, Dashing Digital logos (`Assets/*.pimg`), private `Flight.zip` source/tracks (`reference/Prisma/`, `scene/*.p9`, `scene/sky.vol`, `scene/Flight.wav`), and showcase videos are **All Rights Reserved** and are excluded from public open-source code redistribution. See [CREDITS.md](CREDITS.md) for full details.

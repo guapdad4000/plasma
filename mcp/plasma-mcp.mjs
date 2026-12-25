@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -50,6 +51,184 @@ function readPngDimensions(filePath) {
     // Non-PNG or unreadable
   }
   return null;
+}
+
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+/**
+ * Tiny pure-JS PNG decoder -> 8-bit RGBA.
+ * Supports non-interlaced 8-bit grayscale, RGB, palette, gray+alpha, RGBA (Plasma writes 8-bit RGB).
+ */
+function decodePng(buf) {
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) throw new Error("Not a PNG file.");
+  let pos = 8;
+  let ihdr = null;
+  let palette = null;
+  let trns = null;
+  const idats = [];
+  while (pos + 12 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString("latin1", pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === "IHDR") {
+      ihdr = {
+        width: data.readUInt32BE(0),
+        height: data.readUInt32BE(4),
+        bitDepth: data[8],
+        colorType: data[9],
+        interlace: data[12],
+      };
+    } else if (type === "PLTE") palette = data;
+    else if (type === "tRNS") trns = data;
+    else if (type === "IDAT") idats.push(data);
+    else if (type === "IEND") break;
+    pos += 12 + len;
+  }
+  if (!ihdr) throw new Error("PNG missing IHDR.");
+  if (ihdr.bitDepth !== 8) throw new Error("Unsupported PNG bit depth " + ihdr.bitDepth + " (only 8-bit supported).");
+  if (ihdr.interlace !== 0) throw new Error("Interlaced PNGs are not supported.");
+  const channelsByType = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+  const bpp = channelsByType[ihdr.colorType];
+  if (!bpp) throw new Error("Unsupported PNG color type " + ihdr.colorType + ".");
+  if (ihdr.colorType === 3 && !palette) throw new Error("Palette PNG missing PLTE.");
+
+  const { width, height } = ihdr;
+  const stride = width * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  if (raw.length < (stride + 1) * height) throw new Error("PNG pixel data is truncated.");
+
+  const px = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const row = y * stride;
+    const prev = row - stride;
+    for (let x = 0; x < stride; x++) {
+      const f = raw[src + x];
+      const a = x >= bpp ? px[row + x - bpp] : 0;
+      const b = y > 0 ? px[prev + x] : 0;
+      const c = y > 0 && x >= bpp ? px[prev + x - bpp] : 0;
+      let v;
+      switch (filter) {
+        case 0: v = f; break;
+        case 1: v = f + a; break;
+        case 2: v = f + b; break;
+        case 3: v = f + ((a + b) >> 1); break;
+        case 4: v = f + paethPredictor(a, b, c); break;
+        default: throw new Error("Invalid PNG filter type " + filter + ".");
+      }
+      px[row + x] = v & 0xff;
+    }
+  }
+
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let i = 0, n = width * height; i < n; i++) {
+    const s = i * bpp;
+    const d = i * 4;
+    switch (ihdr.colorType) {
+      case 0:
+        rgba[d] = rgba[d + 1] = rgba[d + 2] = px[s];
+        rgba[d + 3] = trns && trns.length >= 2 && px[s] === trns[1] ? 0 : 255;
+        break;
+      case 2:
+        rgba[d] = px[s]; rgba[d + 1] = px[s + 1]; rgba[d + 2] = px[s + 2];
+        rgba[d + 3] = trns && trns.length >= 6 && px[s] === trns[1] && px[s + 1] === trns[3] && px[s + 2] === trns[5] ? 0 : 255;
+        break;
+      case 3: {
+        const idx = px[s];
+        rgba[d] = palette[idx * 3] ?? 0; rgba[d + 1] = palette[idx * 3 + 1] ?? 0; rgba[d + 2] = palette[idx * 3 + 2] ?? 0;
+        rgba[d + 3] = trns && idx < trns.length ? trns[idx] : 255;
+        break;
+      }
+      case 4:
+        rgba[d] = rgba[d + 1] = rgba[d + 2] = px[s];
+        rgba[d + 3] = px[s + 1];
+        break;
+      default:
+        rgba[d] = px[s]; rgba[d + 1] = px[s + 1]; rgba[d + 2] = px[s + 2]; rgba[d + 3] = px[s + 3];
+    }
+  }
+  return { width, height, rgba, colorType: ihdr.colorType };
+}
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+/** Pixel diff between two decoded RGBA images of equal size. */
+function diffImages(cur, ref, comparedTo) {
+  if (cur.width !== ref.width || cur.height !== ref.height) {
+    return {
+      comparedTo,
+      error: "Dimension mismatch: current " + cur.width + "x" + cur.height + " vs reference " + ref.width + "x" + ref.height + ". Render both at the same size to compare.",
+    };
+  }
+  const { width, height } = cur;
+  const A = cur.rgba;
+  const B = ref.rgba;
+  let changed = 0;
+  let sumAbs = 0;
+  let maxDiff = 0;
+  let xMin = width, yMin = height, xMax = -1, yMax = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      let pixelChanged = false;
+      for (let c = 0; c < 4; c++) {
+        const d = Math.abs(A[i + c] - B[i + c]);
+        if (d > 0) {
+          pixelChanged = true;
+          sumAbs += d;
+          if (d > maxDiff) maxDiff = d;
+        }
+      }
+      if (pixelChanged) {
+        changed++;
+        if (x < xMin) xMin = x;
+        if (x > xMax) xMax = x;
+        if (y < yMin) yMin = y;
+        if (y > yMax) yMax = y;
+      }
+    }
+  }
+  const total = width * height;
+  return {
+    comparedTo,
+    changedPixelsPct: round2((changed / total) * 100),
+    meanAbsDiff: round2(sumAbs / (total * 4)),
+    maxChannelDiff: maxDiff,
+    changedBbox: changed > 0 ? [xMin, yMin, xMax, yMax] : null,
+    identical: changed === 0,
+  };
+}
+
+// Last rendered image per session key (scenePath | "inline" | "preset:<name>"), kept in memory.
+const lastRenders = new Map();
+const MAX_TRACKED_RENDERS = 32;
+
+function renderSessionKey(args) {
+  if (args.mode === "still") return "preset:" + args.preset;
+  if (args.scenePath) return "scene:" + path.resolve(PLASMA_CWD, args.scenePath);
+  return "inline";
+}
+
+function rememberRender(key, entry) {
+  lastRenders.delete(key);
+  lastRenders.set(key, entry);
+  while (lastRenders.size > MAX_TRACKED_RENDERS) {
+    lastRenders.delete(lastRenders.keys().next().value);
+  }
 }
 
 function runPlasma(args, timeoutMs = 120000) {
@@ -130,7 +309,7 @@ const TOOLS = [
   },
   {
     name: "plasma_render",
-    description: "Render a 3D still image via Plasma 1.0: either a built-in preset ('still'), or a .p4 scene file / inline .p4 source via 'snapshot' (real-time rasterizer), 'trace' (CPU path tracer), or 'cinema' (depth-of-field raytracer). Returns dimensions, file size, and wall time.",
+    description: "Render a 3D still image via Plasma 1.0: either a built-in preset ('still'), or a .p4 scene file / inline .p4 source via 'snapshot' (real-time rasterizer), 'trace' (CPU path tracer), or 'cinema' (depth-of-field raytracer). Returns the PNG inline (image content block) plus JSON metadata: dimensions, file size, wall time, and a pixel 'diff' vs the previous render of the same scene/preset (or 'compareTo').",
     inputSchema: {
       type: "object",
       properties: {
@@ -167,6 +346,8 @@ const TOOLS = [
         aperture: { type: "number", description: "Depth-of-field aperture (for 'cinema' or supported 'still' presets)." },
         focus: { type: "number", description: "Focus plane offset (for 'cinema')." },
         ui: { type: "boolean", description: "Include studio UI overlay on 'snapshot' (--ui)." },
+        includeImage: { type: "boolean", description: "Return the rendered PNG inline as an MCP image content block so vision models see it in the same turn (default: true). Set false for JSON-only." },
+        compareTo: { type: "string", description: "Optional PNG path to diff this render against. If omitted, the diff compares against the previous render of the same scene/preset/inline source in this MCP session." },
       },
       required: ["mode"],
       additionalProperties: false,
@@ -232,7 +413,163 @@ const TOOLS = [
   },
 ];
 
+
+const RENDER_MODES = ["still", "snapshot", "trace", "cinema"];
+const EXPORT_TARGETS = ["bake_obj", "skin_glb", "skin60_glb", "bones_rig4", "preset_mesh", "preset_rig", "preset_points"];
+const SCENE_ACTIONS = ["new", "cast", "fit", "validate"];
+const CAST_DETAILS = ["full", "stage", "crowd"];
+const LENS_OPTIONS = ["full", "bust", "head", "weave", "case", "grip"];
+const FALLBACK_PRESETS = ["pinstripe", "triangle", "knot", "glass", "raspberry", "strawberry", "perfume", "marine", "alloy", "lens", "nectar", "ruby", "smooth", "front", "macro", "velvet", "coins", "clear", "strip", "crown", "mist", "flow", "water"];
+const TOOL_NAMES = TOOLS.map((t) => t.name);
+
+let presetCache = null;
+async function getPresetNames() {
+  if (presetCache) return presetCache;
+  const res = await runPlasma(["catalog"]);
+  if (res.ok) {
+    try {
+      const names = JSON.parse(res.stdout).presets.map((p) => p.name);
+      if (names.length) { presetCache = names; return names; }
+    } catch {}
+  }
+  return FALLBACK_PRESETS;
+}
+
+function invalid(error, extra = {}) {
+  return { isError: true, payload: { ok: false, error, ...extra } };
+}
+
+function checkUnknownFields(toolName, args) {
+  const tool = TOOLS.find((t) => t.name === toolName);
+  if (!tool || !args || typeof args !== "object") return null;
+  const validFields = Object.keys(tool.inputSchema.properties || {});
+  const unknown = Object.keys(args).filter((k) => !validFields.includes(k));
+  if (!unknown.length) return null;
+  return invalid("Unknown argument(s) for " + toolName + ": " + unknown.join(", ") + ".", { tool: toolName, unknownFields: unknown, validFields });
+}
+
+function checkEnum(toolName, field, value, valid, required = true) {
+  if (value == null) {
+    return required ? invalid(toolName + " requires '" + field + "'.", { tool: toolName, field, validOptions: { [field]: valid } }) : null;
+  }
+  if (!valid.includes(value)) {
+    return invalid("Invalid " + field + " " + JSON.stringify(value) + " for " + toolName + ".", { tool: toolName, field, received: value, validOptions: { [field]: valid } });
+  }
+  return null;
+}
+
+async function checkPreset(toolName, preset, required) {
+  const presets = await getPresetNames();
+  if (preset == null) {
+    return required ? invalid(toolName + " requires 'preset'.", { tool: toolName, field: "preset", validOptions: { preset: presets } }) : null;
+  }
+  if (!presets.includes(preset)) {
+    return invalid("Invalid preset " + JSON.stringify(preset) + ".", { tool: toolName, field: "preset", received: preset, validOptions: { preset: presets } });
+  }
+  return null;
+}
+
+function checkFormat(toolName, outputPath, allowedExts) {
+  if (typeof outputPath !== "string") return null;
+  const ext = path.extname(outputPath).slice(1).toLowerCase();
+  if (!ext || !allowedExts.includes(ext)) {
+    return invalid("Unsupported output format " + JSON.stringify(ext ? "." + ext : "(no extension)") + " for " + outputPath + ".", {
+      tool: toolName, field: "outputPath", received: outputPath, validOptions: { format: allowedExts.map((e) => "." + e) },
+    });
+  }
+  return null;
+}
+
+function missingScene(toolName, label) {
+  return invalid(label + " requires 'scenePath' or 'sceneSource'.", { tool: toolName, requiredOneOf: ["scenePath", "sceneSource"] });
+}
+
+function hasScene(args) {
+  return Boolean(args.scenePath) || (typeof args.sceneSource === "string" && args.sceneSource.trim().length > 0);
+}
+
+async function validateArgs(name, args) {
+  if (!TOOL_NAMES.includes(name)) {
+    return invalid("Unknown tool: " + name, { validOptions: { tool: TOOL_NAMES } });
+  }
+  const unk = checkUnknownFields(name, args);
+  if (unk) return unk;
+
+  if (name === "plasma_render") {
+    let e = checkEnum(name, "mode", args.mode, RENDER_MODES);
+    if (e) return e;
+    if (args.mode === "still") {
+      e = await checkPreset(name, args.preset, true);
+      if (e) return e;
+      if (args.lens != null && !LENS_OPTIONS.includes(String(args.lens))) {
+        return invalid("Invalid lens " + JSON.stringify(args.lens) + ".", { tool: name, field: "lens", received: args.lens, validOptions: { lens: LENS_OPTIONS } });
+      }
+    } else if (!hasScene(args)) {
+      return missingScene(name, "mode='" + args.mode + "'");
+    }
+    if (args.outputPath != null) {
+      e = checkFormat(name, args.outputPath, ["png"]);
+      if (e) return e;
+    }
+    if (args.compareTo != null) {
+      if (typeof args.compareTo !== "string" || !fs.existsSync(path.resolve(PLASMA_CWD, args.compareTo))) {
+        return invalid("compareTo PNG not found: " + args.compareTo, { tool: name, field: "compareTo", hint: "Pass a path to an existing .png, or omit compareTo to diff against the previous render of the same scene/preset." });
+      }
+    }
+    if (args.includeImage != null && typeof args.includeImage !== "boolean") {
+      return invalid("includeImage must be a boolean.", { tool: name, field: "includeImage", validOptions: { includeImage: [true, false] } });
+    }
+  }
+
+  if (name === "plasma_inspect") {
+    if (!hasScene(args)) return missingScene(name, "plasma_inspect");
+  }
+
+  if (name === "plasma_export") {
+    let e = checkEnum(name, "target", args.target, EXPORT_TARGETS);
+    if (e) return e;
+    if (!args.outputPath) return invalid("plasma_export requires 'outputPath'.", { tool: name, field: "outputPath", missing: ["outputPath"] });
+    const t = args.target;
+    if (["bake_obj", "skin_glb", "skin60_glb", "bones_rig4"].includes(t)) {
+      if (!hasScene(args)) return missingScene(name, "target='" + t + "'");
+    } else {
+      e = await checkPreset(name, args.preset, true);
+      if (e) return e;
+    }
+    const exts = t === "bake_obj" ? ["obj"] : t === "bones_rig4" ? ["rig4"] : t === "preset_points" ? ["ply"] : t === "preset_mesh" ? ["glb", "obj"] : ["glb"];
+    e = checkFormat(name, args.outputPath, exts);
+    if (e) return e;
+  }
+
+  if (name === "plasma_scene") {
+    let e = checkEnum(name, "action", args.action, SCENE_ACTIONS);
+    if (e) return e;
+    const need = { new: ["template", "outputPath"], cast: ["count", "detail", "outputPath"], fit: ["modelObj", "outputPath"], validate: ["shotsPath"] }[args.action];
+    const missing = need.filter((k) => args[k] == null || args[k] === "");
+    if (missing.length) {
+      const extra = { tool: name, action: args.action, missing };
+      if (missing.includes("detail")) extra.validOptions = { detail: CAST_DETAILS };
+      if (missing.includes("template")) extra.validOptions = { template: [...new Set(["pinstripe", "mannequin", ...(await getPresetNames())])] };
+      return invalid("action='" + args.action + "' requires " + need.map((k) => "'" + k + "'").join(", ") + ". Missing: " + missing.join(", ") + ".", extra);
+    }
+    if (args.action === "cast") {
+      e = checkEnum(name, "detail", args.detail, CAST_DETAILS);
+      if (e) return e;
+    }
+    if (args.action === "new") {
+      const templates = [...new Set(["pinstripe", "mannequin", ...(await getPresetNames())])];
+      if (!templates.includes(args.template)) {
+        return invalid("Invalid template " + JSON.stringify(args.template) + ".", { tool: name, field: "template", received: args.template, validOptions: { template: templates } });
+      }
+    }
+  }
+  return null;
+}
+
 async function handleToolCall(name, args = {}) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
+  const bad = await validateArgs(name, args);
+  if (bad) return bad;
   if (name === "plasma_catalog") {
     const res = await runPlasma(["catalog"]);
     if (!res.ok) return { isError: true, payload: res };
@@ -302,20 +639,70 @@ async function handleToolCall(name, args = {}) {
       const absOut = path.resolve(PLASMA_CWD, outputPath);
       const stats = fs.existsSync(absOut) ? fs.statSync(absOut) : null;
       const dims = stats ? readPngDimensions(absOut) : null;
-      return {
-        isError: false,
-        payload: {
-          ok: true,
-          mode,
-          command: res.command,
-          outputPath: absOut,
-          outputBytes: stats ? stats.size : 0,
-          width: dims ? dims.width : null,
-          height: dims ? dims.height : null,
-          elapsedMs: res.elapsedMs,
-          stdout: res.stdout || undefined,
-        },
+      const payload = {
+        ok: true,
+        mode,
+        command: res.command,
+        outputPath: absOut,
+        outputBytes: stats ? stats.size : 0,
+        width: dims ? dims.width : null,
+        height: dims ? dims.height : null,
+        elapsedMs: res.elapsedMs,
+        stdout: res.stdout || undefined,
       };
+
+      let pngBuf = null;
+      let decoded = null;
+      if (stats && dims) {
+        try {
+          pngBuf = fs.readFileSync(absOut);
+          decoded = decodePng(pngBuf);
+        } catch (err) {
+          decoded = null;
+          payload.imageNote = "PNG could not be decoded for diff/inline image: " + err.message;
+        }
+      }
+
+      if (decoded) {
+        const key = renderSessionKey(args);
+        let ref = null;
+        let comparedTo = null;
+        if (args.compareTo != null) {
+          comparedTo = path.resolve(PLASMA_CWD, args.compareTo);
+          try {
+            ref = decodePng(fs.readFileSync(comparedTo));
+          } catch (err) {
+            payload.diff = { comparedTo, error: "Could not decode compareTo PNG: " + err.message };
+          }
+        } else {
+          const prev = lastRenders.get(key);
+          if (prev) {
+            comparedTo = "previous";
+            ref = prev.decoded;
+            if (ref.width !== decoded.width || ref.height !== decoded.height) {
+              payload.diff = {
+                comparedTo,
+                previousOutputPath: prev.outputPath,
+                skipped: "Previous render was " + ref.width + "x" + ref.height + ", current is " + decoded.width + "x" + decoded.height + "; diff needs matching dimensions.",
+              };
+              ref = null;
+            }
+          }
+        }
+        if (ref) {
+          payload.diff = diffImages(decoded, ref, comparedTo);
+          if (comparedTo === "previous") payload.diff.previousOutputPath = lastRenders.get(key).outputPath;
+        } else if (!payload.diff) {
+          payload.diffNote = "No previous render of this scene/preset in this session yet; the next render of it will include a pixel diff.";
+        }
+        rememberRender(key, { decoded, outputPath: absOut });
+      }
+
+      const result = { isError: false, payload };
+      if (pngBuf && args.includeImage !== false) {
+        result.image = { type: "image", data: pngBuf.toString("base64"), mimeType: "image/png" };
+      }
+      return result;
     } finally {
       cleanupTempDir(tempDir);
     }
@@ -474,12 +861,14 @@ rl.on("line", async (line) => {
     } else if (method === "tools/list") {
       send({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
     } else if (method === "tools/call") {
-      const { isError, payload } = await handleToolCall(params?.name, params?.arguments || {});
+      const { isError, payload, image } = await handleToolCall(params?.name, params?.arguments || {});
+      const content = [{ type: "text", text: JSON.stringify(payload, null, 2) }];
+      if (image && !isError) content.push(image);
       send({
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+          content,
           ...(isError ? { isError: true } : {}),
         },
       });
