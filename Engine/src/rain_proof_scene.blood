@@ -1,0 +1,169 @@
+namespace plasma
+
+fn rain_refused(source:str)->bool {
+    try {let _=rain_parse(source)?;false} catch {std.Malformed {..}=>true}
+}
+fn rain_prove_plan() fails {std.Malformed} {
+    let p=rain_parse("# Street\nRAINLINE 1\nframes 36\npatch 64 48 0.05 -1.6 -1.2\nmove 2 -1 3\nslow 3 13 1\n")?
+    rain_demand(p.moves[0].page.x== -1 && rain_sample_at(p.cuts.view_of(),35)==110 && p.patch.nz==48,4380)?
+    for bad in ["","RAINLINE 2","RAINLINE 1\nframes 0","RAINLINE 1\nseed 6\nseed 7","RAINLINE 1\npatch 17 32 0.1 0 0",
+        "RAINLINE 1\nroad 2 1 0 0","RAINLINE 1\ndrive 1 80 0 0 0 0","RAINLINE 1\nwind NaN 0 0",
+        "RAINLINE 1\nslow 3 7 1\nslow 6 9 2","RAINLINE 1\nmove 2 -0.5 3","RAINLINE 1\ncatch 2 493 17",
+        "RAINLINE 1\nframes 9999999999999999999999999","RAINLINE 1\nstep 0 1 11 0 0 0 0 0 80\nstep 0 2 5 0 0 0 0 0 70",
+        "RAINLINE 1\nactor stride toy","RAINLINE 1\nactor stride left","RAINLINE 1\nactor fixed free 1 2 3",
+        "RAINLINE 1\nmist 3.4 0.0 0.5","RAINLINE 1\nwind 0.3 0.7"] {
+        rain_demand(rain_refused(bad),4381)?
+    }
+}
+fn rain_prove_binding() fails {std.Malformed} {
+    let p=rain_parse("RAINLINE 1\nframes 18\npatch 32 32 0.05 -0.8 -0.8\nwater 0.004 0 0 0 0\nwind 1.5 0 0")?
+    let r=rain_scene(p)?
+    rain_expose(mut r,p)?
+    rain_demand(!r.weather.car.present && r.ground.bus.events.len()==0 && r.ground.fx.live.len()==0,4382)?
+    for t in r.ground.road.field {rain_demand(t.wear==0.0 && t.stain==0.0,4383)?}
+    let pose=RainPose {chest:V {y:1.4}}
+    pose.boots[0]=RainBoot {heel:vec(-0.14,0.103,-0.06),toe:vec(-0.14,0.044,0.084)}
+    pose.boots[1]=RainBoot {heel:vec(0.14,0.38,-0.06),toe:vec(0.14,0.28,0.084)}
+    while r.ground.tick<8 {
+        let input=rain_cues(p,r)
+        rain_plant_pose(r,pose,mut input)
+        input.attached=true
+        input.hand=vec(0.0005*r.weather.next.to_f32(),0.82,0.38)
+        input.release=r.weather.next==6
+        rain_step(mut r,p,input)?
+    }
+    rain_demand(r.ground.bus.pairs[0].visits==1 && r.ground.bus.pairs[1].visits==0 &&
+        absf(r.weather.released.x-0.12)<0.00001 && r.ground.prop.let_go==2,4384)?
+    rain_expose(mut r,p)?
+    let m=rain_observe(r.ground)
+    rain_demand(m.lifts==1 && m.steps==1 && m.marked>0 && m.sole_ml>0.0 && r.weather.air.sensed.x>1.4,4385)?
+    rain_demand(length(sub(rain_to_z(rain_to_y(pose.chest)),pose.chest))==0.0,4386)?
+}
+// A rising then draining water film crosses the contact threshold repeatedly.
+// There must be only one event until the ankle actually leaves the ground.
+fn rain_prove_lift() fails {std.Malformed} {
+    let p=rain_parse("RAINLINE 1\nframes 4\npatch 32 32 0.05 -0.8 -0.8\nwater 0 0 0 0 0")?
+    let r=rain_scene(p)?
+    let point=vec(0.1,0.0,0.0)
+    let i=rain_index(r.ground.road.cfg,point)
+    while r.ground.tick<4 {
+        let n=r.weather.next
+        let high=n==7 || n==8
+        let film=if n%2==0 {0.022f32} else {0.0f32}
+        r.ground.road.field[i].water=film
+        let pose=RainPose {heel_height:0.0,toe_height:0.0}
+        let foot=add(point,V {y:if high {0.06f32} else {0.034f32}})
+        pose.boots[0]=RainBoot {heel:foot,toe:foot}
+        pose.boots[1]=RainBoot {heel:RAIN_UP,toe:RAIN_UP}
+        let input=rain_cues(p,r)
+        rain_plant_pose(r,pose,mut input)
+        rain_demand(input.feet[0].down==(!high && film>0.0) && input.feet[0].supported!=high,4415)?
+        rain_step(mut r,p,input)?
+        let pair=r.ground.bus.pairs[0]
+        rain_demand(pair.visits==(if n>=10 {2u32} else {1u32}) && pair.prior.active==(n<7 || n>=10),4416)?
+    }
+}
+fn rain_prove_grip() fails {std.Malformed} {
+    let p=rain_parse("RAINLINE 1\nframes 12\npatch 32 32 0.05 -0.8 -0.8\nbed 0 0 0.28 0.35 0 0 1 0 0.4\nwater 0.021 0 0 0 0\ncase 3 0.42 0.8 0.0 1 0 0\nactor stride left 0.5 0 -0.1")?
+    let r=rain_scene(p)?
+    let i=rain_index(p.patch,V {})
+    while r.ground.tick<9 {
+        let n=r.weather.next
+        let hand=vec(0.5+n.to_f32()*0.002,0.89,0.0)
+        let pose=RainPose {heel_height:0.0,toe_height:0.0,left:hand}
+        pose.boots[1]=RainBoot {heel:RAIN_UP,toe:RAIN_UP}
+        let shoe=V {y:0.029}
+        pose.boots[0]=RainBoot {heel:shoe,toe:shoe}
+        let feed=rain_cues(p,r)
+        rain_plant_pose(r,pose,mut feed)
+        rain_attach(p,pose,0.0,mut feed)
+        rain_step(mut r,p,feed)?
+        if n==0 {rain_demand(absf(r.ground.prop.at.x-0.495)<0.0001,4426)?}
+    }
+    rain_demand(r.weather.bed.layer[i].plough>0.009 && r.ground.bus.pairs[0].prior.active &&
+        r.ground.bus.pairs[0].visits==1 && r.weather.warm_marks==1,4427)?
+    rain_demand(r.ground.prop.let_go==3 && length(sub(r.weather.released,vec(0.98,0.0,-0.1)))<0.00004,4428)?
+}
+fn rain_prove_dormant() fails {std.Malformed} {
+    let p=rain_parse("RAINLINE 1\npages 4\npatch 32 32 0.05 -0.8 -0.8\nbed -0.4 -0.5 0.3 0.23 0.004 1 0 0.7\ninlet -0.45 -0.4 0.001 0.0001\nstep 0 1 3 -0.41 -0.56 -0.41 -0.56 0 51\n")?
+    let r=rain_scene(p)?
+    rain_seek(mut r,p,5)?
+    let site=vec(-0.41,0.0,-0.56)
+    let before=rain_inspect(r,site)?
+    let left=r.weather.bed.discharged
+    rain_move(mut r,p,RainPage {x:1})?
+    rain_demand(r.atlas.pages.len()==2 && r.parked.len()==512 && r.weather.bed.slots.len()==0,4387)?
+    rain_seek(mut r,p,8)?
+    rain_demand(r.weather.bed.discharged==left,4388)?
+    let packed=rain_snapshot(r,117)
+    let rejected=try {rain_move(mut r,p,RainPage {z:-8})?;false} catch {std.Malformed {..}=>true}
+    let after=rain_snapshot(r,117)
+    rain_demand(rejected && rain_identical(packed.view_of(),after.view_of()),4389)?
+    let copy=rain_restore(packed.view_of(),p,117)?
+    rain_move(mut copy,p,RainPage {})?
+    rain_demand(rain_inspect(copy,site)?==before && copy.weather.bed.slots.len()>0 &&
+        absf(rain_residual(copy).to_f32())<0.000001,4390)?
+}
+fn rain_prove_resume() fails {std.Malformed} {
+    let p=rain_parse("RAINLINE 1\nframes 89\npatch 64 80 0.05 -1.6 -2\ndrops 28\nwater 0.003 0.004 0.00001 0 0\ncase 4 0.36 0.75 -0.54 2.38 -0.01 1.84\ncurb 20\nstep 0 1 18 0.18 0.14 0.21 0.31 0 57\nslow 31 54 1\nmove 6 0 1\nmove 60 0 0\n")?
+    let r=rain_scene(p)?
+    rain_seek(mut r,p,8)?
+    let input=rain_cues(p,r)
+    rain_step(mut r,p,input)?
+    let seed=rain_snapshot(r,42)
+    let bad_key=try {let _=rain_restore(seed.view_of(),p,41)?;false} catch {std.Malformed {..}=>true}
+    let torn=try {let _=rain_restore(seed.view_of()[0..seed.len()-1],p,42)?;false} catch {std.Malformed {..}=>true}
+    rain_demand(bad_key && torn,4391)?
+    let other=rain_restore(seed.view_of(),p,42)?
+    rain_seek(mut r,p,88)?;rain_seek(mut other,p,88)?
+    let full=rain_snapshot(r,42);let continued=rain_snapshot(other,42)
+    rain_demand(rain_identical(full.view_of(),continued.view_of()) && r.ground.graph.opened>0,4392)?
+    let loaded=rain_restore(full.view_of(),p,42)?
+    let packed=rain_snapshot(loaded,42)
+    rain_demand(rain_identical(full.view_of(),packed.view_of()) && loaded.weather.next==rain_sample_at(p.cuts.view_of(),88)+1,4393)?
+}
+fn rain_prove_chain() fails {std.Malformed} {
+    let p=rain_parse("RAINLINE 1\nframes 166\nseed 591473\npatch 144 208 0.03 -2.7 -3\nroad -3 1.2 0.145 -0.94\nwater 0.0006 0.017 0.000014 0.04 -0.35\ninlet 0.98 1.14 0.0029 0.00118\nbed 0.36 -1.17 0.4 0.37 0.0024 0.90 0 0.12\nbed 0.38 0.64 0.44 0.41 0 0 0.86 0\nbed 0.86 0.95 0.31 0.67 0.0018 0.06 0 0.92\nvent 0 0.85 0.08 0.97 -1.7 2.8 -0.6 0.88\ndrops 120\nstep 0 1 20 0.32 -1.18 0.33 -1.1 0.12 48\nstep 0 34 64 0.38 0.52 0.4 0.77 -0.13 53\ncar -1.4 -0.69 1.01 0.64\ndrive 0 18 0 1820 0 1\ndrive 18 62 1140 1320 0 0\ndrive 62 166 0 0 4600 0\ncurb 28\ncase 28 0.36 0.75 -0.54 2.38 -0.01 1.84\nice 0 1.325 0.160 -0.22\nice 1 1.325 0.160 0.19\nslow 44 84 1\n")?
+    let r=rain_scene(p)?
+    rain_seek(mut r,p,32)?
+    let start=rain_snapshot(r,778)
+    let other=rain_restore(start.view_of(),p,778)?
+    rain_branch(mut other,"clear")?
+    rain_seek(mut r,p,146)?;rain_seek(mut other,p,146)?
+    // At first cover the flow rate already differs. The stored level
+    // responds on subsequent steps, after the hydraulic transport pass.
+    rain_demand(r.weather.bed.grate.rate<other.weather.bed.grate.rate,4399)?
+    rain_seek(mut r,p,165)?;rain_seek(mut other,p,165)?
+    let u=r.weather;let j=u.joint;let g=u.bed.grate
+    rain_demand(u.car.drops>0 && u.car.wheels[3].spin_m>1.0 && u.car.wheels[0].locked>0.0 && u.car.speed<0.1,4394)?
+    rain_demand(u.wall_impulse>10.0 && r.ground.graph.opened>0 && j.first==u.wall_sample && j.both>j.first && j.taut>j.both,4395)?
+    rain_demand(u.ice_marks==1 && u.warm_marks==1 && u.bed.melt>0.0 && u.bed.fresh>0.0 &&
+        u.air.peak>0.12 && r.ground.fx.rain>0,4396)?
+    rain_demand(g.high>0.50 && other.weather.bed.grate.high==0.0 && g.level>other.weather.bed.grate.level &&
+        other.weather.wall_sample==u.wall_sample && absf(rain_residual(r).to_f32())<0.000004,4397)?
+    let impact=rain_touched(r.ground.bus.events.view_of(),4,RAIN_BEGIN)
+    rain_demand(rain_exposure(p.cuts.view_of(),impact.tick)==1 &&
+        rain_audio_at(p.cuts.view_of(),impact.tick,impact.subtick)==impact.tick*800,4398)?
+}
+
+// The RGB study, reflection and shadows must be pure observations of
+// the same atomically restorable exposure.
+fn rain_prove_plate() fails {std.Malformed} {
+    let p=rain_parse("RAINLINE 1\nframes 16\npatch 48 64 0.06 -1.6 -1.92\nbed 0.5 0.1 0.8 0.5 0.006 0 0 0 0.5\ncar -0.62 0 0.82 0.46\ncase 2 0.36 0.65 -0.4 2.38 0 1.84\ncurb 16\ndrops 50\n")?
+    let scene=World4 {}
+    let r=rain_scene(p)?
+    rain_seek(mut r,p,6)?
+    let saved=rain_snapshot(r,19)
+    let camera=RainCamera {}
+    let a=rain_picture(mut camera,r,p,mut scene,0,160,90)?
+    let same=rain_snapshot(r,19)
+    rain_demand(a.len()==160*90*3 && rain_identical(saved.view_of(),same.view_of()),4423)?
+    let loaded=rain_restore(saved.view_of(),p,19)?
+    let b=rain_still(loaded,p,mut scene,0,160,90)?
+    rain_demand(rain_identical(a.view_of(),b.view_of()),4424)?
+    rain_seek(mut r,p,12)?
+    let later=rain_picture(mut camera,r,p,mut scene,0,160,90)?
+    let prior=rain_picture(mut camera,loaded,p,mut scene,0,160,90)?
+    rain_demand(rain_identical(a.view_of(),prior.view_of()),4429)?
+    rain_demand(!rain_identical(a.view_of(),later.view_of()),4425)?
+}

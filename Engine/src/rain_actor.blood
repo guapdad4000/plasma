@@ -1,0 +1,130 @@
+namespace plasma
+
+// Bind solved positions, never a mesh, draw list or camera. Native Y-up
+// hosts may use this without a document. The document adapter is Z-up.
+@derive(Copy)
+struct RainBoot {heel:V=V {},toe:V=V {}}
+struct RainPose {
+    boots:[RainBoot;2]=[RainBoot {};2],chest:V=V {},hand:V=V {},left:V=V {},
+    heel_height:f32=0.103,toe_height:f32=0.044,mass:f32=55.0
+}
+fn rain_plant_pose(r:Rainline,pose:RainPose,mut input:RainInput) {
+    let s=r.ground.road
+    input.probe=pose.chest
+    input.hand=pose.hand
+    for side in 0u64..2 {
+        let b=pose.boots[side]
+        let d=sub(b.toe,b.heel)
+        let yaw=if d.x*d.x+d.z*d.z>0.0000001 {d.x.atan2(d.z)} else {0.0f32}
+        let at=mix(b.heel,b.toe,0.48)
+        let sole=lo(b.heel.y-pose.heel_height,b.toe.y-pose.toe_height)
+        let floor=rain_sample(s,at,RAIN_RUBBER)
+        at.y=hi(sole,floor.solid)
+        // Heel strike can first meet the water film over a shallow basin.
+        // Do not clamp an airborne foot down to the nearest ground cell.
+        let film=lo(floor.water,0.022)
+        let down=floor.inside && sole<=floor.solid+film+0.013 && sole>=floor.solid-0.28
+        // Use a distinct lift threshold. A draining, shallow puddle must
+        // not create a new impact under an already planted sole.
+        // The actor remains supported by the edges of a new rut. Its
+        // own impulse must not turn into another landing as clay settles.
+        let bearing=floor.solid
+        if floor.inside {
+            let layer=r.weather.bed.layer[rain_index(s.cfg,at)]
+            bearing+=layer.plough+layer.snow*2.89*layer.compact
+        }
+        let supported=floor.inside && sole<=bearing+0.038 && sole>=floor.solid-0.28
+        input.feet[side]=RainFoot {p:at,yaw,down,supported,mass:pose.mass}
+    }
+}
+fn rain_to_y(p:V)->V {vec(p.x,p.z,-p.y)}
+fn rain_to_z(p:V)->V {vec(p.x,-p.z,p.y)}
+fn rain_pose_point(a:Actor4,from:[Joint],to:[Joint],i:u64,t:f32)->V {
+    rain_to_y(scene_world4(a,mix(from[i].pos,to[i].pos,t)))
+}
+fn rain_offset_point(a:Actor4,from:Joint,to:Joint,offset:V,t:f32)->V {
+    let p=add(from.pos,basis_mul(from.rotation,offset))
+    let q=add(to.pos,basis_mul(to.rotation,offset))
+    rain_to_y(scene_world4(a,mix(p,q,t)))
+}
+// The existing editor clock uses 300 ticks/second. Interpolate fractional
+// ticks instead of rounding every 1/240 s sample to an animation frame.
+fn rain_actor(a:Actor4,sample:u64)->RainPose fails {std.Malformed} {
+    rain_demand(a.source=="pinstripe" && a.rig.rest.len()>=22 && a.size>0.0,4330)?
+    let tick=sample*5/4
+    let t=(sample%4).to_f32()*0.25
+    let from=sample_pose5(a,tick);let to=sample_pose5(a,tick+1)
+    rain_demand(from.len()>=22 && to.len()>=22,4331)?
+    let pose=RainPose {heel_height:0.0,toe_height:0.0}
+    let size=if a.rig.kind==2 {1.0f32} else {length(sub(a.rig.rest[1].origin,a.rig.rest[0].origin))/0.925}
+    for i in 0u64..2 {
+        let foot=FOOT_R.to_u64()+8*i
+        pose.boots[i].heel=rain_offset_point(a,from[foot],to[foot],scale(vec(0.0,0.071,-0.103),size),t)
+        pose.boots[i].toe=rain_offset_point(a,from[foot+1],to[foot+1],scale(vec(0.0,-0.066,-0.044),size),t)
+    }
+    pose.chest=rain_pose_point(a,from.view_of(),to.view_of(),CHEST.to_u64(),t)
+    let right=HAND_R.to_u64();let left=HAND_L.to_u64()
+    pose.hand=rain_offset_point(a,from[right],to[right],scale(vec(-0.012,-0.016,-0.082),size),t)
+    pose.left=rain_offset_point(a,from[left],to[left],scale(vec(0.011,-0.006,-0.091),size),t)
+    move pose
+}
+// In the studio's walk cycle a planted ankle moves 0.59 m in sixteen
+// 25 Hz rig frames. Advance the root by that stride in physical time.
+// The original document stays in place even across multiple seeks.
+fn rain_travel(a:Actor4,p:RainPlan,sample:u64)->V {
+    if !p.stride || !a.walk {return V {}}
+    let distance=0.59*25.0/16.0*sample.to_f32()*RAIN_DT*a.size
+    let b=rot(a.rotation.x,a.rotation.y,a.rotation.z)
+    rain_to_y(scale(b.y,-distance))
+}
+fn rain_bind(mut pose:RainPose,d:V) {
+    for shoe in mut pose.boots {shoe.heel=add(shoe.heel,d);shoe.toe=add(shoe.toe,d)}
+    pose.chest=add(pose.chest,d);pose.hand=add(pose.hand,d);pose.left=add(pose.left,d)
+}
+fn rain_attach(p:RainPlan,pose:RainPose,yaw:f32,mut feed:RainInput) {
+    if p.grip==0 {return}
+    feed.attached=true
+    feed.hand=if p.grip==1 {pose.hand} else {pose.left}
+    feed.offset=vec(-0.005,-0.35,0.0)
+    feed.rotation=V {y:yaw}
+    // An optional boost is added to the measured handle velocity.
+    if feed.release {feed.kick=p.throw}
+}
+fn rain_seek_actor(mut r:Rainline,p:RainPlan,a:Actor4,frame:u64) fails {std.Malformed} {
+    rain_demand(frame<p.frames && frame+1>=r.ground.tick,4332)?
+    while r.ground.tick<=frame {
+        rain_prepare(mut r,p)?
+        let feed=rain_cues(p,r)
+        let pose=rain_actor(a,r.weather.next)?
+        rain_bind(mut pose,rain_travel(a,p,r.weather.next))
+        rain_plant_pose(r,pose,mut feed)
+        if r.ground.prop.mode==0 {rain_attach(p,pose,rad(a.rotation.z),mut feed)}
+        rain_step(mut r,p,feed)?
+        rain_actor_wind(mut r.fabric,r.weather.air,a,pose.chest)
+    }
+}
+
+// Rigid frame for a garment, local effect or sensor. Its basis maps rig
+// axes into the Y-up simulation. Return the relative air in local axes,
+// including the motion of the wearer through still air.
+@derive(Copy)
+struct RainSpace {at:V=V {},rotation:Basis=Basis {},velocity:V=V {}}
+fn rain_air_on(air:RainAir,space:RainSpace,local:V)->V {
+    let basis=space.rotation
+    let at=add(space.at,basis_mul(basis,local))
+    let v=sub(rain_local_air(air,at),space.velocity)
+    vec(dot(v,basis.x),dot(v,basis.y),dot(v,basis.z))
+}
+
+fn rain_hide_accessory(mut a:Actor4) fails {std.Malformed} {
+    rain_demand(a.rig.weights.len()==a.mesh.points.len(),4373)?
+    let n=0u64
+    for i in 0u64..a.mesh.faces.len() {
+        let f=a.mesh.faces[i]
+        if a.rig.weights[f.a.to_u64()].ids[0].to_u32()==CASE {continue}
+        if n<i {a.mesh.faces[n]=f}
+        n+=1
+    }
+    a.mesh.faces.truncate(n)
+    a.look.case_on=false
+}

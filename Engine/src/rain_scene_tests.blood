@@ -1,0 +1,36 @@
+namespace plasma
+
+test "Rainline parsed plans reject invalid and overlapping cues" {
+    assert try {rain_prove_plan()?;true} catch {std.Malformed {..}=>false}
+}
+
+test "Rainline sampled soles and a handoff between exposures" {
+    assert try {rain_prove_binding()?;true} catch {std.Malformed {..}=>false}
+}
+
+test "Rainline sleeping snow and runoff travel without eviction" {
+    assert try {rain_prove_dormant()?;true} catch {std.Malformed {..}=>false}
+}
+
+test "Rainline complete mid-exposure restore and byte identity" {
+    assert try {rain_prove_resume()?;true} catch {std.Malformed {..}=>false}
+}
+
+test "Rainline traction, breakage, latch order and drain feedback" {
+    assert try {rain_prove_chain()?;true} catch {std.Malformed {..}=>false}
+}
+
+test "Rainline local air drives pinned studio tie and coat from both sides" {
+    assert try {rain_prove_fabric()?;true} catch {std.Malformed {..}=>false}
+}
+test "Rainline water alone cannot repeat a planted footstep" {
+    assert try {rain_prove_lift()?;true} catch {std.Malformed {..}=>false}
+}
+
+test "Rainline reflected street study is independent of sample consumption" {
+    assert try {rain_prove_plate()?;true} catch {std.Malformed {..}=>false}
+}
+
+test "Rainline support survives a rut while the left hand adds its throw velocity" {
+    assert try {rain_prove_grip()?;true} catch {std.Malformed {..}=>false}
+}

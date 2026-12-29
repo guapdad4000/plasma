@@ -1,0 +1,97 @@
+namespace plasma
+
+// Headless street study. Reuse the studio camera and its actor z-buffer.
+// Projection into the plate, the reflected pass and shadow pass never steps
+// the world or consumes a sample from the simulation's random streams.
+struct RainPlate {
+    cam:View4=View4 {width:0,height:0,center:V {}},center:V=V {},offset:V=V {},
+    basis:Basis=Basis {},scale_m:f32=0.0,p:Pad4=Pad4 {},depth:Vec<f32> = [],ids:Vec<u32> = []
+}
+struct RainCamera {
+    main:RainPlate=RainPlate {},reflection:RainPlate=RainPlate {},shadow:RainPlate=RainPlate {}
+}
+// Reuse the frame buffers at a fixed resolution. Reset coverage before
+// projecting even a static mesh, so a seek cannot reveal a previous frame.
+fn rain_reframe(mut g:RainPlate,cam:View4) {
+    let b=raster_axes(cam)
+    let n=cam.width*cam.height
+    if g.depth.len()!=n {
+        g.depth=Vec.filled(n,-1.0e12f32);g.ids=Vec.filled(n,0u32);g.p.pixels=Vec.filled(n,0u32)
+    } else {
+        for z in mut g.depth {z= -1.0e12f32}
+        for id in mut g.ids {id=0}
+        for color in mut g.p.pixels {color=0}
+    }
+    g.p.w=cam.width.to_i32();g.p.h=cam.height.to_i32()
+    g.cam=cam;g.center=rain_to_y(cam.center);g.offset=raster_offset(cam)
+    g.basis=Basis {x:rain_to_y(b.x),y:rain_to_y(b.y),z:rain_to_y(b.z)}
+    g.scale_m=raster_scale(cam)
+}
+fn rain_project(g:RainPlate,p:V)->V {
+    let q=raster_dot(g.basis,sub(p,g.center))
+    vec(g.offset.x+g.scale_m*q.x,g.offset.y-g.scale_m*q.y,q.z)
+}
+fn rain_triangle(mut g:RainPlate,a:V,b:V,c:V,col:u32) {
+    let x0=hi(0.0,lo(a.x,lo(b.x,c.x))-0.5).ceil()
+    let x1=lo(g.cam.width.to_f32()-1.0,hi(a.x,hi(b.x,c.x))-0.5)
+    let y0=hi(0.0,lo(a.y,lo(b.y,c.y))-0.5).ceil()
+    let y1=lo(g.cam.height.to_f32()-1.0,hi(a.y,hi(b.y,c.y))-0.5)
+    if x1<x0 || y1<y0 {return}
+    let d=sub(b,a);let e=sub(c,a)
+    let area=d.x*e.y-e.x*d.y
+    if absf(area)<0.000001 {return}
+    let inv=1.0/area
+    for y in y0.to_u64()..(y1.to_u64()+1) {
+        let v=y.to_f32()+0.5-a.y
+        for x in x0.to_u64()..(x1.to_u64()+1) {
+            let u=x.to_f32()+0.5-a.x
+            let s=(u*e.y-v*e.x)*inv;let t=(v*d.x-u*d.y)*inv
+            if s< -0.00001 || t< -0.00001 || s+t>1.00001 {continue}
+            let i=y*g.cam.width+x
+            let z=a.z+s*d.z+t*e.z
+            if z>g.depth[i] {g.depth[i]=z;g.p.pixels[i]=col}
+        }
+    }
+}
+fn rain_face(mut g:RainPlate,a:V,b:V,c:V,d:V,col:u32) {
+    let p=rain_project(g,a);let q=rain_project(g,b)
+    let r=rain_project(g,c);let s=rain_project(g,d)
+    rain_triangle(mut g,p,q,r,col);rain_triangle(mut g,p,r,s,col)
+}
+fn rain_light(col:u32,n:V,eye:V)->u32 {
+    let warm=vec(-0.806,0.463,-0.369)
+    let sky=vec(0.611,0.75,-0.25)
+    let k=sat(dot(n,warm));let f=sat(dot(n,sky))
+    let c=mix4(0x040712,col,rain_alpha(0.38+0.55*k+0.61*f+0.16*n.y))
+    let rim=sq(1.0-sat(dot(n,eye)))
+    c=mix4(c,0x98e6ff,rain_alpha(0.17*f+0.24*rim))
+    c=mix4(c,0xff4123,rain_alpha(0.28*k*rim+0.11*k))
+    let spec=p5(sat(dot(n,unit(add(sky,eye)))))
+    let gold=p5(sat(dot(n,unit(add(warm,eye)))))
+    c=mix4(c,0xffba75,rain_alpha(0.74*sq(sq(gold))))
+    mix4(c,0xe0f8ff,rain_alpha(0.51*sq(sq(spec))))
+}
+fn rain_wall(mut g:RainPlate,c:V,u:V,v:V,n:V,col:u32) {
+    let a=add(u,v);let b=sub(u,v)
+    rain_face(mut g,add(c,a),add(c,b),sub(c,a),sub(c,b),rain_light(col,n,g.basis.z))
+}
+fn rain_solid(mut g:RainPlate,h:RainHull,col:u32) {
+    let view=g.basis.z;let half=h.half
+    let a=scale(h.r.x,half.x);let b=scale(h.r.y,half.y);let c=scale(h.r.z,half.z)
+    let x=if dot(view,h.r.x)<0.0 {-1.0f32} else {1.0f32}
+    let y=if dot(view,h.r.y)<0.0 {-1.0f32} else {1.0f32}
+    let z=if dot(view,h.r.z)<0.0 {-1.0f32} else {1.0f32}
+    rain_wall(mut g,add(h.at,scale(a,x)),b,c,scale(h.r.x,x),col)
+    rain_wall(mut g,add(h.at,scale(b,y)),c,a,scale(h.r.y,y),col)
+    rain_wall(mut g,add(h.at,scale(c,z)),a,b,scale(h.r.z,z),col)
+}
+fn rain_detail(mut g:RainPlate,h:RainHull,where:V,half:V,col:u32) {
+    rain_solid(mut g,RainHull {at:add(h.at,basis_mul(h.r,where)),r:h.r,half},col)
+}
+fn rain_beam(mut g:RainPlate,a:V,b:V,size:f32,col:u32) {
+    let d=sub(b,a);let span=length(d)
+    if span<0.00001 {return}
+    let z=unit(d)
+    let x=unit(cross(z,if absf(z.y)>0.94 {V {x:1.0}} else {RAIN_UP}))
+    rain_solid(mut g,RainHull {at:mix(a,b,0.5),r:Basis {x,y:cross(z,x),z},half:vec(size,size,span*0.5)},col)
+}

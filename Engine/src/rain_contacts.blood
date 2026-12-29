@@ -1,0 +1,91 @@
+namespace plasma
+
+// Contact episodes. Slots identify independently movable colliders, not
+// materials, voices or particles. A shoe crossing a stripe is still one step.
+const RAIN_BEGIN:u32=1
+const RAIN_STAY:u32=2
+const RAIN_END:u32=3
+const RAIN_DETACH:u32=4
+const RAIN_KINEMATIC:u32=1
+const RAIN_DYNAMIC:u32=2
+const RAIN_AUTHORED:u32=3
+const RAIN_SOLE:u32=1
+const RAIN_EDGE:u32=2
+const RAIN_TIP:u32=3
+
+struct RainTouch {
+    body:u32=0,surface:u32=0,source:u32=RAIN_DYNAMIC,material:u32=RAIN_STEEL,shape:u32=RAIN_TIP,
+    p:V=V {},n:V=V {y:1.0},velocity:V=V {},angle:f32=0.0,
+    impulse:f32=0.0,depth:f32=0.0,substrate:u32=0,active:bool=false
+}
+struct RainEvent {
+    tick:u64=0,phase:u32=0,serial:u32=0,subtick:u32=0,hit:RainTouch=RainTouch {},
+    approach:f32=0.0,slip:f32=0.0,travel:f32=0.0,work:f32=0.0,transfer:f32=0.0
+}
+struct RainPair {
+    prior:RainTouch=RainTouch {},serial:u32=0,stamp:V=V {},slip:f32=0.0,load:f32=0.0,
+    carried:f32=0.0,visits:u32=0
+}
+struct RainContacts {
+    pairs:Vec<RainPair> = [],events:Vec<RainEvent> = [],serial:u32=0
+}
+fn rain_contacts(n:u64)->RainContacts {
+    RainContacts {pairs:Vec.filled(n,RainPair {}),events:Vec.with_capacity(2048)}
+}
+fn rain_touch(s:RainSurface,body:u32,shape:u32,p:V,v:V,angle:f32,impulse:f32,active:bool)->RainTouch {
+    let shoe=shape==RAIN_SOLE
+    let mat=if shoe {RAIN_RUBBER} else {RAIN_STEEL}
+    let q=rain_sample(s,p,mat)
+    RainTouch {body,surface:1,material:mat,shape,source:if shoe {RAIN_KINEMATIC} else {RAIN_DYNAMIC},
+        p:vec(p.x,q.solid,p.z),n:q.normal,velocity:v,angle,impulse:hi(0.0,impulse),depth:q.water,substrate:q.id,active}
+}
+fn rain_contact(mut bus:RainContacts,slot:u64,tick:u64,subtick:u32,h:RainTouch) fails {std.Malformed} {
+    if slot>=bus.pairs.len() || subtick>3 || h.depth<0.0 || !valid_v(h.p) || !valid_v(h.n) || !valid_v(h.velocity) ||
+       !h.impulse.is_finite() || h.impulse<0.0 || !h.angle.is_finite() || !h.depth.is_finite() ||
+       (h.active && (h.body==0 || h.surface==0 || absf(dot(h.n,h.n)-1.0)>0.015)) {fail std.Malformed {at:4010}}
+    let state=bus.pairs[slot];let a=state.prior
+    let same=a.active && h.active && h.body==a.body && h.surface==a.surface
+    if a.active && !same {
+        let lift=a;lift.impulse=0.0;lift.active=false
+        bus.events.push(RainEvent {tick,phase:RAIN_END,serial:state.serial,subtick,hit:lift})
+    }
+    state.prior=h.clone()
+    if h.active {
+        let normal=dot(h.velocity,h.n)
+        let slip=length(sub(h.velocity,scale(h.n,normal)))
+        // Use coordinates on the material chart. An opening fissure or
+        // a compressed snow bed may move only the height of a sample.
+        let delta=sub(h.p,a.p)
+        if h.surface==1 {delta.y=0.0}
+        if h.surface==2 {delta.x=0.0}
+        let d=if same {length(delta)} else {0.0f32}
+        if !same {
+            bus.serial+=1;state.serial=bus.serial;state.visits+=1;state.stamp=h.p
+            if a.body!=h.body {state.carried=0.0}
+        }
+        state.slip+=d;state.load+=h.impulse
+        let phase=if same {RAIN_STAY} else {RAIN_BEGIN}
+        bus.events.push(RainEvent {tick,phase,serial:state.serial,subtick,hit:h.clone(),approach:hi(0.0,-normal),
+              slip,travel:d,work:h.impulse*(hi(-normal,0.0)*0.5+slip*0.24)})
+    }
+    bus.pairs[slot]=state
+}
+fn rain_strongest(events:[RainEvent])->RainEvent {
+    let best=RainEvent {}
+    for e in events {if e.phase==RAIN_BEGIN && e.hit.impulse>best.hit.impulse {best=e}}
+    best
+}
+fn rain_touched(events:[RainEvent],slot:u32,phase:u32)->RainEvent {
+    for e in events {if e.hit.body==slot && e.phase==phase {return e}}
+    RainEvent {}
+}
+fn rain_last_force(events:[RainEvent],tick:u64,span:u64)->RainEvent {
+    let out=RainEvent {}
+    let i=events.len()
+    while i>0 {
+        i-=1;let e=events[i]
+        if tick>e.tick+span {break}
+        if e.tick<=tick && e.phase==RAIN_BEGIN && e.hit.impulse>out.hit.impulse {out=e}
+    }
+    out
+}

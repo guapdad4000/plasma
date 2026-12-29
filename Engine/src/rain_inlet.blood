@@ -1,0 +1,127 @@
+namespace plasma
+
+// A loose slab can uncover a slot again. The fraction of the physical
+// openings still exposed limits the hydraulic capacity of the grate.
+@derive(Copy)
+struct RainShingle {
+    p:V=V {},v:V=V {},spin:f32=0.0,yaw:f32=0.0,
+    half:V=V {x:0.149,y:0.014,z:0.191},live:bool=false,asleep:bool=false
+}
+fn rain_covers(p:V,plate:RainShingle)->bool {
+    if !plate.live || plate.p.y>plate.half.y+0.024 {return false}
+    let d=turn(sub(p,plate.p),-plate.yaw)
+    absf(d.x)<plate.half.x && absf(d.z)<plate.half.z
+}
+fn rain_slot_covered(p:V,g:RainLattice,slabs:[RainShingle])->bool {
+    for ice in slabs {if rain_covers(p,ice) {return true}}
+    for b in g.blocks {
+        if b.stage==0 || b.at.y>b.half.y+0.073 {continue}
+        let v=turn(sub(p,b.at),-b.angle.y)
+        if absf(v.x)<b.half.x && absf(v.z)<b.half.z {return true}
+    }
+    false
+}
+fn rain_occlusion(y:RainBed,s:RainSurface,g:RainLattice,slabs:[RainShingle])->f32 {
+    if y.grate.clear || y.slots.len()==0 {return 0.0}
+    let covered=0u64
+    for i in y.slots {
+        let p=rain_point(s.cfg,i)
+        if rain_slot_covered(p,g,slabs) {covered+=1}
+    }
+    covered.to_f32()/y.slots.len().to_f32()
+}
+fn rain_transport(mut y:RainBed,mut s:RainSurface,cover:f32,sample:u64,dt:f32) {
+    let area=s.cfg.cell*s.cfg.cell
+    let g=y.grate
+    let fed=g.feed*dt
+    if y.source.len()>0 {
+        let h=fed/(area*y.source.len().to_f32())
+        for i in y.source {
+            s.field[i].water+=h
+            s.field[i].foam=hi(s.field[i].foam,lo(0.24,h*1234.0))
+        }
+        y.added+=fed.to_f64()
+    }
+    let depth=0.0f32
+    for i in y.slots {depth+=s.field[i].water}
+    g.cover=sat(cover)
+    g.high=hi(g.high,g.cover)
+    if g.first==0 && g.cover>0.20 {g.first=sample}
+    let wet=depth*area
+    g.level=depth/hi(1.0,y.slots.len().to_f32())
+    // A dry opening removes nothing, however high the discharge rating.
+    let frac=if wet>0.0 {sat(g.capacity*(1.0-g.cover)*dt*(g.level/0.0036).sqrt()/wet)} else {0.0f32}
+    let out=0.0f64
+    for i in y.slots {
+        let d=s.field[i].water*frac
+        s.field[i].water-=d
+        out+=d.to_f64()
+    }
+    out*=area.to_f64()
+    y.discharged+=out
+    g.rate=out.to_f32()/dt
+    y.grate=g
+    rain_flow_step(mut s,dt*60.0)
+    y.added+=s.cfg.precip.to_f64()*dt.to_f64()*s.field.len().to_f64()*area.to_f64()
+}
+// A frozen sheet at the curb peels away with the failed weld. It gets
+// impulse from the same contact normal and slip as the aggregate.
+fn rain_peel(mut debris:[RainShingle],e:RainEvent) {
+    if e.phase!=RAIN_BEGIN || e.hit.body!=4 || e.hit.impulse<5.1 {return}
+    let k=lo(1.20,(e.hit.impulse/14.0).sqrt())
+    for i in 0u64..debris.len() {
+        let row=i.to_f32();let f=debris[i]
+        // Keep the actual resting transform through fracture. Only
+        // shards supported by the local failed curb section can peel.
+        let d=sub(f.p,e.hit.p)
+        if f.live || absf(d.x)>0.36 || absf(d.y)>0.31 || absf(d.z)>1.02 {continue}
+        f.live=true
+        f.v=add(scale(e.hit.n,(0.287+0.134*row)*k),vec(0.0,(1.46-0.38*row)*k,(0.56+0.13*row)*e.hit.velocity.z+0.346*k))
+        f.spin=0.61-2.41*row
+        debris[i]=f
+    }
+}
+fn rain_drift(mut debris:[RainShingle],s:RainSurface,b:RainBox,dt:f32) {
+    for f in mut debris {
+        if !f.live || f.asleep {continue}
+        f.v.y-=dt*9.81
+        f.p=add(f.p,scale(f.v,dt));f.yaw+=dt*f.spin
+        let q=rain_sample(s,f.p,RAIN_GLASS)
+        let bottom=q.solid+f.half.y+0.002
+        if f.p.y<=bottom && f.v.y<=0.0 {
+            let impulse=-f.v.y*1.13
+            f.p.y=bottom;f.v.y=if impulse>0.33 {0.13*(-f.v.y)} else {0.0f32}
+            let damp=hi(0.0,1.0-0.44*impulse-0.037)
+            f.v.x*=damp;f.v.z*=damp;f.spin*=damp
+            if length(f.v)<0.036 && absf(f.spin)<0.05 {f.v=V {};f.spin=0.0;f.asleep=true}
+        }
+        let h=RainHull {at:f.p,r:euler(0.0,f.yaw,0.0),half:f.half}
+        let touch=rain_overlap(h,rain_hull(b))
+        if touch.depth>0.00001 {
+            f.p=add(f.p,scale(touch.n,touch.depth+0.0001))
+            let closing=lo(0.0,dot(sub(f.v,b.v),touch.n))
+            f.v=sub(f.v,scale(touch.n,1.09*closing))
+            f.asleep=false
+        }
+    }
+    // Resolve plate-on-plate interference along the narrowest axis.
+    // Contact impulses act on both pieces. A sleeping support stays seated.
+    for i in 0u64..debris.len() {
+        if !debris[i].live {continue}
+        for k in (i+1)..debris.len() {
+            let a=debris[i];let c=debris[k]
+            if !c.live || (a.asleep && c.asleep) {continue}
+            let hit=rain_overlap(rain_sheet_hull(a),rain_sheet_hull(c))
+            if hit.depth<=0.00001 {continue}
+            let a_share=if a.asleep {0.0f32} else if c.asleep {1.0f32} else {0.5f32}
+            let delta=scale(hit.n,hit.depth+0.00002)
+            let impulse=scale(hit.n,-1.082*lo(0.0,dot(sub(a.v,c.v),hit.n)))
+            a.p=add(a.p,scale(delta,a_share));c.p=sub(c.p,scale(delta,1.0-a_share))
+            a.v=add(a.v,scale(impulse,a_share));c.v=sub(c.v,scale(impulse,1.0-a_share))
+            debris[i]=a;debris[k]=c
+        }
+    }
+}
+fn rain_sheet_hull(f:RainShingle)->RainHull {
+    RainHull {at:f.p,r:euler(0.0,f.yaw,0.0),half:f.half}
+}

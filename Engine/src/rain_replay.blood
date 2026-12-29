@@ -1,0 +1,121 @@
+namespace plasma
+
+// A page has two halves. Wetness and relief live in the surface atlas.
+// The parallel layer stores snow water, compaction, tread and the original
+// mineral bed. Sleep and wake them together, preserving the atlas slot order.
+const RAIN_SCENE_TAG:u32=0x314e4152
+@derive(Copy)
+struct RainMove {frame:u64=0,page:RainPage=RainPage {}}
+
+fn rain_residual(r:Rainline)->f64 {
+    let water=0.0f64
+    for i in 0u64..r.parked.len() {
+        water+=r.atlas.sleeping[i].water.to_f64()+r.parked[i].snow.to_f64()
+    }
+    let c=r.ground.road.cfg.cell.to_f64()
+    rain_balance(r.ground,r.weather.bed)+water*c*c
+}
+
+fn rain_shift_air(mut a:RainAir,step:V) {
+    let lower=add(a.lower,step)
+    for i in 0u64..RAIN_AIR_CELLS {
+        let offset=scale(vec((i%RAIN_AX).to_f32(),(i/RAIN_AX%RAIN_AY).to_f32(),(i/(RAIN_AX*RAIN_AY)).to_f32()),RAIN_GRID)
+        let at=add(step,offset)
+        let outside=at.x<0.0 || at.z<0.0 || at.x>RAIN_GRID*(RAIN_AX-1).to_f32() || at.z>RAIN_GRID*(RAIN_AZ-1).to_f32()
+        a.swap[i]=if outside {a.base} else {rain_local_air(a,add(lower,offset))}
+    }
+    a.lower=lower
+    for i in 0u64..RAIN_AIR_CELLS {a.grid[i]=a.swap[i]}
+}
+
+fn rain_move(mut r:Rainline,p:RainPlan,target:RainPage) fails {std.Malformed} {
+    let c=r.ground.road.cfg
+    let old=RainAtlas {at:r.atlas.at,pages:r.atlas.pages.clone()}
+    rain_demand(r.parked.len()==r.atlas.sleeping.len() && r.weather.bed.layer.len()==c.nx*c.nz,4340)?
+    if rain_same_page(old.at,target) {return}
+    // Budget and address validation precede any change to the world.
+    rain_slide(mut r.ground.road,mut r.atlas,target)?
+    let here=r.ground.road.cfg
+    let layers=Vec.filled(c.nx*c.nz,RainLayer {})
+    let parked=Vec.filled(r.atlas.sleeping.len(),RainLayer {})
+    let nx=c.nx/RAIN_SIDE;let count=nx*(c.nz/RAIN_SIDE)
+    let fresh=0.0f64
+    for j in 0u64..count+r.atlas.pages.len() {
+        let visible=j<count
+        let page=if visible {RainPage {x:target.x+(j%nx).to_i32(),z:target.z+(j/nx).to_i32()}} else {r.atlas.pages[j-count]}
+        let dst=if visible {rain_page_base(c,page,target)} else {(j-count)*RAIN_PAGE_CELLS}
+        let active=rain_page_in(c,page,old.at)
+        let src=if active {rain_page_base(c,page,old.at)} else {rain_page_at(old,page)*RAIN_PAGE_CELLS}
+        for k in 0u64..RAIN_PAGE_CELLS {
+            let d=rain_offset_tile(c.nx,k)
+            let l=RainLayer {}
+            if active {l=r.weather.bed.layer[src+d]}
+            else if src<r.parked.len() {l=r.parked[src+k]}
+            else {
+                let i=dst+d
+                let mineral=r.ground.road.soil[i]
+                l.base=mineral.base;l.material=mineral.id
+                rain_zone_seed(mut l,rain_point(here,i),p.zones.view_of())
+                fresh+=r.ground.road.field[i].water.to_f64()+l.snow.to_f64()
+            }
+            if visible {layers[dst+d]=l} else {parked[dst+k]=l}
+        }
+    }
+    r.parked=move parked;r.weather.bed.layer=move layers
+    r.weather.bed.initial+=fresh*c.cell.to_f64()*c.cell.to_f64()
+    rain_index_bed(mut r.weather.bed,mut r.ground.road)?
+    rain_shift_air(mut r.weather.air,sub(here.origin,c.origin))
+}
+
+// The outer envelope covers all active and parked state, the integer sample
+// cursor, random streams and event history. Source identity is supplied by
+// the host. A replay never relies on the camera or a serialized pointer.
+fn rain_snapshot(r:Rainline,key:u32)->std.bytes.Bytes {
+    let tour=rain_pack_tour(r.ground,r.atlas,key)
+    let b=std.bytes.Bytes.with_capacity(tour.len()+(r.weather.bed.layer.len()+r.parked.len())*44+65536)
+    rain_header(mut b,RAIN_SCENE_TAG,key)
+    rain_put_u32(mut b,tour.len());b.push_bytes(tour.view_of())
+    rain_save_weather(mut b,r.weather)
+    rain_bit(mut b,r.fabric.started);put_vector(mut b,r.fabric.prior)
+    for i in 0u64..15 {put_vector(mut b,r.fabric.p[i]);put_vector(mut b,r.fabric.v[i])}
+    rain_put_u32(mut b,r.parked.len())
+    for l in r.parked {rain_save_layer(mut b,l)}
+    rain_seal(mut b)
+    move b
+}
+fn rain_restore(d:[u8],p:RainPlan,key:u32)->Rainline fails {std.Malformed} {
+    rain_validate(p)?
+    let rd=RainRead {}
+    rain_open(mut rd,d,RAIN_SCENE_TAG,key)?
+    let n=rain_amount(mut rd,d,d.len())?
+    let end=rd.at+n
+    rain_demand(end+8<=d.len(),4341)?
+    let trip=rain_unpack_tour(d[rd.at..end],key)?
+    rd.at=end
+    let f=trip.world.tick;let a=trip.atlas.at
+    rain_demand(f<=p.frames && trip.atlas.limit==p.pages && trip.atlas.layout==rain_tile_layout(p.patch) &&
+        length(sub(trip.atlas.home,p.patch.origin))<0.000001 && rain_valid_page(a),4342)?
+    let u=rain_restore_weather(mut rd,d,mut trip.world.road)?
+    let start=if f==0 {0u64} else {rain_sample_at(p.cuts.view_of(),f-1)+1}
+    let stop=if f==p.frames {start} else {rain_sample_at(p.cuts.view_of(),f)}
+    rain_demand(u.next>=start && u.next<=stop && u.streaks.len()==p.drops && trip.world.bus.pairs.len()>=4,4343)?
+    for e in trip.world.bus.events {
+        rain_demand(e.tick<=f && e.tick<p.frames && e.subtick.to_u64()<rain_exposure(p.cuts.view_of(),e.tick),4344)?
+    }
+    let drape=RainFabric {}
+    drape.started=rain_amount(mut rd,d,1)?==1
+    drape.prior=rain_xyz(mut rd,d)
+    for i in 0u64..15 {
+        drape.p[i]=rain_xyz(mut rd,d);drape.v[i]=rain_xyz(mut rd,d)
+        rain_demand(length(drape.p[i])<1.0 && length(drape.v[i])<100.0,4347)?
+    }
+    let count=rain_amount(mut rd,d,trip.atlas.sleeping.len())?
+    rain_demand(count==trip.atlas.sleeping.len() && rd.at+40*count+4==d.len(),4345)?
+    let parked=Vec.filled(count,RainLayer {})
+    for l in mut parked {
+        l=rain_read_layer(mut rd,d)?
+        rain_demand(l.material>=RAIN_ROAD && l.material<=RAIN_RUBBER && l.snow>=0.0 && l.compact>=0.0 && l.compact<=1.0,4346)?
+    }
+    rain_close(rd,d)?
+    Rainline {ground:move trip.world,weather:move u,atlas:move trip.atlas,parked:move parked,fabric:move drape}
+}

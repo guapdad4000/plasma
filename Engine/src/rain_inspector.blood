@@ -1,0 +1,78 @@
+namespace plasma
+
+// Observations have no rendering dependency. Tick numbers refer to the
+// exposure immediately *after* the last substep of the frame.
+struct RainMetrics {
+    steps:u32=0,transfers:u64=0,impacts:u64=0,lifts:u64=0,releases:u64=0,
+    marked:u64=0,wet:u64=0,cracked:u64=0,fragments:u64=0,
+    peak:RainEvent=RainEvent {},dynamic:RainEvent=RainEvent {},recent:RainEvent=RainEvent {},
+    wet_ml:f32=0.0,sole_ml:f32=0.0,gap_l:f32=0.0,water_l:f32=0.0,
+    case_slip:f32=0.0,shoe_slip:f32=0.0,overlap:f32=0.0
+}
+fn rain_observe(w:RainGround)->RainMetrics {
+    let out=RainMetrics {}
+    for e in w.bus.events {
+        if e.phase==RAIN_END {out.lifts+=1}
+        if e.phase==RAIN_DETACH {out.releases+=1}
+        if e.phase==RAIN_BEGIN {
+            out.recent=e.clone();out.impacts+=1
+            if e.hit.impulse>out.peak.hit.impulse {out.peak=e.clone()}
+            if e.hit.source==RAIN_DYNAMIC && e.hit.impulse>out.dynamic.hit.impulse {out.dynamic=e.clone()}
+            if e.hit.shape==RAIN_SOLE {out.steps+=1}
+        }
+        if e.transfer>0.0 {out.transfers+=1;out.wet_ml+=e.transfer*1000000.0}
+    }
+    if w.bus.pairs.len()>=4 {
+        out.case_slip=w.bus.pairs[2].slip
+        out.shoe_slip=w.bus.pairs[0].slip+w.bus.pairs[1].slip
+        out.sole_ml=(w.bus.pairs[0].carried+w.bus.pairs[1].carried)*1000000.0
+    }
+    let water=0.0f64;let below=0.0f64
+    for t in w.road.field {
+        if t.wear>0.0 {out.marked+=1}
+        if t.stain>0.0 {out.wet+=1}
+        if t.gap>0.0 {out.cracked+=1;below+=lo(t.water,t.gap*0.024).to_f64()}
+        water+=t.water.to_f64()
+    }
+    let area=w.road.cfg.cell.to_f64()*w.road.cfg.cell.to_f64()
+    out.gap_l=(below*area*1000.0).to_f32()
+    out.water_l=(water*area*1000.0).to_f32()
+    for block in w.graph.blocks {
+        if block.stage==0 {continue}
+        out.fragments+=1
+        if w.prop.mode!=0 {out.overlap=hi(out.overlap,rain_overlap(rain_block_hull(block),rain_hull(w.prop)).depth)}
+    }
+    out
+}
+// Retain a monotone baseline for every individual location. Equal counts
+// alone would miss a deleted mark and a new mark on a different tile.
+struct RainHistory {last:Vec<V> = [],lost:u64=0,peak_overlap:f32=0.0,drift_ml:f32=0.0,initial:f64=0.0}
+fn rain_monitor(mut hist:RainHistory,w:RainGround,m:RainMetrics) fails {std.Malformed} {
+    let c=w.road.cfg
+    if hist.last.len()==0 {
+        hist.last=Vec.filled(w.road.field.len(),V {})
+        hist.initial=m.water_l.to_f64()+m.sole_ml.to_f64()*0.001
+    }
+    if hist.last.len()!=w.road.field.len() {fail std.Malformed {at:4120}}
+    for j in 0u64..w.road.field.len() {
+        let old=hist.last[j];let q=w.road.field[j]
+        if q.gap<old.x || q.wear<old.y || q.stain<old.z {hist.lost+=1}
+        hist.last[j]=vec(q.gap,q.wear,q.stain)
+    }
+    let area=c.nx.to_f64()*c.nz.to_f64()*c.cell.to_f64()*c.cell.to_f64()
+    let added=c.precip.to_f64()*w.tick.to_f64()/60.0*area*1000.0
+    let delta=m.water_l.to_f64()+m.sole_ml.to_f64()*0.001-hist.initial-added
+    hist.drift_ml=hi(hist.drift_ml,absf(delta.to_f32())*1000.0)
+    hist.peak_overlap=hi(hist.peak_overlap,m.overlap)
+}
+fn rain_surface_name(x:u32)->str {
+    if x==RAIN_ROAD {"asphalt"} else if x==RAIN_CURB {"curb"} else if x==RAIN_WALK {"sidewalk"}
+    else if x==RAIN_PAINT {"paint"} else if x==RAIN_STEEL {"steel"} else if x==RAIN_GLASS {"glass"}
+    else if x==RAIN_CLAY {"clay"} else if x==RAIN_SNOW {"snow"} else if x==RAIN_RUBBER {"rubber"} else {"other"}
+}
+fn rain_phase_name(x:u32)->str {
+    if x==RAIN_BEGIN {"begin"} else if x==RAIN_STAY {"stay"} else if x==RAIN_END {"end"} else if x==RAIN_DETACH {"release"} else {"none"}
+}
+fn rain_body_name(id:u32)->str {
+    if id==1 {"shoe-a"} else if id==2 {"shoe-b"} else if id==3 {"case-base"} else if id==4 {"case-edge"} else if id>=100 {"block"} else {"none"}
+}

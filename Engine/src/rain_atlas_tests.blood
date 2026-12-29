@@ -1,0 +1,8 @@
+namespace plasma
+
+test "RainGround restores overlapping and remote tiles, including a 12 m jump and a checkpoint away" {
+    assert try {rain_verify_atlas()?; true} catch {std.Malformed {..}=>false}
+}
+test "RainGround only emits an entry burst on a wet foot onset and rearms on lift" {
+    assert try {rain_verify_bursts()?; true} catch {std.Malformed {..}=>false}
+}

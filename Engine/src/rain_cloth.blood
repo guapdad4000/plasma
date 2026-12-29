@@ -1,0 +1,111 @@
+namespace plasma
+
+// Lightweight studio garment. State is local to one performer. Four coat
+// anchors and a pinned inextensible tie sample the same air as the sleet.
+// Current's denser cloth adapter also uses rain_air_on, with its own rig.
+const RAIN_LINK:f32=0.0239
+struct RainFabric {
+    started:bool=false,prior:V=V {},p:[V;15]=[V {};15],v:[V;15]=[V {};15]
+}
+
+fn rain_panel_anchor(i:u64)->V {
+    vec(if i%2==0 {-0.157f32} else {0.157f32},if i<13 {-0.091f32} else {0.091f32},-0.39)
+}
+fn rain_fabric_step(mut cloth:RainFabric,air:RainAir,space:RainSpace) {
+    let dt=RAIN_DT
+    if !cloth.started {
+        for i in 0u64..11 {cloth.p[i]=V {z:-RAIN_LINK*i.to_f32()}}
+        cloth.started=true
+    }
+    let before=cloth.p
+    for i in 1u64..11 {
+        let gust=rain_air_on(air,space,add(cloth.p[i],V {y:-0.162}))
+        let relative=sub(gust,cloth.v[i])
+        let speed=lo(16.0,length(relative))
+        let drive=vec(1.24*relative.x*speed,1.54*relative.y*speed-0.16*sq(gust.x),0.63*relative.z*speed-9.81)
+        cloth.v[i]=scale(add(cloth.v[i],scale(drive,dt)),1.0/(1.0+3.64*dt))
+        cloth.p[i]=add(cloth.p[i],scale(cloth.v[i],dt))
+        cloth.p[i].y=lo(0.0,cloth.p[i].y)
+    }
+    for pass in 0u64..10 {
+        for i in 1u64..11 {
+            let d=sub(cloth.p[i],cloth.p[i-1])
+            let adjust=scale(unit(d),length(d)-RAIN_LINK)
+            let w=if i==1 {1.0f32} else {0.50f32}
+            cloth.p[i]=sub(cloth.p[i],scale(adjust,w))
+            if i>1 {cloth.p[i-1]=add(cloth.p[i-1],scale(adjust,1.0-w))}
+            if i>1 {
+                let bend=sub(cloth.p[i],cloth.p[i-2])
+                let span=length(bend)
+                if span<1.965*RAIN_LINK {cloth.p[i]=add(cloth.p[i],scale(unit(bend),(1.965*RAIN_LINK-span)*0.55))}
+            }
+            cloth.p[i].y=lo(0.0,cloth.p[i].y)
+        }
+    }
+    for i in 1u64..11 {
+        let v=over(sub(cloth.p[i],before[i]),dt)
+        cloth.v[i]=scale(v,lo(1.0,14.0/hi(0.00001,length(v))))
+    }
+    for i in 11u64..15 {
+        let point=rain_panel_anchor(i)
+        let gust=rain_air_on(air,space,add(point,cloth.p[i]))
+        let relative=sub(gust,cloth.v[i])
+        let speed=lo(12.0,length(relative))
+        let drive=add(scale(relative,0.95*speed),V {z:0.31*speed*speed})
+        let force=sub(drive,scale(cloth.p[i],266.0))
+        let vel=scale(add(cloth.v[i],scale(force,dt)),1.0/(1.0+6.9*dt))
+        let p=add(cloth.p[i],scale(vel,dt))
+        p.y=if point.y>0.0 {hi(p.y,-0.006)} else {lo(p.y,0.006)}
+        cloth.p[i]=scale(p,lo(1.0,0.084/hi(0.00001,length(p))))
+        cloth.v[i]=over(sub(cloth.p[i],before[i]),dt)
+    }
+    cloth.prior=space.at
+}
+fn rain_tie_shift(cloth:RainFabric,z:f32)->V {
+    let u=within4((1.45-z)/RAIN_LINK,0.0,10.0)
+    let i=lo(9.0,u).to_u64()
+    add(mix(cloth.p[i],cloth.p[i+1],u-i.to_f32()),V {z:u*RAIN_LINK})
+}
+fn rain_hem_shift(cloth:RainFabric,p:V)->V {
+    let x=sat(p.x*3.0+0.5);let y=sat(p.y*5.0+0.5)
+    let a=mix(cloth.p[11],cloth.p[12],x);let b=mix(cloth.p[13],cloth.p[14],x)
+    scale(mix(a,b,y),sq(sat((1.109-p.z)/0.255)))
+}
+fn rain_dress(mut a:Actor4,cloth:RainFabric) fails {std.Malformed} {
+    rain_demand(cloth.started && a.source=="pinstripe" && a.rest.len()==a.mesh.points.len() && a.rig.weights.len()==a.rest.len(),4410)?
+    if a.hem.len()==0 {collect_hem6(mut a)}
+    for k in a.hem {
+        let i=k.to_u64()
+        let shift=rain_hem_shift(cloth,a.rest[i].p)
+        a.mesh.points[i].p=add(a.mesh.points[i].p,shift)
+    }
+    if a.look.tie_on {
+        for i in 0u64..a.rest.len() {
+            let v=a.rest[i]
+            if v.attr.z!=11.0 || v.p.z>=1.449 {continue}
+            a.mesh.points[i].p=add(a.mesh.points[i].p,rain_tie_shift(cloth,v.p.z))
+        }
+    }
+}
+fn rain_actor_wind(mut cloth:RainFabric,air:RainAir,actor:Actor4,point:V) {
+    let b=rot(actor.rotation.x,actor.rotation.y,actor.rotation.z)
+    let axes=Basis {x:rain_to_y(b.x),y:rain_to_y(b.y),z:rain_to_y(b.z)}
+    let v=if cloth.started {scale(sub(point,cloth.prior),RAIN_RATE)} else {V {}}
+    let space=RainSpace {at:point,rotation:axes,velocity:scale(v,lo(1.0,16.0/hi(length(v),0.001)))}
+    rain_fabric_step(mut cloth,air,space)
+}
+
+fn rain_prove_fabric() fails {std.Malformed} {
+    let cloth=RainFabric {};let reverse=RainFabric {}
+    let air=rain_air_patch(vec(3.2,0.0,0.0))
+    let port=RainSpace {rotation:euler(0.0,0.0,PI)}
+    for i in 0u64..180 {
+        rain_fabric_step(mut cloth,air,RainSpace {})
+        rain_fabric_step(mut reverse,air,port)
+    }
+    rain_demand(cloth.p[10].x>0.085 && reverse.p[10].x< -0.085 && cloth.p[11].x>0.01 && reverse.p[11].x< -0.01,4411)?
+    rain_demand(length(cloth.p[0])==0.0 && length(rain_tie_shift(cloth,1.45))==0.0 && length(rain_hem_shift(cloth,V {z:1.18}))==0.0,4412)?
+    for i in 1u64..11 {
+        rain_demand(absf(length(sub(cloth.p[i],cloth.p[i-1]))-RAIN_LINK)<0.0015 && cloth.p[i].y<=0.0,4413)?
+    }
+}

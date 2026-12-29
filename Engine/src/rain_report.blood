@@ -1,0 +1,74 @@
+namespace plasma
+
+// Machine-readable observations. The same functions are safe for a camera,
+// a headless bake, a replay reader and a secondary reflection pass.
+fn rain_vector(v:V)->str {
+    let x=fmt4(v.x);let y=fmt4(v.y);let z=fmt4(v.z)
+    "[$x,$y,$z]"
+}
+fn rain_audit(r:Rainline,p:RainPlan)->str {
+    let w=r.ground;let u=r.weather
+    let frame=w.tick-1;let sample=u.next-1;let substeps=rain_exposure(p.cuts.view_of(),frame)
+    let time=fmt4(sample.to_f32()/RAIN_RATE)
+    let m=rain_observe(w);let count=w.bus.events.len();let contacts=m.impacts;let plants=m.steps
+    let impacts=w.fx.rain;let active=w.fx.live.len();let sprays=w.fx.emitted[1];let lost=w.fx.dropped
+    let water=fmt4(m.water_l);let wear=m.marked;let wet=m.wet;let carried=fmt4(m.sole_ml)
+    let delta=fmt4((rain_residual(r)*1000000.0).to_f32())
+    let seams=w.graph.seams.len();let opened=w.graph.opened;let groups=w.graph.islands;let detached=m.fragments
+    let slept=r.atlas.pages.len();let origin=rain_vector(w.road.cfg.origin)
+    let out="{\"frame\":$frame,\"sample\":$sample,\"substeps\":$substeps,\"time_s\":$time,\"origin_m\":$origin,\"sleeping_pages\":$slept"
+    std.text.push(mut out,",\"events\":$count,\"begins\":$contacts,\"steps\":$plants,\"spray\":$sprays,\"rain_hits\":$impacts,\"live_fx\":$active,\"dropped_fx\":$lost")
+    std.text.push(mut out,",\"wear_cells\":$wear,\"stain_cells\":$wet,\"water_l\":$water,\"soles_ml\":$carried,\"residual_ml\":$delta")
+    std.text.push(mut out,",\"cracks\":$seams,\"welds_open\":$opened,\"islands\":$groups,\"detached\":$detached")
+    let j=u.joint;let impulse=fmt4(u.wall_impulse);let wall=u.wall_sample;let pos=rain_vector(w.prop.at)
+    let launch=rain_vector(u.released)
+    std.text.push(mut out,",\"release_mps\":$launch")
+    let links=rain_links(j);let first=j.first;let both=j.both;let stop=j.taut;let angle=fmt4(j.angle)
+    let strap=fmt4(hi(j.straps[0].peak,j.straps[1].peak))
+    std.text.push(mut out,",\"case_m\":$pos,\"curb_ns\":$impulse,\"curb_sample\":$wall,\"latched\":$links,\"first_sample\":$first,\"both_sample\":$both,\"strap_sample\":$stop,\"strap_peak_n\":$strap,\"lid_rad\":$angle")
+    let speed=fmt4(u.car.speed);let peak=fmt4(u.car.peak);let car_spray=u.car.drops
+    std.text.push(mut out,",\"speed_mps\":$speed,\"peak_mps\":$peak,\"tire_spray\":$car_spray,\"wheels\":[")
+    if u.car.present {
+        for i in 0u64..4 {
+            if i>0 {std.text.push(mut out,",")}
+            let a=u.car.wheels[i]
+            let mu=fmt4(a.mu);let spin=fmt4(a.spin_m);let slip=fmt4(a.slip);let locked=fmt4(a.locked);let speed_rad=fmt4(a.omega)
+            std.text.push(mut out,"{\"mu\":$mu,\"spin_m\":$spin,\"slip_mps\":$slip,\"locked_m\":$locked,\"radps\":$speed_rad}")
+        }
+    }
+    let ice_a=rain_vector(u.plates[0].p);let ice_b=rain_vector(u.plates[1].p)
+    std.text.push(mut out,"],\"ice_m\":[$ice_a,$ice_b")
+    let g=u.bed.grate;let cover=fmt4(g.cover);let high=fmt4(g.high);let level=fmt4(1000.0*g.level)
+    let rate=fmt4(1000.0*g.rate);let drained=fmt4(1000.0*u.bed.discharged.to_f32())
+    std.text.push(mut out,"],\"covered\":$cover,\"peak_cover\":$high,\"inlet_mm\":$level,\"outflow_lps\":$rate,\"drained_l\":$drained")
+    let melt=fmt4(u.bed.melt.to_f32()*1000.0);let new_snow=fmt4(u.bed.fresh.to_f32()*1000.0)
+    let snow=u.ice_marks;let clay=u.warm_marks;let pressed=fmt4(u.bed.pressed)
+    let wind=rain_vector(u.air.sensed);let max_wind=fmt4(u.air.peak)
+    std.text.push(mut out,",\"snow_steps\":$snow,\"clay_steps\":$clay,\"fresh_l\":$new_snow,\"melt_l\":$melt,\"pressed\":$pressed,\"wind_mps\":$wind,\"peak_wind_mps\":$max_wind}\n")
+    move out
+}
+fn rain_event_line(e:RainEvent,p:RainPlan)->str {
+    let f=e.tick;let k=e.subtick;let part=k.to_u64()
+    let n=rain_sample_at(p.cuts.view_of(),f)+1-rain_exposure(p.cuts.view_of(),f)+part
+    let audio=rain_audio_at(p.cuts.view_of(),f,k)
+    let name=rain_body_name(e.hit.body);let id=e.hit.body;let phase=rain_phase_name(e.phase);let serial=e.serial
+    let mat=rain_surface_name(e.hit.substrate);let point=rain_vector(e.hit.p);let normal=rain_vector(e.hit.n)
+    let source=if e.hit.source==RAIN_KINEMATIC {"kinematic"} else if e.hit.source==RAIN_AUTHORED {"authored"} else {"dynamic"}
+    let impulse=fmt4(e.hit.impulse);let slip=fmt4(e.slip);let depth=fmt4(1000.0*e.hit.depth)
+    "{\"frame\":$f,\"part\":$k,\"sample\":$n,\"audio_48k\":$audio,\"id\":$serial,\"body\":$id,\"name\":\"$name\",\"phase\":\"$phase\",\"source\":\"$source\",\"substrate\":\"$mat\",\"point_m\":$point,\"normal\":$normal,\"impulse_ns\":$impulse,\"slip_mps\":$slip,\"water_mm\":$depth}\n"
+}
+fn rain_inspect(r:Rainline,at:V)->str fails {std.Malformed} {
+    let c=r.ground.road.cfg
+    rain_demand(rain_inside(c,at),4350)?
+    let i=rain_index(c,at)
+    let layer=r.weather.bed.layer[i]
+    let t=r.ground.road.field[i]
+    let q=rain_glaze(r.ground.road,layer,at)
+    let name=rain_surface_name(q.id);let point=rain_vector(rain_point(c,i))
+    let height=fmt4(q.solid);let water=fmt4(q.water*1000.0);let mu=fmt4(q.friction)
+    let snow=fmt4(layer.snow*1000.0);let bulk=fmt4(rain_bulk(layer)*1000.0);let density=fmt4(layer.compact)
+    let clay=fmt4(layer.clay);let rut=fmt4(1000.0*layer.plough);let tread=fmt4(layer.tread);let ink=fmt4(layer.rubber)
+    let wear=fmt4(t.wear);let stain=fmt4(t.stain);let wave=fmt4(t.wave);let gap=fmt4(t.gap)
+    let wind=rain_vector(rain_local_air(r.weather.air,add(at,V {y:1.34})))
+    "{\"cell\":$i,\"center_m\":$point,\"surface\":\"$name\",\"height_m\":$height,\"water_mm\":$water,\"mu\":$mu,\"snow_water_mm\":$snow,\"bulk_mm\":$bulk,\"compaction\":$density,\"clay\":$clay,\"rut_mm\":$rut,\"tread\":$tread,\"rubber\":$ink,\"wear\":$wear,\"stain\":$stain,\"wave\":$wave,\"gap\":$gap,\"wind_mps\":$wind}\n"
+}

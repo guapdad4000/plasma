@@ -1,0 +1,164 @@
+namespace plasma
+
+// A four-contact longitudinal chassis. Positive Z is forward, axle spins
+// about X. Drives, brakes and the vehicle share the same contact impulse.
+struct RainWheel {
+    omega:f32=0.0,angle:f32=0.0,slip:f32=0.0,mu:f32=0.0,normal:f32=0.0,
+    force:f32=0.0,depth:f32=0.0,bed:f32=0.0,moisture:f32=0.0,
+    power:f32=0.0,peak:f32=0.0,locked:f32=0.0,spin_m:f32=0.0,
+    last:V=V {},down:bool=false,ink:f32=0.0
+}
+struct RainCar {
+    present:bool=true,
+    motor_scale:f32=1.0,axle:f32=1.312,gauge:f32=0.762,r:f32=0.346,tire:f32=0.118,
+    mass:f32=1444.0,inertia:f32=1.93,
+    x:f32=-1.907,z:f32=-4.39,speed:f32=0.0,accel:f32=0.0,peak:f32=0.0,
+    pitch:f32=0.0,pitch_rate:f32=0.0,rise:f32=0.0,bounce:f32=0.0,
+    wheels:[RainWheel;4]=[RainWheel {},RainWheel {},RainWheel {},RainWheel {}],brake:f32=0.0,motor:f32=0.0,
+    water:f32=0.0,drops:u64=0,smoke:u64=0,spin_work:f32=0.0
+}
+@derive(Copy)
+struct RainPedal {
+    front:f32=0.0,rear:f32=0.0,brake:f32=0.0,hold:bool=false
+}
+fn rain_axle(c:RainCar,i:u64)->V {
+    vec(c.x+(if i%2==0 {-c.gauge} else {c.gauge}),c.wheels[i].bed+c.r,
+        c.z+(if i<2 {c.axle} else {-c.axle}))
+}
+fn rain_pressure(s:RainSurface,y:RainBed,p:V,width:f32)->V {
+    let out=V {}
+    for h in [-0.79f32,-0.395,0.0,0.395,0.79] {
+        for z in [-0.064f32,0.0,0.069] {
+            let surface=add(p,vec(width*h,0.0,z))
+            let q=if rain_inside(s.cfg,surface) {
+                rain_glaze(s,y.layer[rain_index(s.cfg,surface)],surface)
+            } else {rain_sample(s,surface,RAIN_RUBBER)}
+            out=add(out,vec(q.friction,q.solid,q.water))
+        }
+    }
+    scale(out,1.0/15.0)
+}
+fn rain_tire_stamp(mut y:RainBed,mut s:RainSurface,p:V,half:f32,slip:f32,spin:f32,r:f32,
+                power:f32,travel:f32,moisture:f32,dt:f32) {
+    let c=s.cfg
+    if !rain_inside(c,p) {return}
+    let scour=sat(absf(slip)/3.4)
+    let period=TAU*r/20.0
+    let load=sat(0.11+travel*6.6+scour*0.29)
+    for b in rain_iz(c,p.z-0.115)..(rain_iz(c,p.z+0.115)+1) {
+        for a in rain_ix(c,p.x-half)..(rain_ix(c,p.x+half)+1) {
+            let i=b*c.nx+a;let d=sub(rain_point(c,i),p)
+            let u=absf(d.x/half)
+            let patch=ease(1.04,0.77,u)*ease(0.116,0.059,absf(d.z))
+            if patch<=0.0 {continue}
+            let stripe=fract((d.z+spin*r-0.51*absf(d.x))/period)
+            let block=if stripe<0.27 || absf(u-0.514)<0.117 {0.226f32} else {1.0f32}
+            let tread=patch*mixf(block,1.0,scour*0.86)
+            let l=y.layer[i]
+            l.tread=hi(l.tread,moisture*tread)
+            l.rubber=lo(1.0,l.rubber+power*dt*tread*0.00046)
+            y.layer[i]=l
+            // Slowly rotating tires displace less than a sliding tread.
+            let intensity=lo(1.0,0.74*tread+0.12*scour)
+            let shift=if d.x<0.0 {-1.36*half} else {1.36*half}
+            rain_press(mut y,mut s,i,intensity*load,shift,travel>0.00001 || scour>0.025)
+            s.field[i].wear=hi(s.field[i].wear,0.37*tread*scour)
+        }
+    }
+}
+fn rain_tire_jet(mut fx:RainSpray,mut rng:Stream,mut car:RainCar,i:u64,p:V,wet:f32,slush:f32,dt:f32) {
+    let a=car.wheels[i]
+    let speed=absf(car.speed);let rim=absf(a.omega*car.r)
+    let drive=hi(speed,rim*0.66)
+    let energy=sat(drive*0.232)
+    let dirty=sat(slush*0.72)
+    let water=sat(wet*180.0)
+    let density=sat(water+dirty)
+    let count=(density*energy*(1.4+12.2*energy)*(dt*240.0)+rng.next()).to_u64()
+    for j in 0u64..count {
+        let side=if rng.next()<0.5 {-1.0f32} else {1.0f32}
+        let outer=rng.next()
+        let x=(0.07+0.049*outer)*side
+        let q=add(p,vec(x,wet+0.016,-0.014-rng.next()*0.142))
+        let plume=rng.next()
+        let jet=lo(7.74,drive)
+        let v=vec(side*jet*(0.27+0.61*outer),0.59+jet*(0.24+0.85*plume),-jet*(0.12+rng.next()*0.52)+0.16*speed)
+        let hue=if rng.next()<dirty {1.21f32+0.70*rng.next()} else {rng.next()}
+        rain_spray(mut fx,RainFleck {at:q,v,id:RAIN_SPRAY,life:1.41,size:rng.between(0.0024,0.0122),hue})
+        car.drops+=1
+    }
+    let slip=absf(a.slip)
+    if slip>3.3 && a.power>3600.0 {
+        let amount=lo(1.56,0.000028*a.power)*dt*240.0
+        for k in 0u64..(amount+rng.next()).to_u64() {
+            let at=add(p,vec(rng.between(-0.147,0.142),0.062,rng.between(-0.283,-0.02)))
+            let v=vec(rng.between(-0.69,0.77),rng.between(0.38,1.31),-0.78+rng.next()*0.46)
+            rain_spray(mut fx,RainFleck {at,v,id:RAIN_DUST,life:rng.between(0.76,1.71),size:rng.between(0.063,0.183),hue:1.1+rng.next()})
+            car.smoke+=1
+        }
+    }
+}
+fn rain_wheels(mut car:RainCar,cmd:RainPedal,mut s:RainSurface,mut y:RainBed,
+            mut fx:RainSpray,mut rng:Stream,dt:f32,cosmetics:bool) {
+    let weight=car.mass*9.81
+    let total=0.0f32;let height=0.0f32;let attitude=0.0f32
+    car.water=0.0
+    car.brake=cmd.brake;car.motor=cmd.rear*car.motor_scale
+    for i in 0u64..4 {
+        let p=rain_axle(car,i)
+        let wheel=car.wheels[i]
+        let front=i<2
+        let sense=rain_pressure(s,y,p,car.tire)
+        let transfer=within4(car.accel*0.51/(2.0*car.axle*9.81),-0.17,0.17)
+        let load=0.50*weight*(if front {0.53-transfer} else {0.47+transfer})
+        wheel.bed=sense.y;wheel.normal=load;wheel.depth=sense.z
+        wheel.mu=hi(0.073,sense.x)*(1.0-0.38*sat(sense.z*car.speed*3.75))
+        car.water=hi(car.water,sense.z)
+        height+=wheel.bed*0.25
+        attitude+=wheel.bed*(if front {-0.25f32} else {0.25f32})/car.axle
+        let slip=car.r*wheel.omega-car.speed
+        let torque=car.motor_scale*(if front {cmd.front} else {cmd.rear})
+        let brake=cmd.brake*(if front {1.0f32} else {0.73f32})
+        // Limit the brake to the angular momentum it can actually remove.
+        let uncoupled=wheel.omega+(torque-0.37*wheel.omega)*dt/car.inertia
+        let slowing=lo(absf(uncoupled),dt*brake/car.inertia)
+        let rim=uncoupled-(if uncoupled<0.0 {-slowing} else {slowing})
+        let diff=car.r*rim-car.speed
+        let inv=sq(car.r)/car.inertia+4.0/car.mass
+        let traction=wheel.mu*load*(1.0-0.22*sat(absf(slip)/3.0))
+        let force=within4(diff/(dt*inv),-traction,traction)
+        wheel.force=force
+        wheel.omega=rim-force*car.r*dt/car.inertia
+        if cmd.hold && front {wheel.omega=0.0}
+        if brake>0.0 && absf(uncoupled)+absf(force)*car.r*dt/car.inertia<=dt*brake/car.inertia {wheel.omega=0.0}
+        wheel.omega=within4(wheel.omega,-60.0,60.0)
+        wheel.angle+=dt*wheel.omega
+        wheel.slip=car.r*wheel.omega-car.speed
+        wheel.peak=hi(wheel.peak,absf(wheel.slip))
+        wheel.power=absf(force*wheel.slip)
+        if wheel.omega*car.r<0.16 && car.speed>0.40 && brake>0.0 {wheel.locked+=dt*car.speed}
+        if wheel.slip>1.5 && car.speed<0.05 {wheel.spin_m+=wheel.slip*dt}
+        car.spin_work+=wheel.power*dt
+        total+=force
+        p.y=sense.y
+        let dist=if wheel.down {absf(p.z-wheel.last.z)} else {0.0f32}
+        wheel.moisture=hi(sat(750.0*sense.z),wheel.moisture*(1.0-dt*0.74))
+        wheel.last=p;wheel.down=true
+        rain_tire_stamp(mut y,mut s,p,car.tire,wheel.slip,wheel.angle,car.r,wheel.power,dist,wheel.moisture,dt)
+        let depth=wheel.depth
+        car.wheels[i]=wheel
+        if cosmetics && rain_inside(s.cfg,p) {
+            let l=y.layer[rain_index(s.cfg,p)]
+            rain_tire_jet(mut fx,mut rng,mut car,i,p,depth,l.clay+sat(l.snow*740.0),dt)
+        }
+    }
+    let rolling=lo(car.speed*car.mass/dt,weight*0.009+0.48*sq(car.speed))
+    car.accel=if cmd.hold {0.0f32} else {(total-rolling)/car.mass}
+    car.speed=hi(0.0,car.speed+dt*car.accel)
+    car.peak=hi(car.peak,car.speed)
+    car.z+=car.speed*dt
+    car.pitch_rate+=dt*(98.0*(attitude+0.008*car.accel-car.pitch)-12.6*car.pitch_rate)
+    car.pitch+=dt*car.pitch_rate
+    car.bounce+=dt*(120.0*(height-car.rise)-15.0*car.bounce)
+    car.rise+=dt*car.bounce
+}

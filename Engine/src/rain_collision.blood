@@ -1,0 +1,121 @@
+namespace plasma
+
+// Narrow phase for finite oriented parts. Test six face normals and all
+// nine non-parallel edge pairs. Push points from obstacle towards moving.
+@derive(Copy)
+struct RainHull {at:V=V {},r:Basis=Basis {},half:V=V {}}
+@derive(Copy)
+struct RainPush {n:V=V {},depth:f32=0.0}
+fn rain_radius(h:RainHull,n:V)->f32 {
+    absf(dot(h.r.x,n))*h.half.x+absf(dot(h.r.y,n))*h.half.y+absf(dot(h.r.z,n))*h.half.z
+}
+fn rain_overlap(a:RainHull,b:RainHull)->RainPush {
+    let delta=sub(a.at,b.at)
+    if dot(delta,delta)>sq(length(a.half)+length(b.half)) {return RainPush {}}
+    let out=RainPush {depth:1000000.0}
+    let x=[a.r.x,a.r.y,a.r.z];let y=[b.r.x,b.r.y,b.r.z]
+    for j in 0u64..15 {
+        let axis=if j<3 {x[j]} else if j<6 {y[j-3]} else {cross(x[(j-6)/3],y[j%3])}
+        let n2=dot(axis,axis)
+        if n2<0.0000001 {continue}
+        let n=scale(axis,1.0/n2.sqrt())
+        let dist=dot(delta,n)
+        let pen=rain_radius(a,n)+rain_radius(b,n)-absf(dist)
+        if pen<=0.0 {return RainPush {}}
+        if pen<out.depth {out=RainPush {n:if dist<0.0 {neg(n)} else {n},depth:pen}}
+    }
+    out
+}
+fn rain_hull(b:RainBox)->RainHull {RainHull {at:b.at,r:rain_box_basis(b.r),half:b.half}}
+fn rain_block_hull(a:RainBlock)->RainHull {
+    RainHull {at:a.at,r:euler(a.angle.x,a.angle.y,a.angle.z),half:a.half}
+}
+// The heavy driven prop is a moving obstacle for loose stone. Resolve the
+// entire connected component at the contact, so live bonds keep their rest
+// offsets. Pair order is fixed even if the lattice is rebuilt from a file.
+fn rain_separate(mut root:RainBlock,hit:RainPush,velocity:V) {
+    if hit.depth<=0.0 {return}
+    root.at=add(root.at,scale(hit.n,hit.depth+0.0001))
+    let relative=sub(root.v,velocity)
+    let speed=dot(relative,hit.n)
+    if speed<0.0 {
+        root.v=sub(root.v,scale(hit.n,1.22*speed))
+        root.spin=scale(root.spin,0.91)
+    }
+}
+fn rain_advance_blocks(mut g:RainLattice,s:RainSurface,b:RainBox,mut bus:RainContacts,tick:u64,subtick:u32,dt:f32) fails {std.Malformed} {
+    let n=g.blocks.len()
+    for i in 0u64..n {
+        let a=g.blocks[i]
+        if a.stage!=1 || a.group!=i.to_u32() {continue}
+        let slot=4+i
+        if bus.pairs.len()<=slot {for k in bus.pairs.len()..(slot+1) {bus.pairs.push(RainPair {})}}
+        let seated=bus.pairs[slot].prior.active && a.v.y<=0.06
+        let initial=a.v
+        a.v.y-=9.81*dt;a.at=add(a.at,scale(a.v,dt));a.angle=add(a.angle,scale(a.spin,dt))
+        let contact=false;let bed=V {};let mass=0.0f32
+        let r=euler(a.angle.x,a.angle.y,a.angle.z)
+        for pass in 0u64..5 {
+            let clear=true
+            for j in i..n {
+                let m=g.blocks[j]
+                if m.group!=a.group {continue}
+                if pass==0 {mass+=8.0*m.half.x*m.half.y*m.half.z*2120.0}
+                let offset=basis_mul(r,sub(m.origin,a.origin))
+                let shape=RainHull {at:add(a.at,offset),r,half:m.half}
+                if b.mode!=0 {
+                    let hit=rain_overlap(shape,rain_hull(b))
+                    if hit.depth>0.0 {rain_separate(mut a,hit,b.v);clear=false;shape.at=add(a.at,offset)}
+                }
+                for k in 0u64..n {
+                    let obstacle=g.blocks[k]
+                    if obstacle.group==a.group {continue}
+                    let delta=sub(shape.at,obstacle.at)
+                    if dot(delta,delta)>2.0*(dot(m.half,m.half)+dot(obstacle.half,obstacle.half)) {continue}
+                    let hit=rain_overlap(shape,rain_block_hull(obstacle))
+                    if hit.depth>0.0 {
+                        rain_separate(mut a,hit,obstacle.v)
+                        clear=false;shape.at=add(a.at,offset)
+                    }
+                }
+                let p=shape.at;let q=rain_sample(s,p,m.mat)
+                let push=q.solid+rain_radius(shape,RAIN_UP)-p.y
+                if push>0.0 || (seated && !contact && push> -0.0035) {
+                    if push>0.0 {a.at.y+=push;clear=false}
+                    contact=true;bed=vec(p.x,q.solid,p.z)
+                }
+            }
+            if clear {break}
+        }
+        let impulse=0.0f32
+        if contact {
+            if a.v.y<0.0 {
+                let before=a.v.y
+                a.v.y=if before< -0.38 {-0.19*before} else {0.0f32}
+                impulse=(a.v.y-before)*mass
+            }
+            a.v.x*=0.72;a.v.z*=0.72;a.spin=scale(a.spin,0.75)
+            // Friction settles a tipped brick onto its nearest face.
+            // Keep the twist around the upward axis unconstrained.
+            let q=PI*0.5
+            let dz=(a.angle.z/q).round()*q-a.angle.z
+            a.spin.z+=dz*3.3
+            if absf(a.angle.z.cos())>0.7071 {a.spin.x+=((a.angle.x/q).round()*q-a.angle.x)*3.3}
+            else {a.spin.y+=((a.angle.y/q).round()*q-a.angle.y)*3.3}
+            if length(a.v)<0.09 && length(a.spin)<0.35 {a.v=V {};a.spin=V {};a.stage=2}
+        }
+        // One floor pair per component. Its own collision is a new sound,
+        // separate from the weld opening or the case striking the wall.
+        let h=rain_touch(s,100+i.to_u32(),RAIN_TIP,bed,initial,a.angle.y,impulse,contact && (initial.y<=0.06 || impulse>0.0))
+        h.material=a.mat
+        rain_contact(mut bus,slot,tick,subtick,h)?
+        g.blocks[i]=a.clone()
+        for j in (i+1)..n {
+            let m=g.blocks[j]
+            if m.group!=a.group {continue}
+            m.at=add(a.at,basis_mul(r,sub(m.origin,a.origin)))
+            m.v=a.v;m.angle=a.angle;m.spin=a.spin;m.stage=a.stage
+            g.blocks[j]=m
+        }
+    }
+}

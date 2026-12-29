@@ -1,0 +1,21 @@
+namespace plasma
+
+test "RainGround shares height, transfers water once, sweeps and conserves volume" {
+    assert try {rain_verify_ground()?; true} catch {std.Malformed {..}=>false}
+}
+test "RainGround weak and strong welds and supported islands" {
+    assert try {rain_verify_break()?; true} catch {std.Malformed {..}=>false}
+}
+
+test "RainGround starts, continues and ends independent of cosmetic load" {
+    assert try {rain_verify_episodes()?; true} catch {std.Malformed {..}=>false}
+}
+test "RainGround soft beds settle once under a planted shoe" {
+    assert try {rain_verify_soft()?; true} catch {std.Malformed {..}=>false}
+}
+test "RainGround separates rotated boxes and exposes the seat of a broken curb" {
+    assert try {rain_verify_sat()?; true} catch {std.Malformed {..}=>false}
+}
+test "RainGround can resume exactly without an actor and detect lost marks" {
+    assert try {rain_verify_save()?; true} catch {std.Malformed {..}=>false}
+}

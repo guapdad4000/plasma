@@ -1,0 +1,447 @@
+namespace plasma
+
+// Explicit, little-endian, same-build records. No alignment bytes or
+// transient buffers. Counts are checked before allocating a vector.
+fn rain_put_wide(mut b:std.bytes.Bytes,x:f64) {
+    let v=x.to_bits()
+    b.push_u32_le((v & 0xffffffffu64).to_u32());b.push_u32_le((v>>32).to_u32())
+}
+fn rain_get_wide(mut r:RainRead,d:[u8])->f64 {
+    let a=rain_get_u32(mut r,d).to_u64();let b=rain_get_u32(mut r,d).to_u64()
+    let value=std.f64.from_bits(a | (b<<32))
+    if !value.is_finite() {r.bad=true}
+    value
+}
+
+fn rain_save_catch(mut b:std.bytes.Bytes,z:RainCatch) {
+    rain_put_f32(mut b,z.force_max)
+    rain_put_f32(mut b,z.torque_max)
+    rain_bit(mut b,z.open)
+    rain_put_u32(mut b,z.when)
+    rain_put_f32(mut b,z.load)
+    rain_put_f32(mut b,z.moment)
+    rain_put_f32(mut b,z.peak)
+    rain_put_f32(mut b,z.peak_m)
+    rain_put_f32(mut b,z.angle)
+    rain_put_f32(mut b,z.rate)
+    rain_put_f32(mut b,z.lever)
+}
+fn rain_read_catch(mut r:RainRead,d:[u8])->RainCatch fails {std.Malformed} {
+    let z=RainCatch {}
+    z.force_max=rain_get_f32(mut r,d)
+    z.torque_max=rain_get_f32(mut r,d)
+    z.open=rain_get_u32(mut r,d)!=0
+    z.when=rain_get_u32(mut r,d).to_u64()
+    z.load=rain_get_f32(mut r,d)
+    z.moment=rain_get_f32(mut r,d)
+    z.peak=rain_get_f32(mut r,d)
+    z.peak_m=rain_get_f32(mut r,d)
+    z.angle=rain_get_f32(mut r,d)
+    z.rate=rain_get_f32(mut r,d)
+    z.lever=rain_get_f32(mut r,d)
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_web(mut b:std.bytes.Bytes,z:RainWeb) {
+    rain_put_f32(mut b,z.length)
+    rain_put_f32(mut b,z.stiffness)
+    rain_put_f32(mut b,z.max_force)
+    rain_bit(mut b,z.broken)
+    rain_put_f32(mut b,z.extension)
+    rain_put_f32(mut b,z.load)
+    rain_put_f32(mut b,z.peak)
+    rain_put_u32(mut b,z.when)
+}
+fn rain_read_web(mut r:RainRead,d:[u8])->RainWeb fails {std.Malformed} {
+    let z=RainWeb {}
+    z.length=rain_get_f32(mut r,d)
+    z.stiffness=rain_get_f32(mut r,d)
+    z.max_force=rain_get_f32(mut r,d)
+    z.broken=rain_get_u32(mut r,d)!=0
+    z.extension=rain_get_f32(mut r,d)
+    z.load=rain_get_f32(mut r,d)
+    z.peak=rain_get_f32(mut r,d)
+    z.when=rain_get_u32(mut r,d).to_u64()
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_joint(mut b:std.bytes.Bytes,z:RainJoint) {
+    for v in z.catches {rain_save_catch(mut b,v)}
+    for v in z.straps {rain_save_web(mut b,v)}
+    put_vector(mut b,z.hinge)
+    rain_put_f32(mut b,z.angle)
+    rain_put_f32(mut b,z.speed)
+    rain_put_f32(mut b,z.mass)
+    rain_put_f32(mut b,z.reach)
+    rain_put_f32(mut b,z.stop)
+    rain_put_f32(mut b,z.compliance)
+    rain_put_f32(mut b,z.spring)
+    rain_put_f32(mut b,z.damping)
+    rain_put_f32(mut b,z.free_angle)
+    rain_put_f32(mut b,z.pulse)
+    rain_put_f32(mut b,z.twist)
+    rain_put_f32(mut b,z.peak)
+    rain_put_f32(mut b,z.peak_angle)
+    rain_put_f32(mut b,z.impulse)
+    rain_put_u32(mut b,z.first)
+    rain_put_u32(mut b,z.both)
+    rain_put_u32(mut b,z.taut)
+}
+fn rain_read_joint(mut r:RainRead,d:[u8])->RainJoint fails {std.Malformed} {
+    let z=RainJoint {}
+    for a in mut z.catches {a=rain_read_catch(mut r,d)?}
+    for a in mut z.straps {a=rain_read_web(mut r,d)?}
+    z.hinge=rain_xyz(mut r,d)
+    z.angle=rain_get_f32(mut r,d)
+    z.speed=rain_get_f32(mut r,d)
+    z.mass=rain_get_f32(mut r,d)
+    z.reach=rain_get_f32(mut r,d)
+    z.stop=rain_get_f32(mut r,d)
+    z.compliance=rain_get_f32(mut r,d)
+    z.spring=rain_get_f32(mut r,d)
+    z.damping=rain_get_f32(mut r,d)
+    z.free_angle=rain_get_f32(mut r,d)
+    z.pulse=rain_get_f32(mut r,d)
+    z.twist=rain_get_f32(mut r,d)
+    z.peak=rain_get_f32(mut r,d)
+    z.peak_angle=rain_get_f32(mut r,d)
+    z.impulse=rain_get_f32(mut r,d)
+    z.first=rain_get_u32(mut r,d).to_u64()
+    z.both=rain_get_u32(mut r,d).to_u64()
+    z.taut=rain_get_u32(mut r,d).to_u64()
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_source(mut b:std.bytes.Bytes,z:RainSource) {
+    put_vector(mut b,z.centre)
+    put_vector(mut b,z.outflow)
+    rain_put_f32(mut b,z.falloff)
+}
+fn rain_read_source(mut r:RainRead,d:[u8])->RainSource fails {std.Malformed} {
+    let z=RainSource {}
+    z.centre=rain_xyz(mut r,d)
+    z.outflow=rain_xyz(mut r,d)
+    z.falloff=rain_get_f32(mut r,d)
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_air(mut b:std.bytes.Bytes,z:RainAir) {
+    rain_put_u32(mut b,z.grid.len())
+    for v in z.grid {put_vector(mut b,v)}
+    put_vector(mut b,z.base)
+    put_vector(mut b,z.lower)
+    rain_save_source(mut b,z.vent)
+    rain_save_source(mut b,z.vent2)
+    rain_put_f32(mut b,z.scale)
+    put_vector(mut b,z.sensed)
+    rain_put_f32(mut b,z.peak)
+}
+fn rain_read_air(mut r:RainRead,d:[u8])->RainAir fails {std.Malformed} {
+    let z=RainAir {}
+    let n_grid=rain_amount(mut r,d,RAIN_AIR_CELLS)?
+    rain_demand(n_grid==RAIN_AIR_CELLS,r.at)?
+    for i in 0u64..n_grid {z.grid.push(rain_xyz(mut r,d))}
+    z.base=rain_xyz(mut r,d)
+    z.lower=rain_xyz(mut r,d)
+    z.vent=rain_read_source(mut r,d)?
+    z.vent2=rain_read_source(mut r,d)?
+    z.scale=rain_get_f32(mut r,d)
+    z.sensed=rain_xyz(mut r,d)
+    z.peak=rain_get_f32(mut r,d)
+    z.swap=Vec.filled(RAIN_AIR_CELLS,V {})
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_shingle(mut b:std.bytes.Bytes,z:RainShingle) {
+    put_vector(mut b,z.p)
+    put_vector(mut b,z.v)
+    rain_put_f32(mut b,z.spin)
+    rain_put_f32(mut b,z.yaw)
+    put_vector(mut b,z.half)
+    rain_bit(mut b,z.live)
+    rain_bit(mut b,z.asleep)
+}
+fn rain_read_shingle(mut r:RainRead,d:[u8])->RainShingle fails {std.Malformed} {
+    let z=RainShingle {}
+    z.p=rain_xyz(mut r,d)
+    z.v=rain_xyz(mut r,d)
+    z.spin=rain_get_f32(mut r,d)
+    z.yaw=rain_get_f32(mut r,d)
+    z.half=rain_xyz(mut r,d)
+    z.live=rain_get_u32(mut r,d)!=0
+    z.asleep=rain_get_u32(mut r,d)!=0
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_streak(mut b:std.bytes.Bytes,z:RainStreak) {
+    put_vector(mut b,z.p)
+    put_vector(mut b,z.v)
+    rain_put_f32(mut b,z.seed)
+}
+fn rain_read_streak(mut r:RainRead,d:[u8])->RainStreak fails {std.Malformed} {
+    let z=RainStreak {}
+    z.p=rain_xyz(mut r,d)
+    z.v=rain_xyz(mut r,d)
+    z.seed=rain_get_f32(mut r,d)
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_weather(mut b:std.bytes.Bytes,z:RainWeather) {
+    rain_put_u32(mut b,z.next)
+    rain_save_bed(mut b,z.bed)
+    rain_save_air(mut b,z.air)
+    rain_save_car(mut b,z.car)
+    rain_save_joint(mut b,z.joint)
+    for v in z.plates {rain_save_shingle(mut b,v)}
+    rain_put_u32(mut b,z.streaks.len())
+    for v in z.streaks {rain_save_streak(mut b,v)}
+    b.push_u32_le(z.weather.state)
+    rain_put_f32(mut b,z.pulse)
+    put_vector(mut b,z.light)
+    rain_put_f32(mut b,z.heat)
+    rain_put_f32(mut b,z.clearance)
+    rain_put_f32(mut b,z.wall_impulse)
+    rain_put_u32(mut b,z.wall_sample)
+    put_vector(mut b,z.curb)
+    put_vector(mut b,z.released)
+    rain_put_u32(mut b,z.dust)
+    rain_put_u32(mut b,z.ice_marks)
+    rain_put_u32(mut b,z.warm_marks)
+    rain_put_u32(mut b,z.first_spray)
+}
+fn rain_read_weather(mut r:RainRead,d:[u8])->RainWeather fails {std.Malformed} {
+    let z=RainWeather {}
+    z.next=rain_get_u32(mut r,d).to_u64()
+    z.bed=rain_read_bed(mut r,d)?
+    z.air=rain_read_air(mut r,d)?
+    z.car=rain_read_car(mut r,d)?
+    z.joint=rain_read_joint(mut r,d)?
+    for a in mut z.plates {a=rain_read_shingle(mut r,d)?}
+    let n_streaks=rain_amount(mut r,d,40000)?
+    for i in 0u64..n_streaks {z.streaks.push(rain_read_streak(mut r,d)?)}
+    z.weather=Stream {state:rain_get_u32(mut r,d)}
+    z.pulse=rain_get_f32(mut r,d)
+    z.light=rain_xyz(mut r,d)
+    z.heat=rain_get_f32(mut r,d)
+    z.clearance=rain_get_f32(mut r,d)
+    z.wall_impulse=rain_get_f32(mut r,d)
+    z.wall_sample=rain_get_u32(mut r,d).to_u64()
+    z.curb=rain_xyz(mut r,d)
+    z.released=rain_xyz(mut r,d)
+    z.dust=rain_get_u32(mut r,d).to_u64()
+    z.ice_marks=rain_get_u32(mut r,d).to_u64()
+    z.warm_marks=rain_get_u32(mut r,d).to_u64()
+    z.first_spray=rain_get_u32(mut r,d).to_u64()
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_layer(mut b:std.bytes.Bytes,z:RainLayer) {
+    rain_put_f32(mut b,z.base)
+    b.push_u32_le(z.material)
+    rain_put_f32(mut b,z.snow)
+    rain_put_f32(mut b,z.compact)
+    rain_put_f32(mut b,z.clay)
+    rain_put_f32(mut b,z.plough)
+    rain_put_f32(mut b,z.rubber)
+    rain_put_f32(mut b,z.tread)
+    rain_put_f32(mut b,z.heat)
+    rain_put_f32(mut b,z.cold)
+}
+fn rain_read_layer(mut r:RainRead,d:[u8])->RainLayer fails {std.Malformed} {
+    let z=RainLayer {}
+    z.base=rain_get_f32(mut r,d)
+    z.material=rain_get_u32(mut r,d)
+    z.snow=rain_get_f32(mut r,d)
+    z.compact=rain_get_f32(mut r,d)
+    z.clay=rain_get_f32(mut r,d)
+    z.plough=rain_get_f32(mut r,d)
+    z.rubber=rain_get_f32(mut r,d)
+    z.tread=rain_get_f32(mut r,d)
+    z.heat=rain_get_f32(mut r,d)
+    z.cold=rain_get_f32(mut r,d)
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_grate(mut b:std.bytes.Bytes,z:RainGrate) {
+    put_vector(mut b,z.at)
+    put_vector(mut b,z.half)
+    rain_put_f32(mut b,z.capacity)
+    rain_put_f32(mut b,z.feed)
+    rain_put_f32(mut b,z.cover)
+    rain_put_f32(mut b,z.high)
+    rain_put_f32(mut b,z.rate)
+    rain_put_f32(mut b,z.level)
+    rain_put_u32(mut b,z.first)
+    rain_bit(mut b,z.clear)
+}
+fn rain_read_grate(mut r:RainRead,d:[u8])->RainGrate fails {std.Malformed} {
+    let z=RainGrate {}
+    z.at=rain_xyz(mut r,d)
+    z.half=rain_xyz(mut r,d)
+    z.capacity=rain_get_f32(mut r,d)
+    z.feed=rain_get_f32(mut r,d)
+    z.cover=rain_get_f32(mut r,d)
+    z.high=rain_get_f32(mut r,d)
+    z.rate=rain_get_f32(mut r,d)
+    z.level=rain_get_f32(mut r,d)
+    z.first=rain_get_u32(mut r,d).to_u64()
+    z.clear=rain_get_u32(mut r,d)!=0
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_bed(mut b:std.bytes.Bytes,z:RainBed) {
+    rain_put_u32(mut b,z.layer.len())
+    for v in z.layer {rain_save_layer(mut b,v)}
+    rain_put_u32(mut b,z.active.len())
+    for v in z.active {rain_put_u32(mut b,v)}
+    rain_save_grate(mut b,z.grate)
+    rain_put_f32(mut b,z.snow_rate)
+    rain_put_f32(mut b,z.thaw_rate)
+    rain_put_wide(mut b,z.initial)
+    rain_put_wide(mut b,z.added)
+    rain_put_wide(mut b,z.discharged)
+    rain_put_wide(mut b,z.melt)
+    rain_put_wide(mut b,z.fresh)
+    rain_put_wide(mut b,z.soil_moved)
+    rain_put_wide(mut b,z.water_moved)
+    rain_put_wide(mut b,z.snow_moved)
+    rain_put_f32(mut b,z.pressed)
+    rain_put_u32(mut b,z.seen)
+}
+fn rain_read_bed(mut r:RainRead,d:[u8])->RainBed fails {std.Malformed} {
+    let z=RainBed {}
+    let n_layer=rain_amount(mut r,d,1048576)?
+    rain_demand(r.at+n_layer*40<=d.len(),r.at)?
+    for i in 0u64..n_layer {z.layer.push(rain_read_layer(mut r,d)?)}
+    let n_active=rain_amount(mut r,d,1048576)?
+    for i in 0u64..n_active {z.active.push(rain_get_u32(mut r,d).to_u64())}
+    z.grate=rain_read_grate(mut r,d)?
+    z.snow_rate=rain_get_f32(mut r,d)
+    z.thaw_rate=rain_get_f32(mut r,d)
+    z.initial=rain_get_wide(mut r,d)
+    z.added=rain_get_wide(mut r,d)
+    z.discharged=rain_get_wide(mut r,d)
+    z.melt=rain_get_wide(mut r,d)
+    z.fresh=rain_get_wide(mut r,d)
+    z.soil_moved=rain_get_wide(mut r,d)
+    z.water_moved=rain_get_wide(mut r,d)
+    z.snow_moved=rain_get_wide(mut r,d)
+    z.pressed=rain_get_f32(mut r,d)
+    z.seen=rain_get_u32(mut r,d).to_u64()
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_wheel(mut b:std.bytes.Bytes,z:RainWheel) {
+    rain_put_f32(mut b,z.omega)
+    rain_put_f32(mut b,z.angle)
+    rain_put_f32(mut b,z.slip)
+    rain_put_f32(mut b,z.mu)
+    rain_put_f32(mut b,z.normal)
+    rain_put_f32(mut b,z.force)
+    rain_put_f32(mut b,z.depth)
+    rain_put_f32(mut b,z.bed)
+    rain_put_f32(mut b,z.moisture)
+    rain_put_f32(mut b,z.power)
+    rain_put_f32(mut b,z.peak)
+    rain_put_f32(mut b,z.locked)
+    rain_put_f32(mut b,z.spin_m)
+    put_vector(mut b,z.last)
+    rain_bit(mut b,z.down)
+    rain_put_f32(mut b,z.ink)
+}
+fn rain_read_wheel(mut r:RainRead,d:[u8])->RainWheel fails {std.Malformed} {
+    let z=RainWheel {}
+    z.omega=rain_get_f32(mut r,d)
+    z.angle=rain_get_f32(mut r,d)
+    z.slip=rain_get_f32(mut r,d)
+    z.mu=rain_get_f32(mut r,d)
+    z.normal=rain_get_f32(mut r,d)
+    z.force=rain_get_f32(mut r,d)
+    z.depth=rain_get_f32(mut r,d)
+    z.bed=rain_get_f32(mut r,d)
+    z.moisture=rain_get_f32(mut r,d)
+    z.power=rain_get_f32(mut r,d)
+    z.peak=rain_get_f32(mut r,d)
+    z.locked=rain_get_f32(mut r,d)
+    z.spin_m=rain_get_f32(mut r,d)
+    z.last=rain_xyz(mut r,d)
+    z.down=rain_get_u32(mut r,d)!=0
+    z.ink=rain_get_f32(mut r,d)
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+fn rain_save_car(mut b:std.bytes.Bytes,z:RainCar) {
+    rain_bit(mut b,z.present)
+    rain_put_f32(mut b,z.motor_scale)
+    rain_put_f32(mut b,z.axle)
+    rain_put_f32(mut b,z.gauge)
+    rain_put_f32(mut b,z.r)
+    rain_put_f32(mut b,z.tire)
+    rain_put_f32(mut b,z.mass)
+    rain_put_f32(mut b,z.inertia)
+    rain_put_f32(mut b,z.x)
+    rain_put_f32(mut b,z.z)
+    rain_put_f32(mut b,z.speed)
+    rain_put_f32(mut b,z.accel)
+    rain_put_f32(mut b,z.peak)
+    rain_put_f32(mut b,z.pitch)
+    rain_put_f32(mut b,z.pitch_rate)
+    rain_put_f32(mut b,z.rise)
+    rain_put_f32(mut b,z.bounce)
+    for v in z.wheels {rain_save_wheel(mut b,v)}
+    rain_put_f32(mut b,z.brake)
+    rain_put_f32(mut b,z.motor)
+    rain_put_f32(mut b,z.water)
+    rain_put_u32(mut b,z.drops)
+    rain_put_u32(mut b,z.smoke)
+    rain_put_f32(mut b,z.spin_work)
+}
+fn rain_read_car(mut r:RainRead,d:[u8])->RainCar fails {std.Malformed} {
+    let z=RainCar {}
+    z.present=rain_amount(mut r,d,1)?!=0
+    z.motor_scale=rain_get_f32(mut r,d)
+    z.axle=rain_get_f32(mut r,d)
+    z.gauge=rain_get_f32(mut r,d)
+    z.r=rain_get_f32(mut r,d)
+    z.tire=rain_get_f32(mut r,d)
+    z.mass=rain_get_f32(mut r,d)
+    z.inertia=rain_get_f32(mut r,d)
+    z.x=rain_get_f32(mut r,d)
+    z.z=rain_get_f32(mut r,d)
+    z.speed=rain_get_f32(mut r,d)
+    z.accel=rain_get_f32(mut r,d)
+    z.peak=rain_get_f32(mut r,d)
+    z.pitch=rain_get_f32(mut r,d)
+    z.pitch_rate=rain_get_f32(mut r,d)
+    z.rise=rain_get_f32(mut r,d)
+    z.bounce=rain_get_f32(mut r,d)
+    for a in mut z.wheels {a=rain_read_wheel(mut r,d)?}
+    z.brake=rain_get_f32(mut r,d)
+    z.motor=rain_get_f32(mut r,d)
+    z.water=rain_get_f32(mut r,d)
+    z.drops=rain_get_u32(mut r,d).to_u64()
+    z.smoke=rain_get_u32(mut r,d).to_u64()
+    z.spin_work=rain_get_f32(mut r,d)
+    if r.bad {fail std.Malformed {at:r.at}}
+    move z
+}
+
+fn rain_restore_weather(mut r:RainRead,d:[u8],mut road:RainSurface)->RainWeather fails {std.Malformed} {
+    let u=rain_read_weather(mut r,d)?
+    let c=u.car;let j=u.joint
+    rain_demand(c.r>0.0 && c.tire>0.0 && c.gauge>0.0 && c.axle>0.0 && c.mass>0.0 && c.inertia>0.0 && j.mass>0.0 && j.reach>0.0 && j.compliance>0.0,r.at)?
+    rain_demand(j.angle>=0.0 && j.angle<=j.stop && u.bed.grate.capacity>=0.0 && u.bed.grate.feed>=0.0,r.at)?
+    rain_demand(u.bed.layer.len()==road.field.len(),r.at)?
+    let seen=Vec.filled(road.field.len(),false)
+    for i in u.bed.active {
+        rain_demand(i<seen.len() && !seen[i],r.at)?
+        seen[i]=true
+    }
+    // Preserve update order, including cells first reached by a snowplough.
+    let active=u.bed.active.clone()
+    rain_index_bed(mut u.bed,mut road)?
+    for i in u.bed.active {rain_demand(seen[i],r.at)?}
+    u.bed.active=move active
+    for l in u.bed.layer {rain_demand(l.snow>=0.0 && l.compact>=0.0 && l.compact<=1.0 && l.material<=RAIN_RUBBER,r.at)?}
+    move u
+}

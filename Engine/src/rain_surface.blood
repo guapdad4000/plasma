@@ -1,0 +1,175 @@
+namespace plasma
+
+// Plasma • reactive ground. Right-handed, +Y up, metres and seconds.
+// One rectilinear high-resolution patch under a broad analytic surface.
+// All samples use world XZ. No frustum or camera state enters the solve.
+const RAIN_ROAD:u32=1
+const RAIN_CURB:u32=2
+const RAIN_WALK:u32=3
+const RAIN_PAINT:u32=4
+const RAIN_CLAY:u32=5
+const RAIN_SNOW:u32=6
+const RAIN_GLASS:u32=7
+const RAIN_STEEL:u32=8
+const RAIN_RUBBER:u32=9
+const RAIN_FPS:f32=60.0
+const RAIN_UP:V=V {y:1.0}
+
+struct RainPatch {
+    nx:u64=256,nz:u64=352,cell:f32=0.025,origin:V=V {x:-2.4,z:-2.6},
+    left:f32=-4.2,right:f32=2.30,kerb:f32=0.225,rise:f32=0.145,
+    line:f32=-1.14,basin:V=V {x:0.14,z:0.07},pool:f32=0.018,
+    material:u32=RAIN_ROAD,initial:f32=0.00025,precip:f32=0.000009
+}
+@derive(Copy)
+struct RainSoil {
+    base:f32=0.0,id:u32=RAIN_ROAD
+}
+@derive(Copy)
+struct RainTile {
+    // Settle and aperture lower the solid. Wave height is optical only.
+    water:f32=0.0,wave:f32=0.0,rate:f32=0.0,foam:f32=0.0,
+    stain:f32=0.0,wear:f32=0.0,settle:f32=0.0,gap:f32=0.0
+}
+struct RainSurface {
+    cfg:RainPatch=RainPatch {},soil:Vec<RainSoil> = [],field:Vec<RainTile> = [],
+    // Rebuilt scratch. Excluded from checkpoints.
+    change:Vec<f32> = []
+}
+@derive(Copy)
+struct RainSample {
+    solid:f32=0.0,normal:V=V {y:1.0},id:u32=RAIN_ROAD,wet:f32=0.0,water:f32=0.0,
+    friction:f32=0.0,drag:f32=0.0,bounce:f32=0.0,indent:f32=0.0,
+    wear:f32=0.0,stain:f32=0.0,gap:f32=0.0,inside:bool=false
+}
+fn rain_soil(c:RainPatch,x:f32,z:f32)->RainSoil {
+    let d=hi(x-c.right,c.left-x)
+    if d>=0.0 {return RainSoil {base:c.rise,id:if d<c.kerb {RAIN_CURB} else {RAIN_WALK}}}
+    let stripe=absf(absf(x-c.line)-0.112)<0.047
+    let r=sq((x-c.basin.x)*0.74)+sq((z-c.basin.z)*0.94)
+    let low=1.0-ease(0.22,1.48,r+0.072*(x*6.0+z*2.5).sin()+0.094*(z*5.3-x).cos())
+    let gutter=0.005*bell((d+0.106)*6.0)
+    RainSoil {base:-c.pool*low-gutter,id:if stripe && c.material==RAIN_ROAD {RAIN_PAINT} else {c.material}}
+}
+fn rain_point(c:RainPatch,i:u64)->V {
+    vec(c.origin.x+((i%c.nx).to_f32()+0.5)*c.cell,0.0,c.origin.z+((i/c.nx).to_f32()+0.5)*c.cell)
+}
+fn rain_ix(c:RainPatch,x:f32)->u64 {lo((c.nx-1).to_f32(),hi(0.0,(x-c.origin.x)/c.cell)).to_u64()}
+fn rain_iz(c:RainPatch,z:f32)->u64 {lo((c.nz-1).to_f32(),hi(0.0,(z-c.origin.z)/c.cell)).to_u64()}
+fn rain_index(c:RainPatch,p:V)->u64 {rain_iz(c,p.z)*c.nx+rain_ix(c,p.x)}
+fn rain_inside(c:RainPatch,p:V)->bool {
+    let q=sub(p,c.origin)
+    q.x>=0.0 && q.z>=0.0 && q.x<c.cell*c.nx.to_f32() && q.z<c.cell*c.nz.to_f32()
+}
+fn rain_surface(c:RainPatch)->RainSurface fails {std.Malformed} {
+    if c.nx<3 || c.nz<3 || c.nx>2048 || c.nz>2048 || c.nx*c.nz>1048576 ||
+       !c.cell.is_finite() || c.cell<0.005 || c.cell>2.0 || !valid_v(c.origin) ||
+       !c.right.is_finite() || !c.left.is_finite() || !c.kerb.is_finite() || !c.rise.is_finite() ||
+       !c.line.is_finite() || !c.pool.is_finite() || !c.initial.is_finite() || !c.precip.is_finite() ||
+       !valid_v(c.basin) || !(c.right>c.left) || !(c.kerb>0.0) || !(c.rise>=0.0) ||
+       c.material<RAIN_ROAD || c.material>RAIN_RUBBER ||
+       !(c.precip>=0.0) || !(c.initial>=0.0) || !(c.pool>=0.0) {fail std.Malformed {at:4001}}
+    let n=c.nx*c.nz
+    let s=RainSurface {cfg:c.clone(),soil:Vec.filled(n,RainSoil {}),field:Vec.filled(n,RainTile {}),change:Vec.filled(n,0.0f32)}
+    for i in 0u64..n {
+        let p=rain_point(c,i)
+        let g=rain_soil(c,p.x,p.z)
+        s.soil[i]=g
+        s.field[i].water=hi(0.0,-g.base)+c.initial
+    }
+    move s
+}
+fn rain_lower(t:RainTile)->f32 {t.settle+t.gap*0.024}
+fn rain_bed(s:RainSurface,i:u64)->f32 {s.soil[i].base-rain_lower(s.field[i])}
+fn rain_contact_law(mut q:RainSample,other:u32) {
+    let w=sat(q.water*310.0+q.stain*0.71)
+    q.wet=sat(q.water*770.0+0.91*q.stain)
+    let rubber=other==RAIN_RUBBER
+    let soft=q.id==RAIN_CLAY || q.id==RAIN_SNOW
+    let stone=q.id==RAIN_CURB || q.id==RAIN_WALK
+    let smooth=q.id==RAIN_PAINT || q.id==RAIN_GLASS || q.id==RAIN_STEEL
+    let dry=if rubber {0.91f32} else {0.53f32}
+    q.friction=dry*(if smooth {0.73f32} else if stone {1.16f32} else {1.0f32})*
+        (1.0-w*(if smooth {0.75f32} else {0.57f32}))
+    // Velocity loss is per second. Do not apply a dry per-tick brake to wet contact.
+    q.drag=mixf(0.86,0.16,w)+hi(0.0,q.water-0.003)*9.0
+    q.bounce=if rubber {0.04f32} else if stone {0.29f32} else {0.14f32-0.09*w}
+    if soft {
+        q.friction=if q.id==RAIN_CLAY {0.41f32} else {0.23f32}
+        q.bounce=0.0;q.drag=1.8+q.indent*20.0
+    }
+}
+fn rain_sample(s:RainSurface,p:V,other:u32)->RainSample {
+    let c=s.cfg
+    let q=RainSample {inside:rain_inside(c,p)}
+    if q.inside {
+        let i=rain_index(c,p);let t=s.field[i]
+        let x=i%c.nx;let y=i/c.nx
+        let w=if x>0 {i-1} else {i}
+        let e=if x+1<c.nx {i+1} else {i}
+        let a=if y>0 {i-c.nx} else {i}
+        let b=if y+1<c.nz {i+c.nx} else {i}
+        q.id=s.soil[i].id;q.solid=rain_bed(s,i)
+        // At an unseated curb the base course is exposed. Reconstruct it
+        // from the immutable soil and the saved settlement on every seek.
+        if q.id==RAIN_CURB && t.settle>0.0 && t.settle>=c.rise-0.0001 {q.id=c.material}
+        q.normal=unit(vec(rain_bed(s,w)-rain_bed(s,e),2.0*c.cell,rain_bed(s,a)-rain_bed(s,b)))
+        q.water=t.water;q.stain=t.stain;q.wear=t.wear;q.indent=rain_lower(t);q.gap=t.gap
+    } else {
+        let g=rain_soil(c,p.x,p.z)
+        q.solid=g.base;q.id=g.id;q.water=hi(0.0,-q.solid)+c.initial
+    }
+    rain_contact_law(mut q,other)
+    q
+}
+fn rain_slowdown(speed:f32,q:RainSample,normal_dv:f32,dt:f32)->f32 {
+    hi(0.0,speed-q.friction*hi(0.0,normal_dv))/(1.0+dt*q.drag)
+}
+fn rain_ripple(mut s:RainSurface,at:V,energy:f32) {
+    if !rain_inside(s.cfg,at) {return}
+    let i=rain_index(s.cfg,at)
+    s.field[i].rate=lo(1.24,hi(-1.24,s.field[i].rate-energy))
+}
+// One signed flux per shared edge. No four-neighbour outflow can exceed
+// a cell's water. Zero flux at the edge of the authored high-res patch.
+fn rain_flux(delta:f32,a:f32,b:f32)->f32 {hi(-0.24*b,lo(0.24*a,0.142*delta))}
+fn rain_runoff(mut s:RainSurface) {rain_flow_step(mut s,1.0)}
+// q is the fraction of one original 60 Hz interval. The conservative
+// face flux, depth-wave velocity and source terms all use simulation time.
+fn rain_flow_step(mut s:RainSurface,q:f32) {
+    let c=s.cfg
+    for v in mut s.change {v=0.0}
+    for z in 0u64..c.nz {
+        for x in 0u64..c.nx {
+            let j=z*c.nx+x
+            let h=s.field[j].water
+            let a=rain_bed(s,j)+h
+            if x+1<c.nx {
+                let k=j+1;let w=s.field[k].water
+                let v=q*rain_flux(a-(rain_bed(s,k)+w),h,w)
+                s.change[j]-=v;s.change[k]+=v
+            }
+            if z+1<c.nz {
+                let k=j+c.nx;let w=s.field[k].water
+                let v=q*rain_flux(a-(rain_bed(s,k)+w),h,w)
+                s.change[j]-=v;s.change[k]+=v
+            }
+            if x>0 && z>0 && x+1<c.nx && z+1<c.nz {
+                let d=s.field[j].wave
+                let lap=s.field[j-1].wave+s.field[j+1].wave+s.field[j-c.nx].wave+s.field[j+c.nx].wave-4.0*d
+                let fluid=sat(h*560.0)
+                // Differential height, independent of advected liquid volume.
+                // A train of impacts must not drive the optical mean to
+                // its clamp. Restore the zero level as ripples disperse.
+                s.field[j].rate=(s.field[j].rate+(lap*0.318-0.028*d)*q)*(1.0-q*(0.25-0.212*fluid))
+            } else {s.field[j].rate=0.0}
+        }
+    }
+    let rain=q*c.precip/RAIN_FPS
+    for i in 0u64..s.field.len() {
+        let t=s.field[i]
+        s.field[i].water=hi(0.0,t.water+s.change[i]+rain)
+        s.field[i].wave=hi(-1.0,lo(1.0,(t.wave+q*t.rate)*(1.0-0.004*q)))
+        s.field[i].foam=t.foam*(1.0-0.048*q)
+    }
+}

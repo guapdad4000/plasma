@@ -1,0 +1,161 @@
+namespace plasma
+
+// Page-aligned moving surface, owned by the take, independent of visibility.
+// Off-stage pages sleep. Only the active rectangle is stepped by rain_finish.
+// A caller sets a hard page budget. Refusing an oversized move keeps BOTH
+// its active rectangle and its dormant pages intact. Nothing is evicted.
+const RAIN_TOUR:u32=0x30524f54
+const RAIN_SIDE:u64=16
+const RAIN_PAGE_CELLS:u64=256
+@derive(Copy)
+struct RainPage {x:i32=0,z:i32=0}
+struct RainAtlas {
+    home:V=V {},at:RainPage=RainPage {},layout:u32=0,limit:u64=0,
+    pages:Vec<RainPage> = [],sleeping:Vec<RainTile> = []
+}
+struct RainTour {world:RainGround=RainGround {},atlas:RainAtlas=RainAtlas {}}
+
+fn rain_same_page(a:RainPage,b:RainPage)->bool {a.x==b.x && a.z==b.z}
+fn rain_page_in(c:RainPatch,a:RainPage,b:RainPage)->bool {
+    a.x>=b.x && a.z>=b.z && a.x<b.x+(c.nx/RAIN_SIDE).to_i32() && a.z<b.z+(c.nz/RAIN_SIDE).to_i32()
+}
+fn rain_valid_page(a:RainPage)->bool {a.x>= -16384 && a.x<=16384 && a.z>= -16384 && a.z<=16384}
+fn rain_page_corner(c:RainPatch,home:V,a:RainPage)->V {
+    let span=c.cell*RAIN_SIDE.to_f32()
+    vec(home.x+span*a.x.to_f32(),home.y,home.z+span*a.z.to_f32())
+}
+fn rain_tile_layout(c:RainPatch)->u32 {
+    let spec=c;spec.origin=V {}
+    let b=std.bytes.Bytes.with_capacity(80)
+    rain_put_cfg(mut b,spec)
+    rain_checksum(b.view_of())
+}
+fn rain_atlas(s:RainSurface,limit:u64)->RainAtlas fails {std.Malformed} {
+    let c=s.cfg
+    if c.nx%RAIN_SIDE!=0 || c.nz%RAIN_SIDE!=0 || limit>4096 || limit==0 {fail std.Malformed {at:4170}}
+    RainAtlas {home:c.origin,layout:rain_tile_layout(c),limit}
+}
+fn rain_page_at(a:RainAtlas,p:RainPage)->u64 {
+    for i in 0u64..a.pages.len() {if rain_same_page(a.pages[i],p) {return i}}
+    a.pages.len()
+}
+fn rain_page_base(c:RainPatch,p:RainPage,b:RainPage)->u64 {
+    ((p.z-b.z).to_u64()*c.nx+(p.x-b.x).to_u64())*RAIN_SIDE
+}
+fn rain_offset_tile(n:u64,k:u64)->u64 {k/RAIN_SIDE*n+k%RAIN_SIDE}
+fn rain_wake(mut a:RainAtlas,mut dst:RainSurface,slot:u64,index:u64) {
+    let last=a.pages.len()-1
+    for k in 0u64..RAIN_PAGE_CELLS {
+        dst.field[index+rain_offset_tile(dst.cfg.nx,k)]=a.sleeping[slot*RAIN_PAGE_CELLS+k]
+        if last!=slot {a.sleeping[slot*RAIN_PAGE_CELLS+k]=a.sleeping[last*RAIN_PAGE_CELLS+k]}
+    }
+    a.pages[slot]=a.pages[last]
+    a.pages.truncate(last);a.sleeping.truncate(last*RAIN_PAGE_CELLS)
+}
+// Address analytic samples from the original integer grid. Repeated movement
+// never changes a paint edge or the height of a basin by accumulating offsets.
+fn rain_chart_soil(mut s:RainSurface,home:V,at:RainPage,init:bool) {
+    let c=s.cfg
+    for j in 0u64..s.field.len() {
+        let x=at.x*16+(j%c.nx).to_i32()
+        let z=at.z*16+(j/c.nx).to_i32()
+        let q=rain_soil(c,home.x+(x.to_f32()+0.5)*c.cell,home.z+(z.to_f32()+0.5)*c.cell)
+        s.soil[j]=q
+        if init {s.field[j].water=hi(0.0,-q.base)+c.initial}
+    }
+}
+fn rain_slide(mut s:RainSurface,mut a:RainAtlas,target:RainPage) fails {std.Malformed} {
+    let c=s.cfg;let old=a.at
+    if !rain_valid_page(target) || !rain_valid_page(old) || rain_tile_layout(c)!=a.layout ||
+        length(sub(c.origin,rain_page_corner(c,a.home,old)))>0.000001 ||
+        a.pages.len()>a.limit || a.sleeping.len()!=a.pages.len()*RAIN_PAGE_CELLS {fail std.Malformed {at:4171}}
+    if rain_same_page(old,target) {return}
+    let nx=c.nx/RAIN_SIDE;let nz=c.nz/RAIN_SIDE
+    let need=0u64
+    for p in a.pages {if !rain_page_in(c,p,target) {need+=1}}
+    for z in 0u64..nz {
+        for x in 0u64..nx {
+            let p=RainPage {x:old.x+x.to_i32(),z:old.z+z.to_i32()}
+            if !rain_page_in(c,p,target) {need+=1}
+        }
+    }
+    if need>a.limit {fail std.Malformed {at:4172}}
+    let cfg=c;cfg.origin=rain_page_corner(c,a.home,target)
+    let next=rain_surface(cfg)?
+    rain_chart_soil(mut next,a.home,target,true)
+    // Wake first to release space before parking outgoing pages.
+    for z in 0u64..nz {
+        for x in 0u64..nx {
+            let p=RainPage {x:target.x+x.to_i32(),z:target.z+z.to_i32()}
+            let dst=rain_page_base(c,p,target)
+            if rain_page_in(c,p,old) {
+                let src=rain_page_base(c,p,old)
+                for k in 0u64..RAIN_PAGE_CELLS {
+                    let j=rain_offset_tile(c.nx,k)
+                    next.field[dst+j]=s.field[src+j]
+                }
+            } else {
+                let index=rain_page_at(a,p)
+                if index<a.pages.len() {rain_wake(mut a,mut next,index,dst)}
+            }
+        }
+    }
+    for z in 0u64..nz {
+        for x in 0u64..nx {
+            let p=RainPage {x:old.x+x.to_i32(),z:old.z+z.to_i32()}
+            if rain_page_in(c,p,target) {continue}
+            let start=rain_page_base(c,p,old)
+            a.pages.push(p)
+            for k in 0u64..RAIN_PAGE_CELLS {a.sleeping.push(s.field[start+rain_offset_tile(c.nx,k)])}
+        }
+    }
+    s=move next;a.at=target
+}
+fn rain_put_page(mut b:std.bytes.Bytes,p:RainPage) {
+    b.push_u32_le((p.x+32768).to_u32());b.push_u32_le((p.z+32768).to_u32())
+}
+fn rain_read_page(mut r:RainRead,d:[u8])->RainPage fails {std.Malformed} {
+    let x=rain_amount(mut r,d,65535)?;let z=rain_amount(mut r,d,65535)?
+    RainPage {x:x.to_i32()-32768,z:z.to_i32()-32768}
+}
+fn rain_pack_tour(w:RainGround,a:RainAtlas,key:u32)->std.bytes.Bytes {
+    let b=std.bytes.Bytes.with_capacity((w.road.field.len()+a.sleeping.len())*32+65536)
+    rain_header(mut b,RAIN_TOUR,key);rain_put_ground(mut b,w)
+    put_vector(mut b,a.home);rain_put_page(mut b,a.at);b.push_u32_le(a.layout)
+    rain_put_u32(mut b,a.limit);rain_put_u32(mut b,a.pages.len())
+    for p in a.pages {rain_put_page(mut b,p)}
+    for v in a.sleeping {
+        rain_put_f32(mut b,v.water);rain_put_f32(mut b,v.wave);rain_put_f32(mut b,v.rate);rain_put_f32(mut b,v.foam)
+        rain_put_f32(mut b,v.stain);rain_put_f32(mut b,v.wear);rain_put_f32(mut b,v.settle);rain_put_f32(mut b,v.gap)
+    }
+    rain_seal(mut b)
+    move b
+}
+fn rain_unpack_tour(d:[u8],key:u32)->RainTour fails {std.Malformed} {
+    let r=RainRead {};rain_open(mut r,d,RAIN_TOUR,key)?
+    let w=rain_get_ground(mut r,d)?
+    let home=rain_xyz(mut r,d);let at=rain_read_page(mut r,d)?
+    let code=rain_get_u32(mut r,d);let limit=rain_amount(mut r,d,4096)?;let count=rain_amount(mut r,d,limit)?
+    let a=rain_atlas(w.road,limit)?
+    let c=w.road.cfg
+    if code!=a.layout || !rain_valid_page(at) || length(sub(c.origin,rain_page_corner(c,home,at)))>0.000001 ||
+       r.at+count*(8+RAIN_PAGE_CELLS*32)+4!=d.len() {fail std.Malformed {at:4173}}
+    a.at=at;a.home=home
+    for k in 0u64..count {
+        let p=rain_read_page(mut r,d)?
+        if rain_page_in(c,p,at) || rain_page_at(a,p)<a.pages.len() ||
+           p.x< -16384 || p.z< -16384 || p.x>=16384+(c.nx/16).to_i32() ||
+           p.z>=16384+(c.nz/16).to_i32() {fail std.Malformed {at:4174}}
+        a.pages.push(p)
+    }
+    a.sleeping=Vec.filled(count*RAIN_PAGE_CELLS,RainTile {})
+    for v in mut a.sleeping {
+        v.water=rain_get_f32(mut r,d);v.wave=rain_get_f32(mut r,d);v.rate=rain_get_f32(mut r,d);v.foam=rain_get_f32(mut r,d)
+        v.stain=rain_get_f32(mut r,d);v.wear=rain_get_f32(mut r,d);v.settle=rain_get_f32(mut r,d);v.gap=rain_get_f32(mut r,d)
+        if r.bad || v.water<0.0 || v.gap<0.0 || v.gap>1.0 || v.wear<0.0 || v.wear>1.0 ||
+           v.stain<0.0 || v.stain>1.0 || v.settle<0.0 || absf(v.wave)>1.0 {fail std.Malformed {at:r.at}}
+    }
+    rain_close(r,d)?
+    rain_chart_soil(mut w.road,home,at,false)
+    RainTour {world:move w,atlas:move a}
+}

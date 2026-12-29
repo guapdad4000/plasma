@@ -1,0 +1,107 @@
+namespace plasma
+
+// Two separable catches, a torsion hinge and a pair of leather check straps.
+// SI units throughout. An impact excites a compliant shock pulse. A threshold
+// in newtons is tested against a reaction, never directly against an impulse.
+@derive(Copy)
+struct RainCatch {
+    force_max:f32=485.0,torque_max:f32=8.85,open:bool=false,when:u64=0,
+    load:f32=0.0,moment:f32=0.0,peak:f32=0.0,peak_m:f32=0.0,
+    angle:f32=0.0,rate:f32=0.0,lever:f32=0.016
+}
+@derive(Copy)
+struct RainWeb {
+    length:f32=0.502,stiffness:f32=5600.0,max_force:f32=540.0,broken:bool=false,
+    extension:f32=0.0,load:f32=0.0,peak:f32=0.0,when:u64=0
+}
+struct RainJoint {
+    catches:[RainCatch;2]=[RainCatch {},RainCatch {force_max:730.0,torque_max:11.5}],
+    straps:[RainWeb;2]=[RainWeb {};2],
+    hinge:V=V {x:0.020,y:-0.267},angle:f32=0.0,speed:f32=0.0,
+    mass:f32=1.37,reach:f32=0.538,stop:f32=2.02,compliance:f32=0.012,
+    spring:f32=7.55,damping:f32=0.424,free_angle:f32=1.98,
+    pulse:f32=0.0,twist:f32=0.0,peak:f32=0.0,peak_angle:f32=0.0,
+    impulse:f32=0.0,first:u64=0,both:u64=0,taut:u64=0
+}
+fn rain_local_hinge(j:RainJoint,local:V)->V {
+    add(j.hinge,basis_mul(euler(0.0,0.0,-j.angle),sub(local,j.hinge)))
+}
+fn rain_anchor(j:RainJoint,side:u64,top:bool)->V {
+    let z=if side==0 {-0.26f32} else {0.26f32}
+    if top {rain_local_hinge(j,vec(0.024,0.066,z))} else {vec(-0.038,0.066,z)}
+}
+fn rain_links(j:RainJoint)->u32 {
+    (if j.catches[0].open {0u32} else {1u32})+(if j.catches[1].open {0u32} else {1u32})
+}
+fn rain_shock(mut j:RainJoint,impulse:f32,eccentricity:f32) {
+    let force=hi(0.0,impulse)/j.compliance
+    j.pulse+=force
+    j.twist+=force*within4(eccentricity,-0.18,0.18)
+    j.impulse+=hi(0.0,impulse)
+}
+fn rain_excite(mut j:RainJoint,b:RainBox,e:RainEvent) {
+    if e.phase!=RAIN_BEGIN && e.phase!=RAIN_STAY {return}
+    if e.hit.body==4 || e.hit.body==3 {
+        let axis=rain_box_basis(b.r)
+        let transverse=absf(dot(e.hit.n,axis.x))
+        let arm=dot(sub(e.hit.p,b.at),axis.z)
+        if e.hit.body==4 {arm+=0.142*within4(e.hit.velocity.z*0.49,-1.0,1.0)}
+        rain_shock(mut j,e.hit.impulse*(0.021+0.91*transverse),arm)
+    }
+}
+fn rain_constrain(mut j:RainJoint,b:RainBox,sample:u64,dt:f32) {
+    let closed=rain_links(j)
+    let drive=j.spring*(j.free_angle-j.angle)
+    let hold=hi(0.0,drive)/j.reach
+    for i in 0u64..2 {
+        let a=j.catches[i]
+        let end=if i==0 {-1.0f32} else {1.0f32}
+        // The surviving latch takes the other half of the next impulse.
+        let share=if closed==2 {0.5*(j.pulse+end*j.twist/0.192)} else {j.pulse}
+        a.load=if a.open {0.0f32} else {hi(0.0,share)+hold/closed.to_f32()}
+        a.moment=if a.open {0.0f32} else {a.load*a.lever+absf(j.twist)*(if closed==2 {0.003f32} else {0.025f32})}
+        a.peak=hi(a.peak,a.load);a.peak_m=hi(a.peak_m,a.moment)
+        if !a.open && (a.load>=a.force_max || a.moment>=a.torque_max) {
+            a.open=true;a.when=sample
+            a.rate=lo(34.0,7.0+a.load*0.014)
+            if closed==2 {j.first=sample}
+        }
+        let target=if a.open {1.96f32} else {lo(0.085,0.077*a.load/a.force_max)}
+        a.rate+=(1240.0*(target-a.angle)-38.0*a.rate)*dt
+        a.angle=within4(a.angle+dt*a.rate,0.0,2.29)
+        j.catches[i]=a
+    }
+    j.peak=hi(j.peak,j.pulse)
+    let decay=(-dt/j.compliance).exp()
+    j.pulse*=decay;j.twist*=decay
+    if rain_links(j)>0 {j.angle=0.0;j.speed=0.0;return}
+    if closed>0 {j.both=sample}
+    let basis=rain_box_basis(b.r)
+    let direction=basis_mul(basis,vec(j.angle.cos(),-j.angle.sin(),0.0))
+    let inertia=j.mass*j.reach*j.reach/3.0
+    let torque=drive-j.damping*j.speed-j.mass*9.81*j.reach*0.5*direction.y
+    for i in 0u64..2 {
+        let strap=j.straps[i]
+        let hook=rain_anchor(j,i,true)
+        let delta=sub(hook,rain_anchor(j,i,false))
+        let amount=length(delta)
+        let jac=dot(unit(delta),vec(hook.y-j.hinge.y,j.hinge.x-hook.x,0.0))
+        strap.extension=hi(0.0,amount-strap.length)
+        let force=hi(0.0,strap.stiffness*strap.extension+19.0*jac*j.speed)
+        strap.load=if strap.extension>0.0 && !strap.broken {force} else {0.0f32}
+        strap.peak=hi(strap.peak,strap.load)
+        if strap.load>0.0 && strap.when==0 {
+            strap.when=sample
+            if j.taut==0 {j.taut=sample}
+        }
+        if strap.load>strap.max_force {strap.broken=true;strap.load=0.0}
+        torque-=strap.load*jac
+        j.straps[i]=strap
+    }
+    j.speed+=dt*torque/inertia
+    j.angle+=dt*j.speed
+    if j.angle>j.stop || j.angle<0.0 {
+        j.angle=within4(j.angle,0.0,j.stop);j.speed*=-0.085
+    }
+    j.peak_angle=hi(j.peak_angle,j.angle)
+}

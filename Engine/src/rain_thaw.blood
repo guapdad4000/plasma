@@ -1,0 +1,160 @@
+namespace plasma
+
+// Ice mass is stored as metres of water equivalent. Compaction changes
+// bulk volume only. Groundwater, rainfall, runoff and drain loss share SI units.
+@derive(Copy)
+struct RainLayer {
+    base:f32=0.0,material:u32=RAIN_ROAD,
+    snow:f32=0.0,compact:f32=0.0,clay:f32=0.0,plough:f32=0.0,
+    rubber:f32=0.0,tread:f32=0.0,heat:f32=0.0,cold:f32=0.0
+}
+@derive(Copy)
+struct RainGrate {
+    at:V=V {x:2.083,z:2.875},half:V=V {x:0.134,z:0.212},
+    capacity:f32=0.0029,feed:f32=0.00118,cover:f32=0.0,high:f32=0.0,
+    rate:f32=0.0,level:f32=0.0,first:u64=0,clear:bool=false
+}
+struct RainBed {
+    layer:Vec<RainLayer> = [],active:Vec<u64> = [],slots:Vec<u64> = [],
+    source:Vec<u64> = [],grate:RainGrate=RainGrate {},
+    snow_rate:f32=0.000025,thaw_rate:f32=0.00082,
+    initial:f64=0.0,added:f64=0.0,discharged:f64=0.0,melt:f64=0.0,
+    fresh:f64=0.0,soil_moved:f64=0.0,water_moved:f64=0.0,
+    snow_moved:f64=0.0,pressed:f32=0.0,seen:u64=0
+}
+fn rain_bulk(l:RainLayer)->f32 {l.snow*(4.32-2.89*l.compact)}
+fn rain_state_id(l:RainLayer)->u32 {
+    if l.snow>0.00044 {RAIN_SNOW} else if l.clay>0.26 {RAIN_CLAY} else {l.material}
+}
+fn rain_rebuild(mut s:RainSurface,i:u64,l:RainLayer) {
+    s.soil[i]=RainSoil {base:l.base+rain_bulk(l)-l.plough,id:rain_state_id(l)}
+}
+fn rain_glaze(s:RainSurface,l:RainLayer,p:V)->RainSample {
+    let q=rain_sample(s,p,RAIN_RUBBER)
+    let cold=sat(l.snow*540.0)
+    let mud=sat(l.clay*1.04)
+    let friction=mixf(q.friction,0.36-0.11*q.wet,mud)
+    q.friction=mixf(friction,0.31-0.13*l.compact,cold)
+    q
+}
+fn rain_inventory(w:RainGround,y:RainBed)->f64 {
+    let sum=0.0f64
+    for i in 0u64..y.layer.len() {
+        sum+=w.road.field[i].water.to_f64()+y.layer[i].snow.to_f64()
+    }
+    let c=w.road.cfg.cell.to_f64()
+    let carried=0.0f64
+    for k in w.bus.pairs {carried+=k.carried.to_f64()}
+    sum*c*c+carried
+}
+fn rain_balance(w:RainGround,y:RainBed)->f64 {
+    rain_inventory(w,y)+y.discharged-y.initial-y.added
+}
+fn rain_ice_bed(s:RainSurface,drain:RainGrate)->RainBed fails {std.Malformed} {
+    if !(drain.half.x>0.0) || !(drain.half.z>0.0) || !valid_v(drain.at) ||
+        !(drain.capacity>=0.0) || !(drain.feed>=0.0) {fail std.Malformed {at:4202}}
+    let y=RainBed {layer:Vec.filled(s.field.len(),RainLayer {}),grate:drain}
+    for i in 0u64..s.field.len() {
+        let b=s.soil[i]
+        y.layer[i]=RainLayer {base:b.base,material:b.id}
+    }
+    move y
+}
+fn rain_index_bed(mut y:RainBed,mut s:RainSurface) fails {std.Malformed} {
+    let c=s.cfg;let g=y.grate
+    if y.layer.len()!=s.field.len() {fail std.Malformed {at:4203}}
+    y.active.clear();y.slots.clear();y.source.clear()
+    for i in 0u64..y.layer.len() {
+        let l=y.layer[i]
+        let p=rain_point(c,i);let d=sub(p,g.at)
+        if l.cold>0.0 || l.heat>0.0 || l.snow>0.0 || l.clay>0.0 {y.active.push(i)}
+        if absf(d.x)<g.half.x && absf(d.z)<g.half.z {y.slots.push(i)}
+        if absf(d.x)<g.half.x*0.79 && absf(d.z-g.half.z*1.48)<g.half.z*0.44 {y.source.push(i)}
+        rain_rebuild(mut s,i,l)
+    }
+    // An inlet may belong to a sleeping page. Do not inject feed outside its opening.
+    if y.slots.len()==0 {y.source.clear()}
+}
+fn rain_press(mut y:RainBed,mut s:RainSurface,i:u64,strength:f32,side:f32,moving:bool) {
+    if strength<=0.0 {return}
+    let c=s.cfg
+    let l=y.layer[i]
+    let a=sat(strength)
+    let area=c.cell*c.cell
+    if l.snow>0.00001 {
+        l.compact=hi(l.compact,a)
+        y.pressed=hi(y.pressed,l.compact)
+    }
+    if l.clay>0.005 {
+        let cut=hi(0.0,0.026*a*l.clay-l.plough)
+        l.plough+=cut
+        y.soil_moved+=(area*cut).to_f64()
+    }
+    if moving && absf(side)>0.0 {
+        let p=rain_point(c,i)
+        let dest=rain_index(c,add(p,vec(side,0.0,0.0)))
+        if dest!=i {
+            let amount=lo(0.84,a)*s.field[i].water
+            s.field[i].water-=amount
+            s.field[dest].water+=amount
+            s.field[dest].rate=hi(s.field[dest].rate,sat(amount*170.0)*0.78)
+            s.field[dest].foam=hi(s.field[dest].foam,sat(amount*590.0))
+            y.water_moved+=(amount*area).to_f64()
+            let moved=0.274*a*l.snow
+            if moved>0.0 {
+                let target=y.layer[dest]
+                if target.snow==0.0 && target.cold==0.0 && target.heat==0.0 && target.clay==0.0 {
+                    // Retain a stable update set, also across a checkpoint.
+                    target.cold=0.000001
+                    y.active.push(dest)
+                }
+                target.compact*=target.snow/(target.snow+moved)
+                target.snow+=moved
+                l.snow-=moved
+                y.snow_moved+=(moved*area).to_f64()
+                y.layer[dest]=target
+                rain_rebuild(mut s,dest,target)
+            }
+        }
+    }
+    y.layer[i]=l
+    rain_rebuild(mut s,i,l)
+}
+// Rainline stamped settlement for static clay and snow. A live layer
+// converts that imprint to density or a rut, then relinquishes the offset.
+fn rain_imprint(mut y:RainBed,mut s:RainSurface,p:V) {
+    let c=s.cfg
+    for v in rain_iz(c,p.z-0.23)..(rain_iz(c,p.z+0.23)+1) {
+        for u in rain_ix(c,p.x-0.23)..(rain_ix(c,p.x+0.23)+1) {
+            let i=v*c.nx+u
+            let id=s.soil[i].id
+            if (id==RAIN_CLAY || id==RAIN_SNOW) && s.field[i].settle>0.0 {
+                let strength=s.field[i].settle*(if id==RAIN_SNOW {17.1f32} else {34.5f32})
+                s.field[i].settle=0.0
+                rain_press(mut y,mut s,i,strength,0.0,false)
+            }
+        }
+    }
+}
+fn rain_snow_step(mut y:RainBed,mut s:RainSurface,dt:f32,thermal:f32) {
+    let area=s.cfg.cell.to_f64()*s.cfg.cell.to_f64()
+    let melt=0.0f64;let fill=0.0f64
+    for i in y.active {
+        let l=y.layer[i]
+        let incoming=l.cold*y.snow_rate*dt
+        let starting=l.snow
+        l.snow+=incoming
+        if l.snow>0.0 && incoming>0.0 {
+            l.compact*=starting/l.snow
+            l.tread*=starting/l.snow
+        }
+        let thaw=lo(l.snow,l.heat*y.thaw_rate*thermal*dt)
+        l.snow-=thaw
+        if l.snow<=0.0000001 {l.compact=0.0}
+        s.field[i].water+=thaw
+        melt+=thaw.to_f64();fill+=incoming.to_f64()
+        y.layer[i]=l
+        rain_rebuild(mut s,i,l)
+    }
+    y.added+=fill*area;y.fresh+=fill*area;y.melt+=melt*area
+}

@@ -1,0 +1,159 @@
+namespace plasma
+
+// Material-specific breakable constraints for static pre-cut props.
+// Missing endpoint means a weld to the slab. Live links partition the
+// remaining pieces. A released island moves as a single rigid component.
+const RAIN_WORLD:u32=4294967295
+struct RainBlock {
+    origin:V=V {},half:V=V {},mat:u32=RAIN_CURB,
+    group:u32=RAIN_WORLD,stage:u32=0,at:V=V {},v:V=V {},angle:V=V {},spin:V=V {},born:u64=0
+}
+@derive(Copy)
+struct RainWeld {
+    a:u32=0,b:u32=RAIN_WORLD,p:V=V {},capacity:f32=0.0,fatigue:f32=0.0,opened:bool=false
+}
+@derive(Copy)
+struct RainSeam {a:V=V {},b:V=V {},width:f32=0.0,power:f32=0.0,born:u64=0}
+struct RainLattice {
+    blocks:Vec<RainBlock> = [],welds:Vec<RainWeld> = [],seams:Vec<RainSeam> = [],
+    opened:u32=0,islands:u32=0
+}
+fn rain_toughness(mat:u32)->f32 {
+    if mat==RAIN_GLASS {0.71f32} else if mat==RAIN_STEEL {45.0f32} else if mat==RAIN_ROAD {4.6f32} else {2.23f32}
+}
+fn rain_link(mut g:RainLattice,a:u32,b:u32,k:f32) {
+    let cell=g.blocks[a.to_u64()]
+    let p=if b==RAIN_WORLD {cell.origin} else {mix(cell.origin,g.blocks[b.to_u64()].origin,0.5)}
+    g.welds.push(RainWeld {a,b,p,capacity:rain_toughness(cell.mat)*k})
+}
+fn rain_courses(mut g:RainLattice,base:V,size:V,cols:u64,rows:u64,mat:u32,seed:u32) fails {std.Malformed} {
+    if cols==0 || rows==0 || cols>256 || rows>48 || g.blocks.len()+cols*rows>4096 ||
+        !valid_v(base) || !valid_v(size) || size.x<=0.0 || size.y<=0.0 || size.z<=0.0 {fail std.Malformed {at:4020}}
+    let rand=Stream {state:seed}
+    let half=scale(size,0.5)
+    for k in 0u64..rows {
+        for j in 0u64..cols {
+            let at=add(add(base,half),vec(0.0,k.to_f32()*size.y,j.to_f32()*size.z))
+            let id=g.blocks.len().to_u32()
+            g.blocks.push(RainBlock {origin:at,at,half,mat})
+            if k==0 {rain_link(mut g,id,RAIN_WORLD,rand.between(0.91,1.19))}
+            if j>0 {rain_link(mut g,id,id-1,rand.between(0.62,1.34))}
+            if k>0 {rain_link(mut g,id,id-cols.to_u32(),rand.between(0.84,1.37))}
+        }
+    }
+}
+fn rain_root(parent:[u32],id:u32)->u32 {
+    let p=id
+    while p!=RAIN_WORLD && parent[p.to_u64()]!=p {p=parent[p.to_u64()]}
+    p
+}
+fn rain_unseat(mut s:RainSurface,b:RainBlock) {
+    if b.mat!=RAIN_CURB {return}
+    let c=s.cfg
+    let a=sub(b.origin,b.half);let d=add(b.origin,b.half)
+    for z in rain_iz(c,a.z)..(rain_iz(c,d.z)+1) {
+        for x in rain_ix(c,a.x)..(rain_ix(c,d.x)+1) {
+            let i=z*c.nx+x;let p=rain_point(c,i)
+            if p.x>=a.x && p.x<d.x && p.z>=a.z && p.z<d.z && s.soil[i].id==RAIN_CURB {
+                s.field[i].settle=hi(s.field[i].settle,d.y)
+                s.field[i].wear=1.0
+            }
+        }
+    }
+}
+fn rain_detach(mut g:RainLattice,mut s:RainSurface,mut bus:RainContacts,e:RainEvent) {
+    let n=g.blocks.len()
+    let parent=Vec.filled(n,0u32)
+    for i in 0u64..n {parent[i]=i.to_u32()}
+    for w in g.welds {
+        if w.opened {continue}
+        let a=rain_root(parent.view_of(),w.a);let b=rain_root(parent.view_of(),w.b)
+        if a==b {continue}
+        if a==RAIN_WORLD || (b!=RAIN_WORLD && a<b) {parent[b.to_u64()]=a}
+        else {parent[a.to_u64()]=b}
+    }
+    for i in 0u64..n {
+        let b=g.blocks[i]
+        if b.stage!=0 {continue}
+        let id=rain_root(parent.view_of(),i.to_u32())
+        if id==RAIN_WORLD {continue}
+        b.group=id;b.stage=1;b.born=e.tick
+        if id==i.to_u32() {
+            let rng=Stream {state:hash32(id+7369+e.serial)}
+            let dir=unit(sub(b.at,e.hit.p))
+            let speed=lo(3.6,e.hit.impulse*0.13)
+            // Eject into the struck material. A curb hit sends the loose
+            // course away from the briefcase, carrying some incoming shear.
+            let axis=if absf(e.hit.n.y)<0.92 {unit(vec(-e.hit.n.x,0.0,-e.hit.n.z))}
+                     else if absf(dir.x)+absf(dir.z)>0.001 {unit(vec(dir.x,0.0,dir.z))}
+                     else {V {x:1.0}}
+            let out=rng.between(0.42,0.91)
+            let up=rng.between(0.84,1.23)
+            let spread=0.5*dir.z+rng.between(-0.29,0.29)
+            b.v=add(scale(axis,out*speed),vec(0.0,up*speed,spread*speed+0.29*e.hit.velocity.z))
+            b.spin=scale(sub(rng.rnd(),splat(0.5)),19.0)
+            g.islands+=1
+        } else {
+            b.v=g.blocks[id.to_u64()].v;b.spin=g.blocks[id.to_u64()].spin
+        }
+        rain_unseat(mut s,b)
+        let release=e.clone();release.phase=RAIN_DETACH;release.hit.substrate=b.mat;release.hit.material=b.mat
+        release.hit.p=b.at;release.hit.velocity=b.v;release.hit.body=100+i.to_u32()
+        release.hit.impulse=length(b.v)*b.half.x*b.half.y*b.half.z*8.0*2120.0
+        g.blocks[i]=b
+        bus.events.push(release)
+    }
+}
+fn rain_load(mut g:RainLattice,mut s:RainSurface,mut bus:RainContacts,e:RainEvent)->u64 {
+    if e.phase!=RAIN_BEGIN && e.phase!=RAIN_STAY {return 0}
+    let count=0u64
+    for i in 0u64..g.welds.len() {
+        let w=g.welds[i]
+        if w.opened || g.blocks[w.a.to_u64()].stage>0 {continue}
+        let arm=length(sub(w.p,e.hit.p))
+        let load=e.hit.impulse*bell(arm/0.32)/(1.0+2.3*arm)
+        let ratio=load/w.capacity
+        if ratio<0.08 {continue}
+        w.fatigue+=ratio*ratio*(if e.phase==RAIN_BEGIN {1.0f32} else {0.018f32})
+        if w.fatigue>=1.0 {
+            w.opened=true;count+=1;g.opened+=1
+        }
+        g.welds[i]=w
+    }
+    if count>0 {rain_detach(mut g,mut s,mut bus,e)}
+    count
+}
+// An overstressed asphalt bed exposes a jagged, branching path. This is
+// a brittle material model, not a hidden texture or camera-facing decal.
+fn rain_fissure(mut g:RainLattice,mut s:RainSurface,e:RainEvent) {
+    if e.phase!=RAIN_BEGIN || e.hit.impulse<130.0 || (e.hit.substrate!=RAIN_ROAD && e.hit.substrate!=RAIN_PAINT) {return}
+    let rng=Stream {state:hash32(4321+e.serial)}
+    let pressure=sat((e.hit.impulse-100.0)/370.0)
+    for spoke in 0u64..13 {
+        let a=spoke.to_f32()*0.48332+rng.between(-0.14,0.14)
+        let start=e.hit.p
+        let reach=(0.47+pressure*0.94)*rng.between(0.57,1.36)
+        let at=start
+        let fork=at
+        for j in 0u64..16 {
+            let k=1.0-j.to_f32()/16.5
+            let b=a+rng.between(-0.69,0.69)
+            let d=rng.between(0.034,0.098)*reach
+            let p=add(at,vec(b.cos()*d,0.0,b.sin()*d))
+            let w=0.0035+k*k*pressure*rng.between(0.009,0.024)
+            let power=(0.36+0.64*k)*pressure
+            g.seams.push(RainSeam {a:at,b:p,width:w,power,born:e.tick})
+            rain_score(mut s,at,p,w,power)
+            if j==5 {fork=p}
+            at=p
+        }
+        let branch=a+(if spoke%2==0 {0.86f32} else {-0.76f32})
+        for j in 0u64..8 {
+            let b=branch+rng.between(-0.52,0.52)
+            let p=add(fork,vec(b.cos()*0.062,0.0,b.sin()*0.062))
+            let w=0.008-0.00069*j.to_f32()
+            g.seams.push(RainSeam {a:fork,b:p,width:w,power:0.52*pressure,born:e.tick})
+            rain_score(mut s,fork,p,w,0.52*pressure);fork=p
+        }
+    }
+}

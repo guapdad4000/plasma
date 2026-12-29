@@ -1,0 +1,116 @@
+namespace plasma
+
+// The particle ceiling affects cosmetics only. Contact and foley continue
+// independently. A droplet returning to water excites the height wave.
+const RAIN_SPRAY:u32=1
+const RAIN_SPARK:u32=2
+const RAIN_STONE:u32=3
+const RAIN_DUST:u32=4
+const RAIN_SPLASH:u32=5
+@derive(Copy)
+struct RainFleck {
+    at:V=V {},v:V=V {},age:f32=0.0,life:f32=0.0,size:f32=0.0,hue:f32=0.0,
+    id:u32=0,bounces:u32=0
+}
+struct RainSpray {
+    live:Vec<RainFleck> = [],ceiling:u64=11500,dropped:u64=0,rain:u64=0,emitted:[u64;6]=[0;6]
+}
+fn rain_spray(mut fx:RainSpray,p:RainFleck) {
+    if fx.live.len()>=fx.ceiling {fx.dropped+=1;return}
+    fx.live.push(p);fx.emitted[p.id.to_u64()]+=1
+}
+fn rain_impact_drop(c:RainPatch,frame:u32,drop:u32)->V {
+    let seed=hash32(frame.wrapping_mul(1024)+drop+85162)
+    vec(c.origin.x+u01(seed)*c.nx.to_f32()*c.cell,0.0,c.origin.z+u01(hash32(seed))*c.nz.to_f32()*c.cell)
+}
+fn rain_drops(mut fx:RainSpray,mut s:RainSurface,mut rng:Stream,count:u64,tick:u64) {
+    let c=s.cfg
+    for j in 0u64..count {
+        let p=rain_impact_drop(c,tick.to_u32(),j.to_u32());let i=rain_index(c,p)
+        p.y=rain_bed(s,i)+s.field[i].water
+        let energy=rng.between(0.016,0.11)
+        rain_ripple(mut s,p,energy)
+        fx.rain+=1
+        if j%3==0 {
+            rain_spray(mut fx,RainFleck {at:p,v:vec(rng.between(-0.25,0.25),rng.between(0.31,0.79),0.06),
+                life:0.16,size:rng.between(0.002,0.006),hue:rng.next(),id:RAIN_SPLASH})
+        }
+    }
+}
+fn rain_emit(mut fx:RainSpray,e:RainEvent,mut rng:Stream) {
+    let h=e.hit;let fresh=e.phase==RAIN_BEGIN
+    let rock=e.phase==RAIN_DETACH || (fresh && h.body==4 && h.substrate==RAIN_CURB)
+    let skid=h.material==RAIN_STEEL && (fresh || (e.phase==RAIN_STAY && e.travel>0.001 && e.slip>0.54))
+    if !fresh && !rock && !skid {return}
+    if fresh && h.body>=100 && h.impulse<1.2 {return}
+    let load=sat(h.impulse/372.0)
+    let wet=sat(h.depth*190.0)
+    let splash=if fresh {wet*(90.0+1920.0*load)} else {wet*e.travel*380.0}
+    let ignite=if skid {lo(77.0,4.0*e.slip+0.96*h.impulse)} else {0.0f32}
+    let gravel=if rock {46.0f32} else if fresh && h.impulse>=130.0 {104.0*load} else {0.0f32}
+    let dust=if rock {58.0f32} else {26.0*load}
+    for kind in 0u64..4 {
+        let n=[splash,ignite,gravel,dust][kind].to_u64()
+        for j in 0u64..n {
+            let a=rng.between(0.0,6.28318)
+            let dir=vec(a.cos(),0.0,a.sin())
+            let p=h.p;let v=dir;let life=1.0f32;let size=0.006f32
+            let spread=rng.next()
+            if kind==0 {
+                let jet=0.63+load*2.52
+                p=add(p,vec(dir.x*0.065,hi(0.011,h.depth),dir.z*0.132))
+                let high=0.38+0.49*sq((a*4.0).cos())+0.15*(a*17.0).sin()
+                v=scale(dir,jet*(0.48+rng.next()*1.32))
+                v.y=jet*(0.2+1.10*spread)*high
+                if skid {v=add(v,scale(h.velocity,0.39));v.y=hi(v.y,0.38)}
+                size=rng.between(0.0018,0.009)*(0.74+0.53*spread)
+                life=0.89
+            } else if kind==1 {
+                let rear=unit(vec(-h.velocity.x,0.0,-h.velocity.z))
+                let lateral=unit(cross(RAIN_UP,rear))
+                let sign=if j%2==0 {1.0f32} else {-1.0f32}
+                p=add(p,add(scale(lateral,sign*0.061),scale(rear,0.045)))
+                p.y+=0.01
+                v=add(scale(rear,rng.between(0.86,4.01)),scale(lateral,sign*rng.between(0.18,2.35)))
+                v.y=0.52+spread*spread*2.72
+                size=rng.between(0.0011,0.0041);life=rng.between(0.08,0.43)
+            } else if kind==2 {
+                p=add(p,scale(dir,rng.between(0.07,0.31)));p.y+=0.016
+                v=scale(dir,rng.between(0.51,3.16))
+                v.y=rng.between(0.54,3.54)
+                if rock {v.x=-absf(v.x)*0.84}
+                size=0.003+0.038*spread*spread*spread
+                life=12.0
+            } else {
+                v=scale(dir,rng.between(0.26,1.65));v.y=rng.between(0.19,1.46)
+                p.y+=0.056;size=rng.between(0.033,0.173);life=rng.between(0.28,0.91)
+            }
+            rain_spray(mut fx,RainFleck {at:p,v,life,size,hue:rng.next(),id:kind.to_u32()+1})
+        }
+    }
+}
+fn rain_fall(mut fx:RainSpray,mut s:RainSurface,dt:f32) {
+    let kept=0u64
+    for j in 0u64..fx.live.len() {
+        let p=fx.live[j]
+        p.age+=dt
+        if p.age>p.life {continue}
+        if p.id==RAIN_DUST {p.v=scale(p.v,1.0-2.22*dt);p.v.x+=1.14*dt}
+        else if p.bounces<5 {p.v.y-=dt*9.81}
+        p.at=add(p.at,scale(p.v,dt))
+        if p.id!=RAIN_DUST && p.bounces<5 && p.v.y<0.0 {
+            let i=rain_index(s.cfg,p.at)
+            let rock=p.id==RAIN_STONE
+            let y=if rain_inside(s.cfg,p.at) {rain_bed(s,i)+(if rock {p.size*0.36} else {s.field[i].water})}
+                else {rain_soil(s.cfg,p.at.x,p.at.z).base+p.size*0.36}
+            if p.at.y<y {
+                if p.id==RAIN_SPRAY {rain_ripple(mut s,p.at,p.size*11.0)}
+                if !rock && (p.id!=RAIN_SPARK || p.bounces>=1) {continue}
+                p.at.y=y;p.v=scale(p.v,0.55);p.v.y*=-0.61;p.bounces+=1
+                if p.bounces>=5 {p.v=V {}}
+            }
+        }
+        fx.live[kept]=p;kept+=1
+    }
+    while fx.live.len()>kept {let _=fx.live.pop() ?? RainFleck {}}
+}

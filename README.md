@@ -1,20 +1,37 @@
 <p align="center"><img src="docs/media/plasma-logo.gif" width="420" alt="Plasma 1.0"></p>
 
-# Plasma 1.0 — Full 3D Studio + MCP in 4.8 MB of Pure Blood
+# Plasma 1.0 — 3D Studio and MCP in Pure Blood
 
-![Plasma 1.0 — Full 3D Studio + MCP in 4.8 MB of Pure Blood](docs/media/hero-banner.png)
+![Original Plasma 1.0 release banner](docs/media/hero-banner.png)
 
-**A complete 3D studio, real-time 60 fps viewport, 120 Hz AVX2 XPBD cloth physics engine, trainable Instant-NGP neural volumetric cloud shader, and zero-dependency MCP server — written 100% in pure [Blood](https://github.com/anomalyco/blood) (`71,932 LOC` across `232` `.blood` files, `210/210` core tests passing, `0` lint findings), with zero C++, zero GLSL shaders, and zero external graphics or ML libraries.**
+**Plasma is a 3D studio and renderer written in [Blood](https://github.com/anomalyco/blood).** It includes a real-time viewport, XPBD cloth, trainable volumetric clouds, the Rainline street simulation and a standalone MCP server.
 
 [Why Plasma?](#why-plasma-10) · [Live Demos](#live-showcase) · [vs. Bob, Sculta & Blender](#full-3d-suite-vs-script-only-tools) · [AI Agents & MCP](#ai-agents--mcp-server) · [Benchmarks](BENCHMARKS.md) · [Agent Spec](AGENT_SPEC.md) · [Credits & Licensing](CREDITS.md)
 
 ---
 
+## Rainline
+
+A case strikes a curb. Two catches open 4.17 milliseconds apart. Ice slides across a drain and the street starts holding water. **Eleven reusable systems** connect that sequence in pure Blood, from tire grip and shoe prints to the air moving the actor’s coat. The solver runs at 240 Hz, with one to four physical steps per 60 Hz picture.
+
+[![Crossing, a native Plasma render of a performer, a braking coupe and a case at the curb](Images/rainline-crossing.png)](docs/Rainline.md)
+
+```sh
+./scripts/build
+./Engine/bin/plasma rainline check
+./Engine/bin/plasma rainline Examples/Rainline.rain still 113 crossing.png --actor Examples/Crossing.p4 0
+./Engine/bin/plasma rainline Examples/Rainline.rain map 179 street.png
+```
+
+[Connect your scene](docs/Rainline.md) · [Edit the example](Examples/Rainline.rain) · [Inspect the surface](Images/rainline-inspector.png)
+
+Rainline is opt-in. Existing projects keep their own physics and timing. Its headless street camera produces stills and raw RGB24 sequences. The simulation frequency describes physics time, independent of playback speed or rendering throughput.
+
 ## Why Plasma 1.0?
 
 Huge LLMs have been burning tokens trying to drive bloated Blender setups. Newer lightweight agent-3D tools like **Bob** (`Bndrwe/bob`) and **Sculta** (formerly Forma) let an agent sculpt basic geometry, and then you still have to pull the export into another renderer or studio to animate, dress, light, or finish it — **they aren't a full suite, and despite their tiny binary sizes, they aren't even faster.**
 
-**Plasma 1.0** puts the **entire 3D studio** into a single **4.8 MB** memory-safe Pure Blood binary — procedural character tailoring, 59-joint FK/IK/DQS rigging, 120 Hz AVX2 XPBD cloth physics, trainable Instant-NGP neural volumetric clouds, HDR CPU BVH path tracing, 60 fps band rasterization, optical post-FX, and a native X11 studio GUI — now exposed through a zero-dependency **MCP server** ([`mcp/plasma-mcp.mjs`](mcp/plasma-mcp.mjs)) and a ~1k-token [`AGENT_SPEC.md`](AGENT_SPEC.md).
+**Plasma 1.0** puts the **entire 3D studio** into a single memory-safe Pure Blood binary — procedural character tailoring, 59-joint FK/IK/DQS rigging, 120 Hz AVX2 XPBD cloth physics, trainable Instant-NGP neural volumetric clouds, HDR CPU BVH path tracing, 60 fps band rasterization, optical post-FX, and a native X11 studio GUI — now exposed through a zero-dependency **MCP server** ([`mcp/plasma-mcp.mjs`](mcp/plasma-mcp.mjs)) and a ~1k-token [`AGENT_SPEC.md`](AGENT_SPEC.md).
 
 Connect an AI agent to the Plasma MCP and get back **fully rendered, rigged, animated 3D on regular consumer hardware** — with faster render times and a fraction of the RAM.
 

@@ -1,0 +1,242 @@
+namespace plasma
+
+// One Rainline per simulated world. A renderer, reflection or inspector only
+// reads that world. Scene, actor and camera ownership stays with the caller.
+@derive(Copy)
+struct RainZone {
+    at:V=V {},half:V=V {},snow:f32=0.0,cold:f32=0.0,clay:f32=0.0,heat:f32=0.0,edge:f32=0.0
+}
+@derive(Copy)
+struct RainDrive {first:u64=0,end:u64=0,pedal:RainPedal=RainPedal {}}
+@derive(Copy)
+struct RainFoot {
+    p:V=V {},yaw:f32=0.0,mass:f32=55.0,down:bool=false,plant:bool=false,supported:bool=false
+}
+@derive(Copy)
+struct RainPlant {
+    first:u64=0,end:u64=0,side:u64=0,foot:RainFoot=RainFoot {},to:V=V {}
+}
+struct RainPlan {
+    frames:u64=120,seed:u32=861,pages:u64=128,drops:u64=0,
+    patch:RainPatch=RainPatch {nx:80,nz:112,cell:0.05,origin:V {x:-2.4,z:-2.8},
+        left:-3.0,right:1.2,line:-0.94,pool:0.0,initial:0.001,precip:0.0},
+    inlet:RainGrate=RainGrate {at:V {},capacity:0.0,feed:0.0},
+    stride:bool=false,grip:u32=0,throw:V=V {},
+    wind:V=V {},jets:[RainSource;2]=[RainSource {};2],heat:f32=1.0,
+    snow_rate:f32=0.000025,thaw_rate:f32=0.00082,
+    car:RainCar=RainCar {present:false},box:RainBox=RainBox {},
+    joint:RainJoint=RainJoint {},release:u64=0,curb:u64=0,
+    ice:[RainShingle;2]=[RainShingle {p:V {y:1000.0}};2],
+    zones:Vec<RainZone> = [],cuts:Vec<RainWindow> = [],
+    pedals:Vec<RainDrive> = [],steps:Vec<RainPlant> = [],moves:Vec<RainMove> = []
+}
+struct Rainline {
+    ground:RainGround=RainGround {},weather:RainWeather=RainWeather {},
+    atlas:RainAtlas=RainAtlas {},parked:Vec<RainLayer> = [],fabric:RainFabric=RainFabric {}
+}
+// Inputs are evaluated at the physical sample, in metres with Y up.
+// A host may replace any one channel after evaluating the authored cues.
+struct RainInput {
+    feet:[RainFoot;2]=[RainFoot {};2],pedal:RainPedal=RainPedal {},probe:V=V {},
+    attached:bool=false,hand:V=V {},offset:V=V {},rotation:V=V {},release:bool=false,kick:V=V {}
+}
+fn rain_zone_seed(mut l:RainLayer,p:V,zones:[RainZone]) {
+    for a in zones {
+        if absf(p.x-a.at.x)<=a.half.x && absf(p.z-a.at.z)<=a.half.z {
+            // Optional drift with rough, feathered edges. Sample in world
+            // coordinates so a page boundary cannot introduce a new seam.
+            let mask=1.0f32
+            if a.edge>0.0 {
+                let q=sub(p,a.at)
+                let x=q.x/a.half.x;let z=q.z/a.half.z
+                let d=1.0-(x*x+z*z).sqrt()
+                let detail=noise(scale(p,6.2))*0.26+noise(scale(p,28.7))*0.21
+                mask=ease(0.0,a.edge,d+a.edge*detail)
+            }
+            l.snow=mixf(l.snow,a.snow,mask);l.cold=mixf(l.cold,a.cold,mask)
+            l.heat=mixf(l.heat,a.heat,mask);l.clay=mixf(l.clay,a.clay,mask)
+        }
+    }
+}
+fn rain_validate(p:RainPlan) fails {std.Malformed} {
+    let c=p.patch
+    rain_demand(p.frames>0 && p.frames<=36000 && p.drops<=20000 && p.pages>0 && p.pages<=2048,4301)?
+    rain_demand(c.nx>=16 && c.nz>=16 && c.nx<=1024 && c.nz<=1024 &&
+        c.nx%RAIN_SIDE==0 && c.nz%RAIN_SIDE==0 && c.nx*c.nz<=262144,4302)?
+    rain_demand(c.right>c.left && c.cell>=0.005 && c.cell<=2.0 && c.rise>=0.0 &&
+        c.initial>=0.0 && c.pool>=0.0 && c.precip>=0.0 && p.moves.len()<=4096,4315)?
+    rain_demand(p.curb<=256 && p.heat>=0.0 && p.heat<=100.0 &&
+        (p.curb==0 || c.rise>0.0) && (p.release==0 || p.release<p.frames),4303)?
+    rain_demand(valid_v(p.wind) && p.snow_rate>=0.0 && p.snow_rate<=0.05 &&
+        p.thaw_rate>=0.0 && p.thaw_rate<=0.05 && p.zones.len()<=64 &&
+        p.cuts.len()<=128 && p.pedals.len()<=2048 && p.steps.len()<=4096,4304)?
+    for a in p.zones {
+        rain_demand(valid_v(a.at) && valid_v(a.half) && a.half.x>0.0 && a.half.z>0.0 &&
+            a.snow>=0.0 && a.snow<=1.0 && a.cold>=0.0 && a.cold<=1.0 &&
+            a.clay>=0.0 && a.clay<=1.0 && a.heat>=0.0 && a.heat<=1.0 && a.edge>=0.0 && a.edge<=1.0,4305)?
+    }
+    let car=p.car
+    rain_demand(car.r>0.0 && car.axle>0.0 && car.gauge>0.0 && car.tire>0.0 &&
+        car.mass>0.0 && car.inertia>0.0 && car.x.is_finite() && car.z.is_finite(),4306)?
+    rain_demand(valid_v(p.throw) && p.grip<=2 && (p.grip==0 || p.release>0),4316)?
+    let j=p.joint
+    rain_demand(j.mass>0.0 && j.compliance>0.0 && j.reach>0.0 && j.stop>0.0 && p.box.mass>0.0 &&
+        valid_v(p.box.at) && valid_v(p.box.v) && valid_v(p.box.spin) && valid_v(p.box.r),4307)?
+    for i in 0u64..2 {
+        let a=p.jets[i]
+        rain_demand(valid_v(a.centre) && valid_v(a.outflow) && a.falloff>=0.0 &&
+            j.catches[i].force_max>0.0 && j.catches[i].torque_max>0.0 &&
+            j.straps[i].max_force>0.0 && j.straps[i].length>0.0,4308)?
+    }
+    rain_check_windows(p.cuts.view_of(),p.frames)?
+    let end=0u64
+    for m in p.moves {
+        rain_demand(m.frame>=end && m.frame<p.frames && rain_valid_page(m.page),4314)?
+        end=m.frame+1
+    }
+    end=0
+    for t in p.pedals {
+        rain_demand(car.present && t.first>=end && t.first<t.end && t.end<=p.frames,4309)?
+        end=t.end
+    }
+    let until=[0u64;2]
+    for a in p.steps {
+        rain_demand(a.side<2 && a.first>=until[a.side] && a.first<a.end && a.end<=p.frames &&
+            a.foot.mass>0.0 && valid_v(a.foot.p) && valid_v(a.to),4310)?
+        until[a.side]=a.end
+    }
+}
+fn rain_scene(p:RainPlan)->Rainline fails {std.Malformed} {
+    rain_validate(p)?
+    let w=rain_ground(p.patch,p.seed)?
+    let c=w.road.cfg
+    if p.curb>0 {
+        let brick=vec(c.kerb,c.rise,c.nz.to_f32()*c.cell/p.curb.to_f32())
+        rain_courses(mut w.graph,vec(c.right,0.0,c.origin.z),brick,p.curb,1,RAIN_CURB,p.seed)?
+    }
+    w.prop=p.box.clone()
+    let a=rain_atlas(w.road,p.pages)?
+    let y=rain_ice_bed(w.road,p.inlet)?
+    y.snow_rate=p.snow_rate;y.thaw_rate=p.thaw_rate
+    for i in 0u64..y.layer.len() {
+        rain_zone_seed(mut y.layer[i],rain_point(c,i),p.zones.view_of())
+    }
+    rain_index_bed(mut y,mut w.road)?
+    y.initial=rain_inventory(w,y)
+    let air=rain_air_patch(p.wind)
+    air.vent=p.jets[0];air.vent2=p.jets[1]
+    air.lower=add(c.origin,vec(0.5*c.cell*c.nx.to_f32()-3.575,0.0,0.5*c.cell*c.nz.to_f32()-6.05))
+    let u=RainWeather {bed:move y,air:move air,heat:p.heat,car:p.car.clone(),joint:p.joint.clone(),plates:p.ice}
+    u.weather.state=p.seed^0x17ae1
+    rain_shower(mut u,w.road,p.drops)
+    Rainline {ground:move w,weather:move u,atlas:move a}
+}
+
+fn rain_cues(p:RainPlan,r:Rainline)->RainInput {
+    let f=r.ground.tick;let n=r.weather.next
+    let input=RainInput {probe:add(p.patch.basin,V {y:1.34})}
+    for drive in p.pedals {
+        if f>=drive.first && f<drive.end {input.pedal=drive.pedal;break}
+    }
+    for a in p.steps {
+        if f<a.first || f>=a.end {continue}
+        let start=if a.first==0 {0u64} else {rain_sample_at(p.cuts.view_of(),a.first-1)+1}
+        let stop=rain_sample_at(p.cuts.view_of(),a.end-1)
+        let t=(n-start).to_f32()/hi(1.0,(stop-start).to_f32())
+        let foot=a.foot;foot.p=mix(foot.p,a.to,t);foot.down=true;foot.plant=n==start
+        foot.p.y=rain_sample(r.ground.road,foot.p,RAIN_RUBBER).solid
+        input.feet[a.side]=foot
+    }
+    input.release=p.release>0 && f==p.release && r.ground.prop.mode==0
+    input
+}
+
+fn rain_footfalls(mut w:RainGround,mut u:RainWeather,feet:[RainFoot],part:u32) fails {std.Malformed} {
+    for i in 0u64..2 {
+        let foot=feet[i]
+        let slot=w.bus.events.len()
+        if !foot.down && !w.bus.pairs[i].prior.active {
+            // Preserve an approaching ankle. A disabled input must not create
+            // a spurious floor sample at the edge of a remote tile.
+            w.prior[i]=foot.p
+            continue
+        }
+        // A planted cue has no airborne trajectory from the last cue.
+        // Its first impulse comes from the sole load, never a teleport.
+        if foot.plant {w.prior[i]=foot.p}
+        let contact=foot.down || (foot.supported && w.bus.pairs[i].prior.active)
+        rain_sole_step(mut w,i,foot.p,foot.yaw,contact && rain_inside(w.road.cfg,foot.p),foot.mass,part,RAIN_DT)?
+        if w.bus.events.len()>slot && w.bus.events[slot].phase==RAIN_BEGIN {
+            let mat=w.bus.events[slot].hit.substrate
+            if mat==RAIN_SNOW {u.ice_marks+=1}
+            if mat==RAIN_CLAY {u.warm_marks+=1}
+        }
+        if w.bus.pairs[i].prior.active {rain_imprint(mut u.bed,mut w.road,foot.p)}
+    }
+}
+
+// Prepare before querying a moving patch. Repeated calls at the same
+// sample do not move the page twice or advance time.
+fn rain_prepare(mut r:Rainline,p:RainPlan) fails {std.Malformed} {
+    if p.moves.len()==0 {return}
+    let f=r.ground.tick
+    if f>=p.frames || (f>0 && r.weather.next!=rain_sample_at(p.cuts.view_of(),f-1)+1) {return}
+    for m in p.moves {if m.frame==f {rain_move(mut r,p,m.page)?;break}}
+}
+
+// Only this call advances the integrated clock. A substep is externally
+// observable, including a release that occurs between 60 Hz pictures.
+fn rain_step(mut r:Rainline,p:RainPlan,input:RainInput) fails {std.Malformed} {
+    let f=r.ground.tick;let n=r.weather.next
+    rain_demand(f<p.frames && valid_v(input.probe),4311)?
+    let last=rain_sample_at(p.cuts.view_of(),f)
+    let count=rain_exposure(p.cuts.view_of(),f)
+    rain_demand(n<=last && n+count>last,4312)?
+    let part=(n+count-last-1).to_u32()
+    if part==0 {rain_prepare(mut r,p)?}
+    let first=r.ground.bus.events.len()
+    rain_footfalls(mut r.ground,mut r.weather,input.feet,part)?
+    if r.ground.prop.mode==0 {
+        if input.attached {
+            let old=r.ground.prop.at;let angle=r.ground.prop.r
+            rain_grip(mut r.ground.prop,input.hand,input.offset,input.rotation,input.release,f)
+            if n>0 {
+                r.ground.prop.v=scale(sub(r.ground.prop.at,old),RAIN_RATE)
+                r.ground.prop.spin=scale(sub(input.rotation,angle),if input.release {36.0f32} else {RAIN_RATE})
+            }
+        } else if input.release {
+            r.ground.prop.mode=1;r.ground.prop.let_go=f
+        }
+        if input.release {
+            rain_demand(valid_v(input.kick),4317)?
+            r.ground.prop.v=add(r.ground.prop.v,input.kick)
+            r.weather.released=r.ground.prop.v
+        }
+    }
+    rain_box_step(mut r.ground,mut r.weather,part,RAIN_DT,!input.release)?
+    for i in first..r.ground.bus.events.len() {
+        let e=r.ground.bus.events[i]
+        if e.phase!=RAIN_STAY || n%2==0 {rain_emit(mut r.ground.fx,e,mut r.ground.rand)}
+    }
+    rain_tick_road(mut r.ground,mut r.weather,input.pedal,RAIN_DT,true)
+    let velocity=rain_local_air(r.weather.air,input.probe)
+    r.weather.air.sensed=velocity
+    r.weather.air.peak=hi(r.weather.air.peak,length(velocity))
+    if r.weather.car.drops>0 && r.weather.first_spray==0 {r.weather.first_spray=n}
+    r.weather.next+=1
+    if n==last {r.ground.tick+=1}
+}
+
+fn rain_expose(mut r:Rainline,p:RainPlan) fails {std.Malformed} {
+    let frame=r.ground.tick
+    while r.ground.tick==frame {
+        rain_prepare(mut r,p)?
+        let feed=rain_cues(p,r)
+        rain_step(mut r,p,feed)?
+    }
+}
+
+fn rain_seek(mut r:Rainline,p:RainPlan,frame:u64) fails {std.Malformed} {
+    rain_demand(frame<p.frames && frame+1>=r.ground.tick,4313)?
+    while r.ground.tick<=frame {rain_expose(mut r,p)?}
+}

@@ -1,0 +1,46 @@
+RAINLINE 1
+# Rainline | Crossing. A camera-independent, 3 s test street.
+# X across the road, Y up, Z along the lane. In metres, beginning at frame 0.
+frames 180
+seed 591473
+patch 144 208 0.03 -2.7 -3.00
+pages 160
+road -3 1.2 0.145 -0.94
+water 0.0006 0.017 0.000014 0.04 -0.35
+inlet 0.977 1.139 0.0029 0.00118
+climate 0.000025 0.00082 1.35
+# Drifts of snow, a band of clay and a heated drain lip.
+bed -1.48 -1.25 0.98 0.86 0.004 1 0 0.11 0.54
+bed 0.22 -1.05 0.44 0.53 0.0024 0.90 0 0.12 0.54
+bed 0.34 0.50 0.48 0.52 0 0 0.86 0 0.54
+bed 0.86 0.95 0.31 0.67 0.0018 0.06 0 0.92 0.54
+wind 0.36 0.03 0.15
+vent 0 0.85 0.08 0.97 -1.7 2.8 -0.6 0.88
+drops 950
+# The optional .p4 walks forward and carries the case in the left hand.
+actor stride left 2.29 0.84 -0.28
+# Plant, transfer the wet sole, slide. An actor binding replaces these cues.
+step 0 1 20 0.32 -1.18 0.33 -1.10 0.12 48
+step 1 11 38 0.02 -0.45 0.02 -0.44 0.05 58
+step 0 34 64 0.38 0.52 0.40 0.77 -0.13 53
+step 1 52 105 0.01 1.24 0.02 1.34 0.06 55
+step 0 86 132 0.44 1.88 0.45 1.91 -0.14 48
+# Axle and gauge are half distances. Torques are N m per wheel.
+car -1.40 -0.69 1.01 0.64
+drive 0 18 0 1820 0 1
+drive 18 62 1140 1320 0 0
+drive 62 180 0 0 4600 0
+# The flying edge shears curb welds and peels the ice into the grate.
+curb 28
+case 28 0.36 0.75 -0.54 2.38 -0.01 1.84
+ice 0 1.325 0.160 -0.22
+ice 1 1.325 0.160 0.19
+catch 0 485 8.85
+catch 1 730 11.5
+strap 0 0.502 540
+strap 1 0.502 540
+# One physical sample per 60 Hz picture through the strike.
+slow 44 84 1
+# Slide the active rectangle and return to the exact first page.
+move 133 0 3
+move 166 0 0

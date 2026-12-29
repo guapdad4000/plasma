@@ -1,0 +1,143 @@
+namespace plasma
+
+// Inspection geometry uses the solver's hulls, hinge, catch pivots,
+// strap anchors, wheel angles and live ride height.
+const RAIN_BRASS:u32=0xffb64d
+const RAIN_HIDE:u32=0x1a141c
+const RAIN_WELT:u32=0x864827
+fn rain_attache(mut g:RainPlate,b:RainBox,j:RainJoint) {
+    let h=rain_hull(b)
+    let r=compose(h.r,euler(0.0,0.0,-j.angle))
+    let lid=RainHull {at:add(h.at,sub(basis_mul(h.r,j.hinge),basis_mul(r,j.hinge))),r}
+    rain_detail(mut g,h,vec(-0.064,0.0,0.0),vec(0.008,0.279,0.294),RAIN_HIDE)
+    rain_detail(mut g,h,vec(-0.054,0.0,0.0),vec(0.004,0.259,0.273),0x711921)
+    rain_detail(mut g,lid,vec(0.064,0.0,0.0),vec(0.008,0.279,0.294),RAIN_HIDE)
+    rain_detail(mut g,lid,vec(0.054,0.0,0.0),vec(0.004,0.254,0.267),0x531822)
+    // Padded pleats and two halves of the rim, in each half's own space.
+    for k in 0u64..7 {
+        rain_detail(mut g,lid,vec(0.047,0.0,0.072*k.to_f32()-0.216),vec(0.004,0.244,0.033),0x791e24)
+    }
+    for m in [-1.0f32,1.0] {
+        rain_detail(mut g,h,vec(-0.019,0.27*m,0.0),vec(0.045,0.009,0.294),RAIN_HIDE)
+        rain_detail(mut g,h,vec(-0.019,0.0,0.285*m),vec(0.045,0.27,0.009),RAIN_HIDE)
+        rain_detail(mut g,h,vec(0.022,0.27*m,0.0),vec(0.005,0.01,0.294),RAIN_WELT)
+        rain_detail(mut g,h,vec(0.022,0.0,0.285*m),vec(0.005,0.27,0.01),RAIN_WELT)
+        rain_detail(mut g,lid,vec(0.042,0.27*m,0.0),vec(0.016,0.009,0.294),RAIN_HIDE)
+        rain_detail(mut g,lid,vec(0.042,0.0,0.285*m),vec(0.016,0.27,0.009),RAIN_HIDE)
+        rain_detail(mut g,lid,vec(0.029,0.27*m,0.0),vec(0.004,0.01,0.294),RAIN_BRASS)
+        rain_detail(mut g,lid,vec(0.029,0.0,0.285*m),vec(0.004,0.27,0.01),RAIN_BRASS)
+        rain_detail(mut g,h,vec(0.005,0.312,m*0.083),vec(0.012,0.035,0.009),RAIN_BRASS)
+        for s in [-1.0f32,1.0] {
+            rain_detail(mut g,h,vec(-0.024,0.267*m,0.279*s),vec(0.05,0.014,0.018),RAIN_BRASS)
+            rain_detail(mut g,lid,vec(0.052,0.267*m,0.279*s),vec(0.021,0.014,0.018),RAIN_BRASS)
+        }
+    }
+    rain_detail(mut g,h,vec(0.005,0.35,0.0),vec(0.014,0.012,0.095),RAIN_HIDE)
+    for k in 0u64..2 {
+        let z=if k==0 {-0.175f32} else {0.175f32}
+        let pivot=add(h.at,basis_mul(h.r,vec(-0.016,0.285,z)))
+        let latch=RainHull {at:pivot,r:compose(h.r,euler(0.0,0.0,j.catches[k].angle))}
+        rain_detail(mut g,latch,vec(0.029,0.0,0.0),vec(0.034,0.008,0.021),RAIN_BRASS)
+        rain_detail(mut g,lid,vec(0.046,0.281,z),vec(0.012,0.004,0.024),RAIN_BRASS)
+        let a=add(b.at,basis_mul(h.r,rain_anchor(j,k,false)))
+        let d=add(b.at,basis_mul(h.r,rain_anchor(j,k,true)))
+        if !j.straps[k].broken {
+            rain_beam(mut g,a,d,0.007,if j.straps[k].load>0.1 {0xff4321u32} else {RAIN_WELT})
+        }
+    }
+}
+
+fn rain_rim(p:V,x:f32,angle:f32,r:f32)->V {
+    add(p,vec(x,angle.cos()*r,angle.sin()*r))
+}
+// Surface of revolution. Each section can have a different profile.
+// Joining a pair of rings also gives the sidewall and the brake rotor.
+fn rain_tire_band(mut g:RainPlate,hub:V,angle:f32,start:V,end:V,base:u32) {
+    for k in 0u64..64 {
+        let a=angle+TAU*k.to_f32()/64.0;let b=a+TAU/64.0
+        let mid=0.5*(a+b)
+        let dr=start.y-end.y;let dx=end.x-start.x
+        let normal=unit(vec(dr,dx*mid.cos(),dx*mid.sin()))
+        if dot(g.basis.z,normal)<0.0 {normal=scale(normal,-1.0)}
+        let col=rain_light(base,normal,g.basis.z)
+        rain_face(mut g,rain_rim(hub,start.x,a,start.y),rain_rim(hub,start.x,b,start.y),
+            rain_rim(hub,end.x,b,end.y),rain_rim(hub,end.x,a,end.y),col)
+    }
+}
+fn rain_tire(mut g:RainPlate,c:RainCar,k:u64) {
+    let h=rain_axle(c,k);let wheel=c.wheels[k];let a=wheel.angle
+    let r=c.r;let w=c.tire
+    let black=0x10121au32;let alloy=0xb4bcc7u32
+    rain_tire_band(mut g,h,a,vec(-w*0.82,r*0.992,0.0),vec(w*0.82,r*0.992,0.0),black)
+    for dir in [-1.0f32,1.0] {
+        let d=dir*w
+        rain_tire_band(mut g,h,a,vec(d*0.82,r,0.0),vec(d,r*0.956,0.0),0x222630)
+        rain_tire_band(mut g,h,a,vec(d,r*0.956,0.0),vec(d*1.055,r*0.835,0.0),black)
+        rain_tire_band(mut g,h,a,vec(d*1.055,r*0.835,0.0),vec(d,r*0.68,0.0),0x1f242e)
+        rain_tire_band(mut g,h,a,vec(d,r*0.68,0.0),vec(d*1.03,r*0.635,0.0),alloy)
+        rain_tire_band(mut g,h,a,vec(d*1.03,r*0.635,0.0),vec(d*0.91,r*0.57,0.0),0xff3123)
+        rain_tire_band(mut g,h,a,vec(d*0.91,r*0.57,0.0),vec(d*0.77,r*0.39,0.0),black)
+        rain_tire_band(mut g,h,a,vec(d*0.77,r*0.39,0.0),vec(d*0.77,0.0,0.0),0x626371)
+        rain_tire_band(mut g,h,a,vec(d*1.04,r*0.158,0.0),vec(d*1.04,0.0,0.0),RAIN_BRASS)
+        for t in 0u64..8 {
+            let ang=a+t.to_f32()*TAU/8.0
+            rain_beam(mut g,rain_rim(h,d*0.9,ang,r*0.105),rain_rim(h,d*0.97,ang+0.15,r*0.63),
+                r*0.046,if t==0 {0xff441fu32} else {alloy})
+        }
+        for t in 0u64..40 {
+            let ang=a+t.to_f32()*TAU/40.0
+            let b=ang+0.088
+            rain_face(mut g,rain_rim(h,d*0.076,ang,r),rain_rim(h,d*0.076,b,r),
+                rain_rim(h,d*0.815,b-0.1,r),rain_rim(h,d*0.815,ang-0.1,r),
+                rain_light(0x2a3039,vec(0.0,ang.cos(),ang.sin()),g.basis.z))
+        }
+    }
+}
+fn rain_chassis(mut g:RainPlate,c:RainCar) {
+    let r=c.r;let w=c.gauge;let a=c.axle
+    let core=RainHull {at:vec(c.x,r+c.rise,c.z),r:euler(c.pitch,0.0,0.0)}
+    for i in 0u64..4 {rain_tire(mut g,c,i)}
+    // Open running gear keeps all four contact patches visible from above.
+    for s in [-1.0f32,1.0] {
+        rain_beam(mut g,rain_axle(c,if s>0.0 {0u64} else {2u64}),rain_axle(c,if s>0.0 {1u64} else {3u64}),0.035,0x464759)
+        rain_detail(mut g,core,vec(s*w*0.55,0.036,0.0),vec(0.056,0.078,a+0.107),0x2a3340)
+        rain_detail(mut g,core,vec(s*w*0.55,0.119,0.0),vec(0.013,0.005,a+0.104),0xefa32f)
+        rain_detail(mut g,core,vec(0.0,0.076,s*(a+0.077)),vec(0.55*w,0.075,0.065),0x333946)
+        rain_detail(mut g,core,vec(0.0,0.076,s*(a+0.146)),vec(0.55*w,0.025,0.005),
+            if s>0.0 {0xe9fcffu32} else if c.brake>0.0 {0xff281au32} else {0x902328u32})
+        rain_detail(mut g,core,vec(0.0,0.088,s*a),vec(0.211,0.149,0.179),0x861411)
+    }
+    rain_detail(mut g,core,vec(0.0,0.0,0.0),vec(w*0.55,0.047,a),0x121626)
+    for k in 0u64..10 {
+        let z=(k.to_f32()-4.5)*a*0.124
+        rain_detail(mut g,core,vec(0.0,0.083,z),vec(w*0.413,0.045,a*0.055),0x3f4c54)
+    }
+}
+fn rain_solids(mut g:RainPlate,r:Rainline,p:RainPlan,world:World4,index:u64) {
+    for b in r.ground.graph.blocks {
+        let h=rain_block_hull(b)
+        h.half=scale(h.half,0.984)
+        rain_solid(mut g,h,if b.stage==0 {0x656d77u32} else {0x81766eu32})
+        rain_detail(mut g,h,vec(-h.half.x*0.91,h.half.y,0.0),vec(0.016,0.002,h.half.z),0xe4ac56)
+    }
+    for sheet in r.weather.plates {
+        if sheet.p.y>999.0 {continue}
+        let h=rain_sheet_hull(sheet)
+        rain_solid(mut g,h,0x72b7da)
+        rain_detail(mut g,h,V {y:h.half.y},vec(0.93*h.half.x,0.001,0.93*h.half.z),0xd1feff)
+    }
+    if r.weather.car.present {
+        let car=r.weather.car
+        if world.objects.len()>0 && car.axle>car.r+0.05 && car.gauge>car.tire+0.11 {
+            for i in 0u64..4 {rain_tire(mut g,car,i)}
+            rain_coupe(mut g,car)
+        } else {rain_chassis(mut g,car)}
+    }
+    if p.release>0 || r.ground.prop.mode!=0 {rain_attache(mut g,r.ground.prop,r.weather.joint)}
+    for i in 0u64..world.objects.len() {
+        if !world.objects[i].visible {continue}
+        let style=paint_actor4(world.objects[i],i,world.light,false)
+        if i==index {style.position=add(style.position,rain_to_z(rain_travel(world.objects[i],p,r.weather.next-1)))}
+        raster_actor8(mut g.p.pixels,mut g.depth,mut g.ids,g.cam,world.objects[i].mesh,style,world.objects[i].rest.view_of())
+    }
+}

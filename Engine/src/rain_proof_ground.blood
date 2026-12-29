@@ -1,0 +1,193 @@
+namespace plasma
+
+fn rain_demand(ok:bool,at:u64) fails {std.Malformed} {
+    if !ok {fail std.Malformed {at}}
+}
+fn rain_small_patch()->RainPatch {
+    RainPatch {nx:80,nz:80,origin:vec(-1.0,0.0,-1.0),precip:0.0,initial:0.0,pool:0.0,right:0.65,line:-0.46}
+}
+fn rain_litres(s:RainSurface)->f32 {
+    let sum=0.0f64
+    for v in s.field {sum+=v.water.to_f64()}
+    sum.to_f32()*s.cfg.cell*s.cfg.cell*1000.0
+}
+fn rain_verify_ground() fails {std.Malformed} {
+    let cfg=rain_small_patch()
+    let s=rain_surface(cfg)?
+    let x=V {}
+    let sample=rain_sample(s,x,RAIN_STEEL)
+    let edge=rain_sample(s,V {x:0.749},RAIN_STEEL)
+    let walk=rain_sample(s,V {x:0.98},RAIN_STEEL)
+    let line=rain_sample(s,V {x:-0.35},RAIN_STEEL)
+    rain_demand(sample.id==RAIN_ROAD && edge.id==RAIN_CURB && walk.id==RAIN_WALK && line.id==RAIN_PAINT,4030)?
+    rain_demand(!rain_sample(s,V {x:1.0},RAIN_STEEL).inside && edge.solid==cfg.rise,4031)?
+    for v in mut s.field {v.water=0.014}
+    let pool=rain_sample(s,x,RAIN_STEEL)
+    rain_demand(pool.solid==sample.solid && pool.water>sample.water && pool.friction<sample.friction &&
+        rain_slowdown(4.0,pool,0.16,0.016)>rain_slowdown(4.0,sample,0.16,0.016),4032)?
+    let bus=rain_contacts(2)
+    let start=rain_litres(s)
+    let touch=rain_touch(s,1,RAIN_SOLE,x,V {y:-5.0},0.0,322.0,true)
+    rain_contact(mut bus,0,3,0,touch)?
+    rain_mark(mut s,mut bus,0)
+    let wet=bus.pairs[0].carried
+    rain_demand(wet>0.0 && absf(rain_litres(s)+wet*1000.0-start)<0.0002,4033)?
+    let prior=rain_litres(s)
+    for k in 4u64..34 {
+        touch.p.y=if k==10 {-0.024f32} else {0.0f32}
+        rain_contact(mut bus,0,k,0,touch)?
+        rain_mark(mut s,mut bus,0)
+    }
+    rain_demand(bus.serial==1 && bus.pairs[0].visits==1 && rain_litres(s)==prior && bus.pairs[0].slip==0.0,4034)?
+    touch.active=false
+    rain_contact(mut bus,0,34,0,touch)?
+    rain_contact(mut bus,0,35,0,touch)?
+    rain_demand(bus.events.len()==32 && bus.events[31].phase==RAIN_END,4035)?
+    for v in mut s.field {v.water=0.0}
+    let dry=rain_touch(s,1,RAIN_SOLE,V {z:0.42},V {y:-0.9},0.0,40.0,true)
+    rain_contact(mut bus,0,37,0,dry)?
+    rain_mark(mut s,mut bus,0)
+    rain_demand(bus.serial==2 && bus.events[32].transfer>0.0 && bus.pairs[0].carried<wet &&
+      absf(rain_litres(s)+1000.0*bus.pairs[0].carried-wet*1000.0)<0.00002,4036)?
+    rain_demand(rain_strongest(bus.events.view_of()).tick==3,4037)?
+    for k in 0u64..2 {
+        let e=rain_touch(s,3,RAIN_EDGE,vec(-0.68,0.0,-0.87+k.to_f32()*1.7),vec(0.0,-0.12,9.0),0.0,1.0,true)
+        rain_contact(mut bus,1,38+k,0,e)?
+        rain_mark(mut s,mut bus,1)
+    }
+    for i in 0u64..60 {
+        let q=rain_sample(s,vec(-0.61,0.0,i.to_f32()*0.025-0.75),RAIN_STEEL)
+        rain_demand(q.wear>0.10,4038)?
+    }
+    for t in mut s.field {t.water=0.003}
+    let volume=rain_litres(s)
+    let hit=bus.events[0];hit.hit.impulse=500.0
+    let g=RainLattice {}
+    rain_fissure(mut g,mut s,hit)
+    rain_ripple(mut s,V {},0.44)
+    for i in 0u64..66 {rain_runoff(mut s)}
+    rain_demand(absf(volume-rain_litres(s))<0.0002 && rain_sample(s,x,RAIN_RUBBER).water>0.0031,4039)?
+    for t in s.field {rain_demand(t.water>=0.0 && t.wave.is_finite() && t.rate.is_finite(),4040)?}
+    rain_demand(rain_sample(s,V {x:-0.61},RAIN_STEEL).wear>0.1,4041)?
+}
+fn rain_verify_break() fails {std.Malformed} {
+    let s=rain_surface(rain_small_patch())?
+    let bus=rain_contacts(1)
+    let g=RainLattice {}
+    let size=vec(0.225,0.145,0.15)
+    rain_courses(mut g,vec(0.65,0.0,-0.75),size,10,1,RAIN_CURB,671)?
+    let hit=RainEvent {tick:19,phase:RAIN_BEGIN,hit:RainTouch {p:vec(0.65,0.08,0.075),impulse:0.18}}
+    rain_demand(rain_load(mut g,mut s,mut bus,hit)==0 && g.islands==0,4042)?
+    hit.hit.impulse=9.8
+    let count=rain_load(mut g,mut s,mut bus,hit)
+    rain_demand(count>0 && g.islands>0 && g.blocks[5].stage==1 && g.blocks[0].stage==0,4043)?
+    for i in 0u64..500 {rain_advance_blocks(mut g,s,RainBox {},mut bus,i,0,1.0/120.0)?}
+    rain_demand(g.blocks[5].stage==2 && length(sub(g.blocks[5].at,g.blocks[5].origin))>0.01,4044)?
+    rain_demand(length(sub(g.blocks[0].at,g.blocks[0].origin))==0.0,4045)?
+    let glass=RainLattice {};let steel=RainLattice {}
+    rain_courses(mut glass,vec(0.65,0.0,-0.75),size,10,1,RAIN_GLASS,671)?
+    rain_courses(mut steel,vec(0.65,0.0,-0.75),size,10,1,RAIN_STEEL,671)?
+    rain_demand(rain_load(mut glass,mut s,mut bus,hit)>count && rain_load(mut steel,mut s,mut bus,hit)==0,4046)?
+    let pair=RainLattice {}
+    rain_courses(mut pair,vec(0.65,0.0,0.0),size,2,1,RAIN_GLASS,18)?
+    pair.welds[0].opened=true
+    rain_detach(mut pair,mut s,mut bus,hit)
+    rain_demand(pair.islands==0,4047)?
+    pair.welds[1].opened=true
+    rain_detach(mut pair,mut s,mut bus,hit)
+    for k in 0u64..20 {rain_advance_blocks(mut pair,s,RainBox {},mut bus,k,0,1.0/120.0)?}
+    rain_demand(pair.islands==1 && absf(length(sub(pair.blocks[0].at,pair.blocks[1].at))-size.z)<0.00001,4048)?
+}
+
+fn rain_verify_episodes() fails {std.Malformed} {
+    let w=rain_ground(rain_small_patch(),1180)?
+    let bus=rain_contacts(2)
+    let h=rain_touch(w.road,3,RAIN_EDGE,V {},vec(0.8,-1.6,0.0),0.0,12.0,true)
+    h.n=RAIN_UP
+    rain_contact(mut bus,0,2,0,h)?
+    let start=bus.events[0];let original=start.serial
+    rain_demand(start.phase==RAIN_BEGIN && start.approach==1.6 && start.slip==0.8,4150)?
+    h.p.z+=0.15;h.substrate=RAIN_PAINT
+    rain_contact(mut bus,0,2,1,h)?
+    rain_demand(bus.events[1].phase==RAIN_STAY && bus.events[1].serial==original && bus.pairs[0].slip==0.15,4151)?
+    h.surface=2;h.n=V {x:-1.0}
+    rain_contact(mut bus,0,3,0,h)?
+    rain_demand(bus.events.len()==4 && bus.events[2].phase==RAIN_END && bus.events[2].serial==original &&
+        bus.events[3].phase==RAIN_BEGIN && bus.events[3].serial!=original,4152)?
+    h.active=false
+    rain_contact(mut bus,0,3,1,h)?
+    rain_contact(mut bus,0,4,0,h)?
+    rain_demand(bus.events.len()==5 && bus.events[4].phase==RAIN_END && !bus.events[4].hit.active,4153)?
+    let rejected=try {rain_contact(mut bus,9,5,0,h)?;false} catch {std.Malformed {..}=>true}
+    h.active=true;h.n=V {}
+    let bad=try {rain_contact(mut bus,0,6,0,h)?;false} catch {std.Malformed {..}=>true}
+    let id=try {rain_step_shoe(mut w,2,V {},0.0,true,70.0)?;false} catch {std.Malformed {..}=>true}
+    rain_demand(rejected && bad && id && bus.events.len()==5,4154)?
+    w.fx.ceiling=1
+    rain_emit(mut w.fx,start,mut w.rand)
+    rain_demand(w.fx.dropped>0 && w.fx.live.len()==1 && bus.events[0].hit.impulse==12.0,4155)?
+}
+fn rain_verify_soft() fails {std.Malformed} {
+    for id in [RAIN_SNOW,RAIN_CLAY] {
+        let c=rain_small_patch()
+        c.material=id
+        let w=rain_ground(c,117)?
+        let at=V {z:0.075}
+        let old=rain_sample(w.road,at,RAIN_RUBBER)
+        rain_step_shoe(mut w,0,V {},0.0,true,59.0)?
+        let loaded=rain_sample(w.road,at,RAIN_RUBBER)
+        rain_demand(old.id==id && loaded.indent>0.0 && loaded.solid<old.solid && loaded.drag>old.drag,4156)?
+        for t in 1u64..90 {
+            w.tick=t
+            rain_step_shoe(mut w,0,V {},0.0,true,59.0)?
+        }
+        rain_demand(rain_sample(w.road,at,RAIN_RUBBER).indent==loaded.indent && w.bus.pairs[0].visits==1,4157)?
+    }
+    let invalid=rain_small_patch();invalid.cell=0.0
+    let reject=try {let _=rain_surface(invalid)?;false} catch {std.Malformed {..}=>true}
+    rain_demand(reject,4158)?
+}
+fn rain_verify_sat() fails {std.Malformed} {
+    let a=RainHull {at:vec(0.285,0.0,0.0),half:vec(0.23,0.1,0.04),r:euler(0.1,0.27,0.04)}
+    let b=RainHull {half:vec(0.098,0.13,0.198),r:euler(0.0,1.29,0.1)}
+    let h=rain_overlap(a,b);let reverse=rain_overlap(b,a)
+    rain_demand(h.depth>0.0 && absf(h.depth-reverse.depth)<0.000001 && dot(h.n,reverse.n)< -0.9999,4159)?
+    a.at=add(a.at,scale(h.n,h.depth+0.0001))
+    rain_demand(rain_overlap(a,b).depth==0.0,4160)?
+    a.at=vec(5.0,0.0,0.0)
+    rain_demand(rain_overlap(a,b).depth==0.0,4161)?
+    let s=rain_surface(rain_small_patch())?
+    let p=vec(0.741,0.0,0.018)
+    let old=rain_sample(s,p,RAIN_STEEL)
+    rain_unseat(mut s,RainBlock {origin:vec(0.7625,0.0725,0.0),half:vec(0.1125,0.0725,0.102)})
+    let after=rain_sample(s,p,RAIN_STEEL)
+    rain_demand(old.id==RAIN_CURB && after.id==RAIN_ROAD && after.solid==0.0,4162)?
+}
+fn rain_evolve_test(mut w:RainGround) fails {std.Malformed} {
+    let k=w.bus.events.len()
+    rain_step_shoe(mut w,0,vec(0.0,0.0,0.174),0.81,w.tick<15,16.0)?
+    rain_finish(mut w,k,2)?
+}
+fn rain_verify_save() fails {std.Malformed} {
+    let c=rain_small_patch();c.initial=0.004
+    let w=rain_ground(c,19507)?
+    for j in 0u64..9 {rain_evolve_test(mut w)?}
+    let snap=rain_pack_ground(w,31)
+    let other=rain_unpack_ground(snap.view_of(),31)?
+    let raw=snap.view_of()
+    let stale=try {let _=rain_unpack_ground(raw,32)?;false} catch {std.Malformed {..}=>true}
+    let cut=try {let _=rain_unpack_ground(raw[0..(raw.len()-3)],31)?;false} catch {std.Malformed {..}=>true}
+    rain_demand(stale && cut,4163)?
+    for j in 0u64..12 {rain_evolve_test(mut w)?;rain_evolve_test(mut other)?}
+    let a=rain_pack_ground(w,31);let b=rain_pack_ground(other,31)
+    rain_demand(a.len()==b.len() && w.bus.events.len()==16,4164)?
+    let one=a.view_of();let two=b.view_of()
+    for i in 0u64..one.len() {if one[i]!=two[i] {fail std.Malformed {at:4165}}}
+    let h=RainHistory {};let m=rain_observe(w)
+    rain_monitor(mut h,w,m)?
+    w.road.field[0].gap=0.32
+    rain_monitor(mut h,w,m)?
+    w.road.field[0].gap=0.0
+    rain_monitor(mut h,w,m)?
+    rain_demand(h.lost==1,4166)?
+}

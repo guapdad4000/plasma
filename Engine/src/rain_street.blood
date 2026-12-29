@@ -1,0 +1,202 @@
+namespace plasma
+
+// The floor shader reads, never stamps. Whether a cell is inside a sleeping
+// page or beyond the window, the background continues with analytic asphalt.
+fn rain_value(x:f32,z:f32)->f32 {
+    let a=absf(x.floor()).to_u32();let b=absf(z.floor()).to_u32()
+    u01(hash32(a.wrapping_mul(0x9e3779b9)^b.wrapping_mul(0x27d4eb2d)^
+        (if x<0.0 {0x15dbu32} else {0u32})^(if z<0.0 {0x9fc7u32} else {0u32})))
+}
+fn rain_shade(shadow:RainPlate,p:V)->f32 {
+    let q=rain_project(shadow,p)
+    if q.x<2.0 || q.y<2.0 || q.x>=shadow.cam.width.to_f32()-2.0 || q.y>=shadow.cam.height.to_f32()-2.0 {return 0.0}
+    let stride=shadow.cam.width
+    let i=q.x.to_u64()+q.y.to_u64()*stride
+    let v=q.z+0.007
+    let total=0.0f32
+    for j in [i-stride,i,i+stride] {
+        for k in (j-1)..(j+2) {if shadow.depth[k]>v {total+=1.0}}
+    }
+    total/9.0
+}
+fn rain_grid_color(grate:RainGrate,q:V,base:u32)->u32 {
+    if grate.capacity==0.0 && grate.feed==0.0 {return base}
+    let d=sub(q,grate.at)
+    let m=hi(absf(d.x)-grate.half.x,absf(d.z)-grate.half.z)
+    if m>0.02 {return base}
+    if m>0.0 {return if m>0.013 {0x14131du32} else {0x8a816du32}}
+    let slat=fract((d.z+grate.half.z)*26.0)
+    if absf(d.x)<0.009 || slat<0.26 {return 0x424951}
+    if slat<0.34 {return 0xafbbb7}
+    0x050a10
+}
+fn rain_road_rgb(r:Rainline,reflected:RainPlate,shadow:RainPlate,q:V,soil:RainSoil,
+                 t:RainTile,l:RainLayer,u:f32,v:f32)->u32 {
+    let cfg=r.ground.road.cfg
+    let grain=rain_value(q.x*172.0,q.z*172.0)
+    let coarse=rain_value(q.x*46.0,q.z*46.0)
+    let band=rain_value(q.x*5.7,q.z*146.0)
+    let gravel=0.39*grain+0.13*coarse+0.48*band
+    let wet=sat(t.water*729.0+t.stain)
+    let pool=ease(0.00035,0.009,t.water)
+    let ice=sat(l.snow*470.0)*(1.0-0.68*l.compact)
+    let paint=absf(absf(q.x-cfg.line)-0.112)<(0.046+0.009*(grain-0.5)) && l.material!=RAIN_WALK && l.material!=RAIN_CURB
+    let col=mix4(0x0b1020,0x455269,rain_alpha(0.75*gravel))
+    if paint && cfg.material==RAIN_ROAD && grain>0.055 {
+        col=mix4(0xcc691c,0xffdb64,rain_alpha(grain))
+    } else if soil.id==RAIN_WALK || soil.id==RAIN_CURB {
+        let seam=fract(q.z*1.5)<0.011 || fract((q.x-cfg.right-cfg.kerb)*1.5)<0.011
+        col=if seam {0x161925u32} else {mix4(0x3d424c,0x7a8693,rain_alpha(gravel))}
+    }
+    col=mix4(col,0xbd5331,rain_alpha(l.clay*(0.7+0.3*grain)-l.plough*12.0))
+    col=mix4(col,0x0b1118,rain_alpha(0.23*wet+0.2*pool))
+    col=rain_grid_color(r.weather.bed.grate,q,col)
+    let ripple=lo(1.0,absf(t.wave)*6.0+t.foam)
+    let side=(gravel-0.5)*(0.46-0.33*pool+0.45*ripple)+t.wave*0.64
+    let axis=q.x+0.18*q.z+side
+    let sky=0x121927u32
+    let cold=1.0/(1.0+sq((axis-cfg.right+0.61)*1.48))
+    let red=1.0/(1.0+sq((axis-cfg.line+0.62)*2.8))
+    let glow=0.16+0.59*gravel+0.75*sq(gravel)
+    sky=mix4(sky,0x4ebed9,rain_alpha(cold*glow))
+    sky=mix4(sky,0xff3426,rain_alpha(red*glow))
+    if absf(axis-cfg.right+0.49)<0.055 || absf(axis-cfg.right+0.32)<0.028 {
+        sky=mix4(sky,0xefffff,rain_alpha(0.26+0.74*band))
+    }
+    if absf(axis-cfg.line+0.61)<0.067 {sky=mix4(sky,0xffc174,rain_alpha(0.26+0.74*band))}
+    // Project mirrored geometry back through a rough, disturbed water film.
+    let spread=(0.013+0.064*(1.0-pool)+ripple*0.104)*reflected.scale_m
+    let x=u+(grain-0.5)*spread*0.42
+    let y=reflected.cam.height.to_f32()-v+(gravel-0.5)*spread
+    if x>=0.0 && x<reflected.cam.width.to_f32() && y>=0.0 && y<reflected.cam.height.to_f32() {
+        let j=y.to_u64()*reflected.cam.width+x.to_u64()
+        if reflected.depth[j]> -1.0e10 {sky=reflected.p.pixels[j]}
+    }
+    col=mix4(col,sky,rain_alpha(wet*(0.38+0.34*pool+0.12*grain)))
+    col=mix4(col,0xdfeefb,rain_alpha(ice*(0.62+0.27*grain)))
+    col=mix4(col,0x061121,rain_alpha(0.84*l.rubber+0.71*l.tread+0.64*l.compact+0.84*t.gap+0.43*t.wear+t.stain))
+    col=mix4(col,0xa0f7ff,rain_alpha((ripple*0.8+0.42*t.foam)*wet*grain))
+    let car=r.weather.car
+    if car.present {
+        let z=q.z-car.z-car.axle-0.65
+        if z>0.0 && z<3.5 {
+            let cone=(absf(q.x-car.x)-0.59*(car.gauge+car.tire))/(0.186+0.32*z)
+            let throw=ease(0.0,0.51,z)*ease(3.5,0.19,z)
+            col=mix4(col,0xc0e9ff,rain_alpha((0.21+0.54*gravel)*throw*bell(cone)))
+        }
+    }
+    let shade=rain_shade(shadow,q)
+    col=mix4(col,0x050814,rain_alpha(0.65*shade))
+    mix4(col,0xd9faee,rain_alpha(0.28*wet*p5(grain)*sq(coarse)*(1.0-shade)))
+}
+fn rain_floor(mut g:RainPlate,r:Rainline,reflected:RainPlate,shadow:RainPlate) {
+    let s=r.ground.road;let c=s.cfg
+    let b=g.basis;let inv=1.0/g.scale_m
+    for y in 0u64..g.cam.height {
+        let v=y.to_f32()+0.5
+        let row=add(g.center,scale(b.y,(g.offset.y-v)*inv))
+        for x in 0u64..g.cam.width {
+            let i=y*g.cam.width+x
+            let u=x.to_f32()+0.5
+            let eye=add(row,scale(b.x,(u-g.offset.x)*inv))
+            let d= -eye.y/b.z.y
+            if g.depth[i]>d+hi(c.rise,0.15)/b.z.y {continue}
+            let q=add(eye,scale(b.z,d))
+            let top=add(q,scale(b.z,c.rise/b.z.y))
+            if top.x>=c.right+c.kerb || top.x<=c.left {q=top}
+            let soil=RainSoil {};let t=RainTile {};let l=RainLayer {}
+            if rain_inside(c,q) {
+                let j=rain_index(c,q)
+                soil=s.soil[j];t=s.field[j];l=r.weather.bed.layer[j]
+            } else {
+                soil=rain_soil(c,q.x,q.z)
+                t.water=hi(0.0,-soil.base)+c.initial;l.material=soil.id
+            }
+            let h=if soil.id==RAIN_CURB && r.ground.graph.blocks.len()>0 && q.x>=c.right {0.0f32} else {soil.base-rain_lower(t)}
+            // Never cut off a sole just below the fluid surface.
+            let z=d+(h-0.0015)/b.z.y
+            if g.depth[i]>=z {continue}
+            q.y=h;g.depth[i]=z
+            g.p.pixels[i]=rain_road_rgb(r,reflected,shadow,q,soil,t,l,u,v)
+        }
+    }
+}
+fn rain_visible(g:RainPlate,p:V)->bool {
+    if p.x<0.0 || p.y<0.0 || p.x>=g.cam.width.to_f32() || p.y>=g.cam.height.to_f32() {return false}
+    g.depth[p.y.to_u64()*g.cam.width+p.x.to_u64()]<p.z+0.002
+}
+fn rain_tracers(mut g:RainPlate,r:Rainline) {
+    for part in r.weather.streaks {
+        let p=rain_project(g,part.p)
+        if !rain_visible(g,p) {continue}
+        let q=rain_project(g,sub(part.p,scale(part.v,0.009)))
+        line4(mut g.p,p.x,p.y,q.x,q.y,if part.seed<0.194 {2.3f32} else {1.35f32},0xd2faff,124)
+    }
+    for fleck in r.ground.fx.live {
+        let p=rain_project(g,fleck.at)
+        if !rain_visible(g,p) {continue}
+        let a=sat(1.0-fleck.age/hi(0.0001,fleck.life))
+        let size=within4(fleck.size*g.scale_m,0.85,60.0)
+        if fleck.id==RAIN_DUST {
+            for k in 1u64..5 {
+                disc4(mut g.p,p.x,p.y,size*k.to_f32()*0.42,0xcce8fa,rain_alpha(0.014*a))
+            }
+        } else {
+            let col=if fleck.id==RAIN_STONE {0xe4974cu32} else if fleck.id==RAIN_SPARK {0xffc03eu32} else {0xb5ebffu32}
+            let q=rain_project(g,sub(fleck.at,scale(fleck.v,0.006)))
+            line4(mut g.p,p.x,p.y,q.x,q.y,lo(size,3.0),col,rain_alpha(a*0.8))
+            disc4(mut g.p,p.x,p.y,lo(size,3.6),col,rain_alpha(a*0.92))
+        }
+    }
+}
+fn rain_still(r:Rainline,plan:RainPlan,mut world:World4,index:u64,w:u64,h:u64)->std.bytes.Bytes fails {std.Malformed} {
+    let camera=RainCamera {}
+    rain_picture(mut camera,r,plan,mut world,index,w,h)?
+}
+fn rain_picture(mut camera:RainCamera,r:Rainline,plan:RainPlan,mut world:World4,index:u64,w:u64,h:u64)->std.bytes.Bytes fails {std.Malformed} {
+    rain_demand(w>=16 && h>=16 && w<=1920 && h<=1080 && r.weather.next>0,4420)?
+    let width=w*2;let height=h*2
+    let c=r.ground.road.cfg
+    let span=c.cell*hi(c.nx.to_f32(),c.nz.to_f32())
+    let center=add(c.origin,vec(c.nx.to_f32()*c.cell*0.5,0.27,c.nz.to_f32()*c.cell*0.5))
+    let cam=View4 {width,height,center:rain_to_z(center),zoom:within4(3.33/span,0.02,1.6),yaw:38.0,pitch:36.0}
+    if world.objects.len()>0 {
+        rain_demand(index<world.objects.len(),4421)?
+        let tick=((r.weather.next-1)*5+2)/4
+        apply_shot6(mut world,tick)
+        cam=camera4(world,width,height,false)
+        // Street studies require a downward look to intersect the road.
+        rain_demand(cam.pitch>=2.0 && cam.pitch<=89.0,4422)?
+        // A static rig may reuse its mesh on later ticks. Re-skin the
+        // bound actor before a new cloth displacement, including re-reads.
+        world.objects[index].cache= -2
+        for a in mut world.objects {sample_actor5(mut a,tick)}
+        rain_dress(mut world.objects[index],r.fabric)?
+    }
+    let mirror=cam
+    mirror.pitch= -cam.pitch;mirror.center.z= -cam.center.z
+    let sun=View4 {width,height,center:cam.center,yaw:127.0,pitch:49.0,zoom:0.58*cam.zoom}
+    rain_reframe(mut camera.main,cam)
+    rain_reframe(mut camera.reflection,mirror)
+    rain_reframe(mut camera.shadow,sun)
+    rain_solids(mut camera.main,r,plan,world,index)
+    rain_solids(mut camera.reflection,r,plan,world,index)
+    rain_solids(mut camera.shadow,r,plan,world,index)
+    rain_floor(mut camera.main,r,camera.reflection,camera.shadow)
+    rain_tracers(mut camera.main,r)
+    if r.weather.car.present && world.objects.len()>0 && r.weather.car.axle>r.weather.car.r+0.05 &&
+        r.weather.car.gauge>r.weather.car.tire+0.11 {rain_lamps(mut camera.main,r.weather.car)}
+    // Four coverage samples keep the narrow hardware and tire grooves
+    // readable without a temporal filter or a second simulation step.
+    let rgb=std.bytes.Bytes.with_capacity(w*h*3)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let i=y*2*width+x*2
+            let a=mix4(camera.main.p.pixels[i],camera.main.p.pixels[i+1],128)
+            let b=mix4(camera.main.p.pixels[i+width],camera.main.p.pixels[i+width+1],128)
+            let col=mix4(a,b,128)
+            rgb.push_byte((col>>16).to_u8());rgb.push_byte(((col>>8)&255).to_u8());rgb.push_byte((col&255).to_u8())
+        }
+    }
+    move rgb
+}

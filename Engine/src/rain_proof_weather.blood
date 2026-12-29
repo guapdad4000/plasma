@@ -1,0 +1,225 @@
+namespace plasma
+
+fn rain_fixture(clear:bool)->(RainGround,RainWeather) fails {std.Malformed} {
+    let c=RainPatch {nx:48,nz:64,cell:0.05,origin:vec(-1.2,0.0,-1.6),
+        left:-1.5,right:1.4,pool:0.0,initial:0.003}
+    let w=rain_ground(c,861)?
+    let y=rain_ice_bed(w.road,RainGrate {at:V {},clear})?
+    let i=rain_index(c,V {})
+    y.layer[i].cold=0.74;y.layer[i].snow=0.009;y.layer[i].heat=0.96
+    y.layer[i+1].clay=0.81
+    rain_index_bed(mut y,mut w.road)?
+    let u=RainWeather {bed:move y,air:rain_air_patch(V {}),car:RainCar {x:0.0,z:0.0,gauge:0.57,axle:0.87}}
+    u.bed.initial=rain_inventory(w,u.bed)
+    (move w,move u)
+}
+fn rain_prove_catch() fails {std.Malformed} {
+    for i in 0u64..4 {
+        let j=RainJoint {}
+        let b=RainBox {r:V {z:1.57079633}}
+        if i==3 {j.straps[1].max_force=1.0}
+        for step in 1u64..321 {
+            if step==9 {
+                let impulse=[2.0f32,7.0,15.0,15.0][i]
+                rain_shock(mut j,impulse,-0.169)
+            }
+            rain_constrain(mut j,b,step,RAIN_DT)
+            rain_demand(j.angle>=0.0 && j.angle<=j.stop,4211)?
+            rain_demand(length(sub(rain_local_hinge(j,j.hinge),j.hinge))<0.0000001,4212)?
+        }
+        if i==0 {rain_demand(rain_links(j)==2 && j.angle==0.0,4213)?}
+        else if i==1 {rain_demand(rain_links(j)==1 && j.catches[0].open && j.angle==0.0,4214)?}
+        else {
+            rain_demand(j.first<j.both && j.both<j.taut && j.taut>0 && j.peak_angle<j.stop,4215)?
+            rain_demand(j.straps[1].broken==(i==3) && !j.straps[0].broken,4216)?
+        }
+    }
+}
+fn rain_prove_thaw() fails {std.Malformed} {
+    let (w,u)=rain_fixture(false)?
+    let i=rain_index(w.road.cfg,V {})
+    let snow=u.bed.layer[i].snow;let height=rain_bed(w.road,i)
+    rain_press(mut u.bed,mut w.road,i,0.86,0.0,false)
+    rain_press(mut u.bed,mut w.road,i+1,0.83,0.0,false)
+    rain_demand(rain_bed(w.road,i)<height && u.bed.layer[i].snow==snow,4220)?
+    rain_demand(u.bed.layer[i+1].plough>0.013,4221)?
+    let compact=u.bed.layer[i].compact
+    rain_snow_step(mut u.bed,mut w.road,0.25,0.0)
+    rain_demand(u.bed.layer[i].compact<compact && u.bed.fresh>0.0,4222)?
+    for n in 0u64..160 {rain_snow_step(mut u.bed,mut w.road,RAIN_DT,1.0)}
+    rain_demand(u.bed.layer[i].snow<snow && u.bed.melt>0.0,4223)?
+    let drift=rain_balance(w,u.bed)
+    rain_demand(drift<0.0000001 && drift> -0.0000001,4224)?
+}
+fn rain_prove_peel() fails {std.Malformed} {
+    let start=vec(-0.08,0.135,0.372)
+    let remote=vec(-0.08,0.115,4.5)
+    let ice=[RainShingle {p:start},RainShingle {p:remote}]
+    let ev=RainEvent {phase:RAIN_BEGIN,hit:RainTouch {body:4,p:V {},n:V {x:-1.0},impulse:2.0}}
+    rain_peel(mut ice,ev)
+    rain_demand(!ice[0].live && !ice[1].live,4310)?
+    ev.hit.impulse=12.0
+    rain_peel(mut ice,ev)
+    rain_demand(ice[0].live && !ice[1].live && ice[0].v.y>0.0,4311)?
+    rain_demand(length(sub(ice[0].p,start))==0.0 && length(sub(ice[1].p,remote))==0.0,4312)?
+    let v=ice[0].v
+    ev.hit.impulse=25.0
+    rain_peel(mut ice,ev)
+    rain_demand(length(sub(ice[0].v,v))==0.0,4313)?
+}
+fn rain_prove_grate() fails {std.Malformed} {
+    let (w,u)=rain_fixture(false)?
+    u.plates[0].live=true;u.plates[0].half=vec(0.24,0.021,0.45)
+    let covered=rain_occlusion(u.bed,w.road,w.graph,u.plates)
+    rain_demand(covered==1.0,4231)?
+    for k in 0u64..48 {rain_transport(mut u.bed,mut w.road,covered,k,RAIN_DT)}
+    rain_demand(u.bed.discharged==0.0,4232)?
+    u.plates[0].p.z+=1.0
+    let free=rain_occlusion(u.bed,w.road,w.graph,u.plates)
+    rain_demand(free==0.0,4233)?
+    for k in 0u64..48 {rain_transport(mut u.bed,mut w.road,free,k,RAIN_DT)}
+    rain_demand(u.bed.discharged>0.0 && u.bed.grate.rate>0.0,4234)?
+    let drift=rain_balance(w,u.bed)
+    rain_demand(drift<0.000001 && drift> -0.000001,4235)?
+}
+fn rain_prove_wheels() fails {std.Malformed} {
+    for j in 0u64..2 {
+        let (w,u)=rain_fixture(false)?
+        let c=u.car
+        let x=rain_axle(c,1)
+        if j==0 {
+            for frame in 0u64..100 {
+                rain_wheels(mut c,RainPedal {rear:1330.0,hold:true},mut w.road,mut u.bed,mut w.fx,mut u.weather,RAIN_DT,true)
+            }
+            let back=rain_index(w.road.cfg,rain_axle(c,3))
+            rain_demand(c.z==0.0 && c.wheels[3].spin_m>1.0 && u.bed.layer[back].rubber>0.0,4241)?
+            rain_demand(u.bed.layer[rain_index(w.road.cfg,x)].rubber==0.0 && c.smoke>0,4242)?
+        } else {
+            c.speed=3.8
+            for a in mut c.wheels {a.omega=c.speed/c.r}
+            for frame in 0u64..49 {
+                rain_wheels(mut c,RainPedal {brake:2900.0},mut w.road,mut u.bed,mut w.fx,mut u.weather,RAIN_DT,true)
+            }
+            rain_demand(c.wheels[1].locked>0.17 && c.speed<3.5 && c.drops>0,4243)?
+            rain_demand(u.bed.water_moved>0.0 && w.road.field[rain_index(w.road.cfg,x)].water<0.003,4244)?
+        }
+        let d=rain_balance(w,u.bed)
+        rain_demand(d<0.000001 && d> -0.000001,4245)?
+    }
+}
+fn rain_prove_wind() fails {std.Malformed} {
+    for direction in [-1.0f32,1.0] {
+        let (w,u)=rain_fixture(false)?
+        let p=V {y:1.34}
+        let car=RainCar {z:-28.0}
+        u.air.vent=RainSource {centre:p,outflow:V {x:direction*8.4}}
+        let v=RainStreak {p,seed:0.14}
+        let rain=[v,v]
+        rain_spray(mut w.fx,RainFleck {at:p,id:RAIN_DUST,hue:2.33,life:2.0,size:0.08})
+        for t in 0u64..61 {
+            rain_steer(mut u.air,car,RAIN_DT)
+            rain_air_particles(mut w.fx,u.air,mut w.road,RAIN_DT)
+            rain_trace_drops(mut rain,u.air,mut w.road,mut u.weather,mut w.fx,RAIN_DT)
+        }
+        rain_demand(rain_local_air(u.air,p).x*direction>1.0,4251)?
+        rain_demand(rain[0].p.x*direction>0.022 && w.fx.live[0].at.x*direction>0.022,4252)?
+    }
+}
+fn rain_prove_clock() fails {std.Malformed} {
+    let cuts=[RainWindow {first:8,end:22},RainWindow {first:26,end:38,steps:2}]
+    rain_check_windows(cuts,42)?
+    for i in 1u64..42 {
+        let t=rain_sample_at(cuts,i)
+        rain_demand(t>rain_sample_at(cuts,i-1) && rain_screen_at(cuts,t)==i,4261)?
+        let span=rain_exposure(cuts,i)
+        for k in 0u64..span {
+            let a=rain_audio_at(cuts,i,k.to_u32())
+            rain_demand(a>(i-1)*800 && a<=i*800 && (k+1!=span || a==i*800),4262)?
+        }
+    }
+    rain_demand(rain_sample_at(cuts,41)==98 && rain_exposure(cuts,12)==1 && rain_exposure(cuts,35)==2,4263)?
+    let invalid=try {rain_check_windows([cuts[0],RainWindow {first:11,end:39}],42)?;false} catch {std.Malformed {..}=>true}
+    rain_demand(invalid,4264)?
+}
+fn rain_prove_save() fails {std.Malformed} {
+    let (w,u)=rain_fixture(false)?
+    let data=std.bytes.Bytes.with_capacity(450000)
+    rain_shower(mut u,w.road,62)
+    for i in 0u64..23 {
+        if i==21 {rain_shock(mut u.joint,7.9,-0.17)}
+        rain_constrain(mut u.joint,w.prop,i,RAIN_DT)
+        rain_tick_road(mut w,mut u,RainPedal {rear:990.0,hold:true},RAIN_DT,true)
+        u.next+=1
+    }
+    let b=rain_pack_ground(w,81)
+    let w2=rain_unpack_ground(b.view_of(),81)?
+    rain_save_weather(mut data,u)
+    let r=RainRead {}
+    let u2=rain_restore_weather(mut r,data.view_of(),mut w2.road)?
+    rain_demand(r.at==data.len() && rain_links(u2.joint)==1,4271)?
+    for i in 0u64..10 {
+        rain_tick_road(mut w,mut u,RainPedal {front:200.0},RAIN_DT,true)
+        rain_tick_road(mut w2,mut u2,RainPedal {front:200.0},RAIN_DT,true)
+        u.next+=1;u2.next+=1
+    }
+    let a=rain_pack_ground(w,81);let c=rain_pack_ground(w2,81)
+    rain_save_weather(mut a,u);rain_save_weather(mut c,u2)
+    rain_demand(rain_identical(a.view_of(),c.view_of()),4272)?
+    let bad=RainRead {}
+    let cut=try {let _=rain_restore_weather(mut bad,data.view_of()[0..170],mut w2.road)?;false} catch {std.Malformed {..}=>true}
+    rain_demand(cut,4273)?
+}
+
+// Hold load, speed, moisture, brakes and tread geometry fixed. Paint
+// should extend a skid. Returning to asphalt must reproduce the first run.
+fn rain_brake_patch(surface:u32)->V fails {std.Malformed} {
+    let (w,u)=rain_fixture(false)?
+    for i in 0u64..w.road.field.len() {
+        u.bed.layer[i]=RainLayer {material:surface}
+        rain_rebuild(mut w.road,i,u.bed.layer[i])
+        w.road.field[i].water=0.004
+    }
+    let c=u.car;c.speed=3.6
+    for a in mut c.wheels {a.omega=c.speed/c.r}
+    let grip=rain_pressure(w.road,u.bed,rain_axle(c,1),c.tire)
+    for step in 0u64..45 {
+        rain_wheels(mut c,RainPedal {brake:3000.0},mut w.road,mut u.bed,mut w.fx,mut u.weather,RAIN_DT,false)
+    }
+    vec(grip.x,c.speed,c.wheels[1].locked)
+}
+fn rain_prove_paint() fails {std.Malformed} {
+    let a=rain_brake_patch(RAIN_ROAD)?
+    let b=rain_brake_patch(RAIN_PAINT)?
+    let back=rain_brake_patch(RAIN_ROAD)?
+    rain_demand(b.x<a.x && b.y>a.y && b.z>a.z,4291)?
+    rain_demand(length(sub(a,back))==0.0,4292)?
+}
+// Cross a previously wet print with the edge of a sliding contact. Rubber,
+// contact wear and transferred sole water are three separate channels.
+fn rain_prove_overlap() fails {std.Malformed} {
+    let (w,u)=rain_fixture(false)?
+    let p=vec(0.44,0.0,0.3)
+    let toe=rain_touch(w.road,1,RAIN_SOLE,p,V {},0.0,39.0,true)
+    toe.depth=0.0
+    w.bus.pairs[0].carried=rain_stamp(mut w.road,toe,p,true,0.00003)
+    let old=w.road.field.clone()
+    for j in 0u64..21 {
+        let centre=add(p,vec(0.118,0.0,-0.20+j.to_f32()*0.02))
+        rain_tire_stamp(mut u.bed,mut w.road,centre,0.118,-3.8,0.0,0.346,6401.0,0.02,0.71,RAIN_DT)
+    }
+    let inside=0u64;let edge=0u64
+    for i in 0u64..old.len() {
+        if old[i].stain==0.0 {continue}
+        let l=u.bed.layer[i]
+        rain_demand(old[i].stain==w.road.field[i].stain,4293)?
+        if l.rubber>0.005 {inside+=1}
+        if l.tread==0.0 && w.road.field[i].wear==old[i].wear {edge+=1}
+    }
+    rain_demand(inside>0 && edge>0,4294)?
+    let carry=RainWheel {moisture:0.79}
+    let next=vec(-0.661,0.0,-0.69)
+    let dest=rain_index(w.road.cfg,next)
+    w.road.field[dest].water=0.0
+    rain_tire_stamp(mut u.bed,mut w.road,next,0.118,0.0,0.0,0.346,0.0,0.009,carry.moisture,RAIN_DT)
+    rain_demand(u.bed.layer[dest].tread>0.0 && u.bed.layer[dest].rubber==0.0,4295)?
+}

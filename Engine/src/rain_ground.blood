@@ -1,0 +1,44 @@
+namespace plasma
+
+// The fixed-step world can be stepped and checkpointed without a renderer.
+struct RainGround {
+    tick:u64=0,rand:Stream=Stream {state:591473},
+    road:RainSurface=RainSurface {},bus:RainContacts=RainContacts {},graph:RainLattice=RainLattice {},
+    fx:RainSpray=RainSpray {},prop:RainBox=RainBox {},prior:[V;2]=[V {};2]
+}
+fn rain_ground(cfg:RainPatch,seed:u32)->RainGround fails {std.Malformed} {
+    let road=rain_surface(cfg)?
+    RainGround {rand:Stream {state:seed},road:move road,bus:rain_contacts(4)}
+}
+fn rain_step_shoe(mut w:RainGround,id:u64,point:V,yaw:f32,touching:bool,mass:f32) fails {std.Malformed} {
+    rain_sole_step(mut w,id,point,yaw,touching,mass,0,1.0/RAIN_FPS)?
+}
+fn rain_sole_step(mut w:RainGround,id:u64,point:V,yaw:f32,touching:bool,mass:f32,part:u32,dt:f32) fails {std.Malformed} {
+    if !(dt>0.0) || id>=2 || !(mass>0.0) || !mass.is_finite() || !valid_v(point) || !yaw.is_finite() {fail std.Malformed {at:4011}}
+    let v=if w.tick>0 {scale(sub(point,w.prior[id]),1.0/dt)} else {V {}}
+    let onset=touching && !w.bus.pairs[id].prior.active
+    // A kinematic actor supplies an estimated impulse, explicitly tagged
+    // separately from the box solver's measured change in momentum.
+    let impulse=if onset {mass*hi(0.31,-v.y)} else if touching {mass*9.81*dt} else {0.0f32}
+    let h=rain_touch(w.road,1+id.to_u32(),RAIN_SOLE,point,v,yaw,impulse,touching)
+    // The foot solver spans cracks. Report the supported sole plane,
+    // and retain the field depth under the point for wet pickup.
+    if touching {h.p.y=hi(h.p.y,point.y-0.001)}
+    rain_contact(mut w.bus,id,w.tick,part,h)?
+    if touching {
+        rain_mark(mut w.road,mut w.bus,id)
+        if onset {rain_fissure(mut w.graph,mut w.road,w.bus.events[w.bus.events.len()-1])}
+    }
+    w.prior[id]=point
+}
+fn rain_finish(mut w:RainGround,start:u64,drops:u64) fails {std.Malformed} {
+    for substep in 0u32..2 {
+        rain_box_substep(mut w.prop,mut w.road,mut w.graph,mut w.bus,w.tick,substep)?
+        rain_advance_blocks(mut w.graph,w.road,w.prop,mut w.bus,w.tick,substep,1.0/120.0)?
+    }
+    rain_fall(mut w.fx,mut w.road,1.0/RAIN_FPS)
+    for k in start..w.bus.events.len() {rain_emit(mut w.fx,w.bus.events[k],mut w.rand)}
+    rain_drops(mut w.fx,mut w.road,mut w.rand,drops,w.tick)
+    rain_runoff(mut w.road)
+    w.tick+=1
+}

@@ -1,0 +1,43 @@
+namespace plasma
+
+// Integer camera time. Each sample owns the interval (previous, current].
+// A 1:4 window advances one physical step per exposure, including its first.
+const RAIN_RATE:f32=240.0
+const RAIN_DT:f32=1.0/240.0
+@derive(Copy)
+struct RainWindow {first:u64=0,end:u64=0,steps:u64=1}
+fn rain_check_windows(cuts:[RainWindow],last:u64) fails {std.Malformed} {
+    let end=1u64
+    for span in cuts {
+        if span.first<end || span.end<=span.first || span.end>last ||
+          span.steps<1 || span.steps>4 {fail std.Malformed {at:4201}}
+        end=span.end
+    }
+}
+fn rain_sample_at(cuts:[RainWindow],frame:u64)->u64 {
+    let at=4*frame
+    for span in cuts {
+        if frame<span.first {break}
+        let upper=if frame+1<span.end {frame+1} else {span.end}
+        at-=(upper-span.first)*(4-span.steps)
+    }
+    at
+}
+fn rain_exposure(cuts:[RainWindow],frame:u64)->u64 {
+    if frame==0 {return 1}
+    rain_sample_at(cuts,frame)-rain_sample_at(cuts,frame-1)
+}
+fn rain_screen_at(cuts:[RainWindow],step:u64)->u64 {
+    let a=0u64;let b=step+1
+    while a<b {
+        let mid=(a+b)/2
+        if rain_sample_at(cuts,mid)<step {a=mid+1} else {b=mid}
+    }
+    a
+}
+// Return the exact boundary for a contact in a 48 kHz 60p presentation.
+// A substep is not a duplicate exposure and is never simulated twice.
+fn rain_audio_at(cuts:[RainWindow],frame:u64,part:u32)->u64 {
+    if frame==0 {return 0}
+    (frame-1)*800+(part.to_u64()+1)*800/rain_exposure(cuts,frame)
+}

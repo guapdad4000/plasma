@@ -1,0 +1,32 @@
+namespace plasma
+
+test "RainWeather load sharing, hinge seating and two check straps" {
+    assert try {rain_prove_catch()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather snow density, clay rut, refilling and melt conservation" {
+    assert try {rain_prove_thaw()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather obstructing and clearing a drain preserves stored water and outflow" {
+    assert try {rain_prove_grate()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather a local ice sheet releases once at its actual resting pose" {
+    assert try {rain_prove_peel()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather wheel torque, parked burnout and sliding brake" {
+    assert try {rain_prove_wheels()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather reversing a local jet turns spray and mist" {
+    assert try {rain_prove_wind()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather monotone substep timing, sound boundaries and inverse lookup" {
+    assert try {rain_prove_clock()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather continuation midway through a release" {
+    assert try {rain_prove_save()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather identical brake pressure on wet paint and asphalt" {
+    assert try {rain_prove_paint()?;true} catch {std.Malformed {..}=>false}
+}
+test "RainWeather tire crosses the edge of a shoe print and carries the tread" {
+    assert try {rain_prove_overlap()?;true} catch {std.Malformed {..}=>false}
+}

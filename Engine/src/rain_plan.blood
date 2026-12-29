@@ -1,0 +1,110 @@
+namespace plasma
+
+// Versioned, line-oriented SI inputs. No scene paths, shaders, scripts or
+// camera state are executed by a Rainline plan. Timed cues are half open.
+fn rain_xz(w:[str],i:u64)->V fails {std.Malformed} {
+    vec(within(w[i],-10000.0,10000.0)?,0.0,within(w[i+1],-10000.0,10000.0)?)
+}
+fn rain_page_number(word:str)->i32 fails {std.Malformed} {
+    let value=within(word,-16384.0,16384.0)?
+    let page=value.to_i32()
+    rain_demand(page.to_f32()==value,4321)?
+    page
+}
+fn rain_directive(mut p:RainPlan,w:[str]) fails {std.Malformed,std.Overflow} {
+    let op=w[0];let n=w.len()
+    if op=="frames" && n==2 {p.frames=whole(w[1],1,36000)?}
+    else if op=="seed" && n==2 {p.seed=whole(w[1],1,4294967295)?.to_u32()}
+    else if op=="pages" && n==2 {p.pages=whole(w[1],1,2048)?}
+    else if op=="drops" && n==2 {p.drops=whole(w[1],0,20000)?}
+    else if op=="patch" && n==6 {
+        p.patch.nx=whole(w[1],16,1024)?;p.patch.nz=whole(w[2],16,1024)?
+        p.patch.cell=within(w[3],0.005,2.0)?;p.patch.origin=rain_xz(w,4)?
+    } else if op=="road" && n==5 {
+        p.patch.left=within(w[1],-10000.0,10000.0)?;p.patch.right=within(w[2],-10000.0,10000.0)?
+        p.patch.rise=within(w[3],0.0,5.0)?;p.patch.line=within(w[4],-10000.0,10000.0)?
+    } else if op=="water" && n==6 {
+        p.patch.initial=within(w[1],0.0,1.0)?;p.patch.pool=within(w[2],0.0,1.0)?
+        p.patch.precip=within(w[3],0.0,0.05)?;p.patch.basin=rain_xz(w,4)?
+    } else if op=="inlet" && n==5 {
+        p.inlet.at=rain_xz(w,1)?;p.inlet.capacity=within(w[3],0.0,1.0)?;p.inlet.feed=within(w[4],0.0,1.0)?
+    } else if op=="climate" && n==4 {
+        p.snow_rate=within(w[1],0.0,0.05)?;p.thaw_rate=within(w[2],0.0,0.05)?;p.heat=within(w[3],0.0,100.0)?
+    } else if op=="bed" && (n==9 || n==10) {
+        p.zones.push(RainZone {at:rain_xz(w,1)?,half:rain_xz(w,3)?,snow:within(w[5],0.0,1.0)?,
+            cold:within(w[6],0.0,1.0)?,clay:within(w[7],0.0,1.0)?,heat:within(w[8],0.0,1.0)?,
+            edge:if n==10 {within(w[9],0.0,1.0)?} else {0.0f32}})
+    } else if op=="wind" && n==4 {p.wind=docvec4(w,1,-100.0,100.0)?}
+    else if op=="vent" && n==9 {
+        let i=whole(w[1],0,1)?
+        p.jets[i]=RainSource {centre:docvec4(w,2,-10000.0,10000.0)?,outflow:docvec4(w,5,-100.0,100.0)?,
+            falloff:within(w[8],0.0,500.0)?}
+    } else if op=="actor" && (n==3 || n==6) {
+        rain_demand((w[1]=="stride" || w[1]=="fixed") && (w[2]=="left" || w[2]=="right" || w[2]=="free"),4322)?
+        if n==6 {rain_demand(w[2]!="free",4323)?;p.throw=docvec4(w,3,-80.0,80.0)?}
+        p.stride=w[1]=="stride"
+        p.grip=if w[2]=="left" {2u32} else if w[2]=="right" {1u32} else {0u32}
+    } else if op=="car" && n==5 {
+        let v=rain_xz(w,1)?
+        p.car=RainCar {x:v.x,z:v.z,axle:within(w[3],0.1,8.0)?,gauge:within(w[4],0.1,4.0)?}
+    } else if op=="drive" && n==7 {
+        let pedal=RainPedal {front:within(w[3],0.0,30000.0)?,rear:within(w[4],0.0,30000.0)?,
+            brake:within(w[5],0.0,30000.0)?,hold:docflag4(w[6])?}
+        p.pedals.push(RainDrive {first:whole(w[1],0,35999)?,end:whole(w[2],1,36000)?,pedal})
+    } else if op=="case" && n==8 {
+        p.release=whole(w[1],1,35999)?
+        p.box.at=docvec4(w,2,-10000.0,10000.0)?;p.box.v=docvec4(w,5,-80.0,80.0)?
+    } else if op=="curb" && n==2 {p.curb=whole(w[1],0,256)?}
+    else if op=="ice" && n==5 {
+        let i=whole(w[1],0,1)?
+        p.ice[i].p=docvec4(w,2,-10000.0,10000.0)?
+    } else if op=="catch" && n==4 {
+        let i=whole(w[1],0,1)?
+        p.joint.catches[i].force_max=within(w[2],0.01,1000000.0)?
+        p.joint.catches[i].torque_max=within(w[3],0.01,1000000.0)?
+    } else if op=="strap" && n==4 {
+        let i=whole(w[1],0,1)?
+        p.joint.straps[i].length=within(w[2],0.01,10.0)?
+        p.joint.straps[i].max_force=within(w[3],0.01,1000000.0)?
+    } else if op=="step" && n==10 {
+        let foot=RainFoot {p:rain_xz(w,4)?,yaw:within(w[8],-6.284,6.284)?,mass:within(w[9],0.1,2000.0)?,down:true}
+        p.steps.push(RainPlant {side:whole(w[1],0,1)?,first:whole(w[2],0,35999)?,end:whole(w[3],1,36000)?,foot,to:rain_xz(w,6)?})
+    } else if op=="slow" && n==4 {
+        p.cuts.push(RainWindow {first:whole(w[1],1,35999)?,end:whole(w[2],2,36000)?,steps:whole(w[3],1,4)?})
+    } else if op=="move" && n==4 {
+        let page=RainPage {x:rain_page_number(w[2])?,z:rain_page_number(w[3])?}
+        p.moves.push(RainMove {frame:whole(w[1],0,35999)?,page})
+    } else {fail std.Malformed {at:4322}}
+}
+
+fn rain_parse(text:str)->RainPlan fails {std.Malformed} {
+    rain_demand(text.len()<=262144,4320)?
+    let p=RainPlan {};let row=0u64;let header=false
+    let seen:Vec<str> = []
+    for line in std.text.lines(text) {
+        row+=1
+        let s=std.text.trim(line)
+        if s=="" || std.text.starts_with(s,"#") {continue}
+        if !header {rain_demand(s=="RAINLINE 1",row)?;header=true;continue}
+        rain_demand(s.len()<=1024,row)?
+        let words=std.text.split_whitespace(s)
+        rain_demand(words.len()>0,row)?
+        let op=words[0]
+        if op!="step" && op!="slow" && op!="bed" && op!="drive" && op!="move" {
+            let id="$op"
+            if op=="vent" || op=="ice" || op=="catch" || op=="strap" {
+                rain_demand(words.len()>=2 && (words[1]=="0" || words[1]=="1"),row)?
+                let i=words[1];id="$op $i"
+            }
+            rain_demand(!seen.contains(id),row)?
+            seen.push(move id)
+        }
+        try {rain_directive(mut p,words.view_of())?} catch {
+            std.Malformed {..}=>{fail std.Malformed {at:row}}
+            std.Overflow {..}=>{fail std.Malformed {at:row}}
+        }
+    }
+    rain_demand(header,0)?
+    rain_validate(p)?
+    move p
+}

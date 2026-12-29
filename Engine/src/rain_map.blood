@@ -1,0 +1,247 @@
+namespace plasma
+
+// Orthographic readout. Longitudinal Z runs right, X runs down. Colors come
+// from the live solver buffers. No graphics device, camera or extra tick.
+const RAIN_INK:u32=0x0b1017
+const RAIN_TEXT:u32=0xeef3f4
+const RAIN_SUB:u32=0x99aebf
+const RAIN_AQUA:u32=0x62eccf
+const RAIN_AMBER:u32=0xffbb5a
+const RAIN_RED:u32=0xff4f5f
+@derive(Copy)
+struct RainChart {left:f32=0.0,top:f32=0.0,scale_m:f32=0.0,origin:V=V {}}
+fn rain_chart(c:RainPatch)->RainChart {
+    let scale_m=lo(816.0/(c.cell*c.nz.to_f32()),570.0/(c.cell*c.nx.to_f32()))
+    RainChart {left:448.0-0.5*c.cell*c.nz.to_f32()*scale_m,top:392.0-0.5*c.cell*c.nx.to_f32()*scale_m,scale_m,origin:c.origin}
+}
+fn rain_xy(m:RainChart,v:V)->V {
+    vec(m.left+(v.z-m.origin.z)*m.scale_m,m.top+(v.x-m.origin.x)*m.scale_m,0.0)
+}
+fn rain_segment(mut p:Pad4,m:RainChart,a:V,b:V,col:u32,weight:f32,opacity:u32) {
+    let x=rain_xy(m,a);let y=rain_xy(m,b)
+    if x.x<34.0 || x.x>862.0 || x.y<102.0 || x.y>682.0 ||
+       y.x<34.0 || y.x>862.0 || y.y<102.0 || y.y>682.0 {return}
+    line4(mut p,x.x,x.y,y.x,y.y,weight,col,opacity)
+}
+fn rain_quad(mut p:Pad4,m:RainChart,points:[V],col:u32,weight:f32) {
+    for i in 0u64..4 {rain_segment(mut p,m,points[i],points[(i+1)%4],col,weight,247)}
+}
+fn rain_outline(mut p:Pad4,m:RainChart,center:V,half:V,angle:f32,col:u32,weight:f32) {
+    let a=turn(V {x:half.x},angle);let b=turn(V {z:half.z},angle)
+    rain_quad(mut p,m,[add(center,add(a,b)),add(center,sub(a,b)),sub(center,add(a,b)),add(center,sub(b,a))],col,weight)
+}
+fn rain_alpha(x:f32)->u32 {(255.0*sat(x)).to_u32()}
+fn rain_pigment(q:RainSoil,t:RainTile,l:RainLayer)->u32 {
+    let c=if q.id==RAIN_CURB {0x888383u32} else if q.id==RAIN_WALK {0x535660u32}
+        else if q.id==RAIN_PAINT {0xffc069u32} else {0x242e39u32}
+    c=mix4(c,0xca6940,rain_alpha(l.clay-5.0*l.plough))
+    c=mix4(c,0x166894,rain_alpha(0.9*t.water*92.0))
+    c=mix4(c,0x5cc6e8,rain_alpha(0.36*sat(t.water*45.0)+0.35*t.foam+lo(0.23,absf(t.wave)*2.1)*sat(t.water*550.0)))
+    c=mix4(c,0xd1e5eb,rain_alpha(0.82*sat(l.snow*370.0)*(1.0-0.58*l.compact)))
+    c=mix4(c,0x030912,rain_alpha(0.97*l.rubber+0.75*l.tread+0.56*l.compact+0.93*t.gap))
+    mix4(c,0xff8670,rain_alpha(1.86*t.wear+t.stain))
+}
+fn rain_plane_map(mut p:Pad4,m:RainChart,r:Rainline) {
+    let s=r.ground.road;let c=s.cfg
+    let pitch=c.cell*m.scale_m
+    for ix in 0u64..c.nx {
+        let y=(m.top+pitch*ix.to_f32()).round().to_i32()
+        let bottom=(m.top+pitch*(ix+1).to_f32()).round().to_i32()
+        for iz in 0u64..c.nz {
+            let i=iz*c.nx+ix
+            let ink=rain_pigment(s.soil[i],s.field[i],r.weather.bed.layer[i])
+            let x=(m.left+pitch*iz.to_f32()).round().to_i32()
+            let end=(m.left+pitch*(iz+1).to_f32()).round().to_i32()
+            rect4(mut p,x,y,end-x,bottom-y,0,ink,255)
+        }
+    }
+    // Show tile boundaries at their actual address, never in screen space.
+    let dx=c.cell*c.nx.to_f32();let dz=c.cell*c.nz.to_f32()
+    for x in 0u64..(c.nx/RAIN_SIDE+1) {
+        let a=add(c.origin,V {x:(x*RAIN_SIDE).to_f32()*c.cell})
+        rain_segment(mut p,m,a,add(a,V {z:dz}),0xc1eaff,0.75,38)
+    }
+    for z in 0u64..(c.nz/RAIN_SIDE+1) {
+        let a=add(c.origin,V {z:(z*RAIN_SIDE).to_f32()*c.cell})
+        rain_segment(mut p,m,a,add(a,V {x:dx}),0xc1eaff,0.75,38)
+    }
+    for i in r.weather.bed.slots {
+        let pos=rain_point(c,i)
+        let blocked= !r.weather.bed.grate.clear && rain_slot_covered(pos,r.ground.graph,r.weather.plates)
+        let color=if blocked {RAIN_RED} else {RAIN_AQUA}
+        let at=rain_xy(m,pos)
+        disc4(mut p,at.x,at.y,lo(3.2,hi(0.76,pitch*0.33)),color,245)
+    }
+    for seam in r.ground.graph.seams {rain_segment(mut p,m,seam.a,seam.b,RAIN_INK,1.6,250)}
+    for b in r.ground.graph.blocks {
+        if !rain_inside(c,b.at) {continue}
+        rain_outline(mut p,m,b.at,b.half,b.angle.y,if b.stage==0 {0x293444u32} else {RAIN_AMBER},if b.stage==0 {1.1f32} else {2.6f32})
+    }
+    for ice in r.weather.plates {
+        if ice.p.y<999.0 && rain_inside(c,ice.p) {rain_outline(mut p,m,ice.p,ice.half,ice.yaw,0xf2ffff,2.2)}
+    }
+    for q in r.ground.fx.live {
+        if q.id==RAIN_DUST || !rain_inside(c,q.at) {continue}
+        let at=rain_xy(m,q.at)
+        let color=if q.id==RAIN_SPARK || q.id==RAIN_STONE {RAIN_AMBER} else {0xe6f9ffu32}
+        disc4(mut p,at.x,at.y,within4(q.size*m.scale_m,0.65,3.0),color,rain_alpha(1.0-q.age/hi(q.life,0.00001)))
+    }
+}
+fn rain_body_map(mut p:Pad4,m:RainChart,r:Rainline,plan:RainPlan) {
+    let c=r.ground.road.cfg;let car=r.weather.car
+    if car.present {
+        for i in 0u64..4 {
+            let axle=rain_axle(car,i)
+            if !rain_inside(c,axle) {continue}
+            let opp=rain_axle(car,i^1)
+            if i%2==0 {rain_segment(mut p,m,axle,opp,RAIN_RED,1.75,190)}
+            rain_outline(mut p,m,axle,vec(car.tire,0.0,car.r),0.0,RAIN_RED,3.1)
+            let pos=rain_xy(m,axle)
+            disc4(mut p,pos.x,pos.y,4.1,RAIN_RED,254)
+            disc4(mut p,pos.x,pos.y,1.9,RAIN_TEXT,254)
+            let mark=add(axle,V {z:car.r*car.wheels[i].angle.sin()})
+            rain_segment(mut p,m,add(mark,V {x:-car.tire}),add(mark,V {x:car.tire}),RAIN_AMBER,2.4,255)
+        }
+    }
+    let box=r.ground.prop;let j=r.weather.joint
+    if (plan.release>0 || box.mode!=0) && rain_inside(c,box.at) {
+        let rot=rain_box_basis(box.r)
+        let half=box.half
+        let h=half.y;let z=half.z
+        let corners=[vec(0.0,-h,z),vec(0.0,h,z),vec(0.0,h,-z),vec(0.0,-h,-z)]
+        let base=[V {};4];let top=[V {};4]
+        for k in 0u64..4 {
+            base[k]=add(box.at,basis_mul(rot,corners[k]))
+            top[k]=add(box.at,basis_mul(rot,rain_local_hinge(j,corners[k])))
+        }
+        rain_quad(mut p,m,base,RAIN_AMBER,3.8)
+        rain_quad(mut p,m,top,RAIN_TEXT,1.8)
+        for k in 0u64..2 {
+            let a=add(box.at,basis_mul(rot,rain_anchor(j,k,true)))
+            let b=add(box.at,basis_mul(rot,rain_anchor(j,k,false)))
+            if !j.straps[k].broken {rain_segment(mut p,m,a,b,RAIN_AMBER,1.6,240)}
+        }
+    }
+    for e in r.ground.bus.events {
+        if e.phase!=RAIN_BEGIN || !rain_inside(c,e.hit.p) {continue}
+        let at=rain_xy(m,e.hit.p)
+        if e.hit.shape==RAIN_SOLE {
+            rain_outline(mut p,m,e.hit.p,vec(0.067,0.0,0.146),e.hit.angle,0xffb3ae,1.35)
+        } else if e.hit.body!=4 {continue}
+        if r.ground.tick>=e.tick+20 {continue}
+        let radius=15.0+0.68*(r.ground.tick-e.tick).to_f32()
+        disc4(mut p,at.x,at.y,radius,RAIN_RED,50)
+        disc4(mut p,at.x,at.y,4.6,RAIN_TEXT,254)
+    }
+    // Wind at chest height, sampled over the moving chart.
+    for iy in 0u64..8 {
+        for ix in 0u64..12 {
+            let at=add(c.origin,vec((iy.to_f32()+0.5)*c.nx.to_f32()*c.cell/8.0,1.34,(ix.to_f32()+0.5)*c.nz.to_f32()*c.cell/12.0))
+            let a=rain_local_air(r.weather.air,at)
+            let v=vec(a.x,0.0,a.z)
+            if length(v)<0.045 {continue}
+            let tail=scale(unit(v),lo(23.0,4.0+11.0*length(v))/m.scale_m)
+            let end=add(at,tail)
+            rain_segment(mut p,m,at,end,RAIN_AQUA,1.65,200)
+            rain_segment(mut p,m,end,sub(end,scale(turn(tail,0.53),0.38)),RAIN_AQUA,1.4,210)
+            rain_segment(mut p,m,end,sub(end,scale(turn(tail,-0.53),0.38)),RAIN_AQUA,1.4,210)
+        }
+    }
+}
+
+fn rain_decimal(value:f32)->str {
+    let x=(absf(value)*100.0).round().to_u64()
+    let a=x/100;let b=x/10%10;let c=x%10
+    if value<0.0 && x>0 {"-$a.$b$c"} else {"$a.$b$c"}
+}
+fn rain_pair_map(mut p:Pad4,y:i32,key:str,value:str,color:u32) {
+    label4(mut p,910,y,2,RAIN_SUB,key)
+    right4(mut p,1237,y,3,color,value)
+}
+fn rain_meter(mut p:Pad4,r:Rainline,plan:RainPlan) {
+    let u=r.weather;let m=rain_observe(r.ground)
+    let frame=r.ground.tick-1;let n=u.next-1
+    let rate=rain_exposure(plan.cuts.view_of(),frame)
+    let world=rain_decimal(n.to_f32()/240.0);let screen=rain_decimal(frame.to_f32()/60.0)
+    label4(mut p,38,45,5,RAIN_TEXT,"Plasma    /    Rainline")
+    label4(mut p,40,74,1,RAIN_SUB,"SURFACE INSPECTOR     +Z  RIGHT     +X  DOWN")
+    right4(mut p,1239,44,4,RAIN_TEXT,"Frame $frame    /    Sample $n")
+    right4(mut p,1238,73,2,RAIN_SUB,"$screen s on screen     $world s in world     240 Hz")
+    rect4(mut p,40,90,1200,1,0,0x415569,255)
+    let level=rain_decimal(u.bed.grate.level*1000.0);let water=rain_decimal(m.water_l)
+    let melt=rain_decimal(u.bed.melt.to_f32()*1000.0);let cover=(u.bed.grate.cover*100.0).round().to_u64()
+    let flow=rain_decimal(u.bed.grate.rate*1000.0);let wind=rain_decimal(length(u.air.sensed))
+    let count=r.ground.bus.events.len();let steps=m.steps;let slept=r.atlas.pages.len()
+    let open=r.ground.graph.opened;let impulse=rain_decimal(u.wall_impulse);let links=rain_links(u.joint)
+    let angle=rain_decimal(u.joint.angle*360.0/TAU);let speed=rain_decimal(u.car.speed)
+    let spray=u.car.drops;let rear=rain_decimal(hi(u.car.wheels[2].spin_m,u.car.wheels[3].spin_m))
+    label4(mut p,910,127,7,RAIN_AQUA,"01     WATER + AIR")
+    rain_pair_map(mut p,160,"Active water","$water L",RAIN_TEXT)
+    rain_pair_map(mut p,190,"Meltwater","$melt L",RAIN_TEXT)
+    rain_pair_map(mut p,220,"Inlet blocked","$cover%",if cover>0 {RAIN_RED} else {RAIN_TEXT})
+    rain_pair_map(mut p,250,"Inlet depth","$level mm",RAIN_TEXT)
+    rain_pair_map(mut p,280,"Drain flow","$flow L/s",RAIN_TEXT)
+    rain_pair_map(mut p,310,"Wind at probe","$wind m/s",RAIN_TEXT)
+    rect4(mut p,910,331,328,1,0,0x273644,255)
+    label4(mut p,910,361,7,RAIN_AMBER,"02     CONTACT")
+    rain_pair_map(mut p,393,"Footfalls","$steps",RAIN_TEXT)
+    rain_pair_map(mut p,423,"Curb impulse","$impulse N s",RAIN_TEXT)
+    rain_pair_map(mut p,453,"Broken welds","$open",RAIN_TEXT)
+    rain_pair_map(mut p,483,"Closed catches","$links / 2",RAIN_TEXT)
+    rain_pair_map(mut p,513,"Lid angle","$angle deg",RAIN_TEXT)
+    rect4(mut p,910,533,328,1,0,0x273644,255)
+    label4(mut p,910,564,7,RAIN_RED,"03     TRACTION")
+    rain_pair_map(mut p,596,"Road speed","$speed m/s",RAIN_TEXT)
+    rain_pair_map(mut p,626,"Rear wheel spin","$rear m",RAIN_TEXT)
+    rain_pair_map(mut p,656,"Spray emitted","$spray",RAIN_TEXT)
+    let keys=["Water","Snow","Clay","Contact","Wheel","Air","Curb"]
+    let colors=[0x439ce3u32,0xd1e5eb,0xca6940,0xff9a89,RAIN_RED,RAIN_AQUA,RAIN_AMBER]
+    for i in 0u64..7 {
+        let x=45+115*i.to_i32()
+        disc4(mut p,x.to_f32(),710.0,4.6,colors[i],255)
+        label4(mut p,x+13,715,2,RAIN_TEXT,keys[i])
+    }
+    right4(mut p,1237,715,2,RAIN_SUB,"$slept sleeping pages")
+    rect4(mut p,40,738,1200,1,0,0x415569,255)
+    label4(mut p,40,770,7,RAIN_SUB,"CONTACT ONSETS")
+    label4(mut p,230,770,2,RAIN_TEXT,"$count events")
+    let timing=if rate==1 {"1 physical sample this frame"} else {"$rate physical samples this frame"}
+    right4(mut p,1238,770,2,RAIN_TEXT,timing)
+    let span=1198.0f32/plan.frames.to_f32()
+    rect4(mut p,40,787,1200,40,0,0x172433,255)
+    for cut in plan.cuts {
+        if cut.steps==4 {continue}
+        let x=40+(span*cut.first.to_f32()).round().to_i32()
+        let w=(span*(cut.end-cut.first).to_f32()).round().to_i32()
+        rect4(mut p,x,787,w,40,0,RAIN_AMBER,59)
+    }
+    for event in r.ground.bus.events {
+        if event.phase!=RAIN_BEGIN {continue}
+        let x=40+(span*event.tick.to_f32()).round().to_i32()
+        let h=4+(sat(event.hit.impulse*0.036)*34.0).round().to_i32()
+        let color=if event.hit.shape==RAIN_SOLE {RAIN_AQUA} else {RAIN_AMBER}
+        rect4(mut p,x,827-h,3,h,0,color,255)
+    }
+    let cursor=40+(span*frame.to_f32()).round().to_i32()
+    rect4(mut p,cursor,783,2,48,0,RAIN_RED,255)
+    let last=plan.frames-1
+    label4(mut p,40,853,1,RAIN_SUB,"0")
+    center4(mut p,640,853,1,RAIN_SUB,"AMBER BAND   /   RETIMED EXPOSURES")
+    right4(mut p,1239,853,1,RAIN_SUB,"$last")
+}
+fn rain_map(r:Rainline,plan:RainPlan)->std.bytes.Bytes fails {std.Malformed} {
+    rain_demand(r.ground.tick>0,4372)?
+    let p=pad4_init()?
+    p.w=1280;p.h=880;p.pixels=Vec.filled(1280*880,RAIN_INK)
+    let m=rain_chart(r.ground.road.cfg)
+    rain_plane_map(mut p,m,r)
+    rain_body_map(mut p,m,r,plan)
+    rain_meter(mut p,r,plan)
+    rgb8(p.pixels)
+}
+fn rain_png(rgb:[u8],width:u64,height:u64,path:str) needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    let bytes=png_header(width,height,1)
+    let data=png_frame(rgb,width,height,0,1,60)?
+    bytes.push_bytes(data.view_of())
+    rain_write(path,bytes.view_of())?
+}

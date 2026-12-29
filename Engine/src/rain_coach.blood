@@ -1,0 +1,136 @@
+namespace plasma
+
+// Optional bodywork for a street shot. It follows suspension heave and
+// pitch. The four tire contacts remain the only chassis physics inputs.
+const RAIN_ENAMEL:u32=0xb61220
+const RAIN_GARNET:u32=0x670d1e
+const RAIN_HIGHLIGHT:u32=0xfa3d2a
+const RAIN_TRIM:u32=0x141622
+const RAIN_GLASS_TINT:u32=0x162d41
+fn rain_panel_point(body:RainHull,p:V)->V {add(body.at,basis_mul(body.r,p))}
+fn rain_panel(mut g:RainPlate,h:RainHull,a:V,b:V,c:V,d:V,col:u32) {
+    let n=unit(basis_mul(h.r,cross(sub(b,a),sub(d,a))))
+    if dot(g.basis.z,n)<0.0 {n=scale(n,-1.0)}
+    rain_face(mut g,rain_panel_point(h,a),rain_panel_point(h,b),rain_panel_point(h,c),rain_panel_point(h,d),
+        rain_light(col,n,g.basis.z))
+}
+fn rain_trim(mut g:RainPlate,h:RainHull,a:V,b:V,r:f32,col:u32) {
+    rain_beam(mut g,rain_panel_point(h,a),rain_panel_point(h,b),r,col)
+}
+fn rain_window(mut g:RainPlate,h:RainHull,a:V,b:V,c:V,d:V) {
+    // Slight sky gradient follows the incline of each glass panel.
+    for k in 0u64..24 {
+        let x=k.to_f32()/24.0;let y=x+1.0/24.0
+        let col=mix4(0x070c17,0x43647a,rain_alpha(0.16+0.66*x))
+        rain_panel(mut g,h,mix(a,d,x),mix(b,c,x),mix(b,c,y),mix(a,d,y),col)
+    }
+    rain_trim(mut g,h,a,b,0.012,RAIN_TRIM);rain_trim(mut g,h,b,c,0.016,RAIN_TRIM)
+    rain_trim(mut g,h,c,d,0.013,RAIN_TRIM);rain_trim(mut g,h,d,a,0.016,RAIN_TRIM)
+}
+fn rain_arch(mut g:RainPlate,h:RainHull,x:f32,z:f32,radius:f32) {
+    let d=if x<0.0 {-0.012f32} else {0.012f32}
+    for k in 0u64..24 {
+        let a=PI*k.to_f32()/24.0;let b=a+PI/24.0
+        let start=vec(x,radius*a.sin(),z+radius*a.cos())
+        let end=vec(x,radius*b.sin(),z+radius*b.cos())
+        let p=vec(x,0.404,start.z);let q=vec(x,0.404,end.z)
+        rain_panel(mut g,h,start,end,q,p,RAIN_ENAMEL)
+        rain_trim(mut g,h,add(start,V {x:d}),add(end,V {x:d}),0.013,RAIN_TRIM)
+        rain_trim(mut g,h,add(start,V {y:0.019}),add(end,V {y:0.019}),0.006,RAIN_HIGHLIGHT)
+    }
+}
+fn rain_coupe(mut g:RainPlate,c:RainCar) {
+    let h=RainHull {at:vec(c.x,c.r+c.rise,c.z),r:euler(c.pitch,0.0,0.0)}
+    let w=c.gauge+c.tire;let a=c.axle;let r=c.r+0.042
+    let nose=a+0.648;let tail=a+0.585
+    let front=0.60*a;let back= -1.108*a
+    let high=0.901f32;let low=0.476f32
+    let lead=0.004f32;let trail= -0.633*a
+    // Low nose with recessed lamps and a full-width lower splitter.
+    rain_detail(mut g,h,vec(0.0,0.095,0.0),vec(w*0.767,0.232,a+0.512),RAIN_TRIM)
+    rain_detail(mut g,h,vec(0.0,0.203,0.0),vec(w*0.85,0.175,a+0.46),RAIN_ENAMEL)
+    rain_detail(mut g,h,vec(0.0,0.153,nose-0.12),vec(w*0.95,0.239,0.119),RAIN_ENAMEL)
+    rain_detail(mut g,h,vec(0.0,0.155,0.0),vec(w,0.247,a-r),RAIN_ENAMEL)
+    rain_detail(mut g,h,vec(0.0,-0.103,0.0),vec(w+0.012,0.043,a-r+0.011),RAIN_TRIM)
+    rain_detail(mut g,h,vec(0.0,-0.094,nose-0.043),vec(w*0.96,0.056,0.117),RAIN_TRIM)
+    rain_detail(mut g,h,vec(0.0,0.255,nose),vec(w*0.911,0.091,0.012),0x0b0b14)
+    rain_detail(mut g,h,vec(0.0,0.022,nose),vec(w*0.69,0.071,0.021),0x080913)
+    for i in 0u64..5 {
+        rain_detail(mut g,h,vec(0.0,0.028*i.to_f32()-0.032,nose+0.023),vec(0.68*w,0.004,0.006),0x505669)
+    }
+    for i in 0u64..11 {
+        let x=(i.to_f32()-5.0)*0.058*w
+        rain_detail(mut g,h,vec(x,0.249,nose+0.014),vec(0.009,0.077,0.006),0x646b75)
+    }
+    rain_detail(mut g,h,vec(0.0,0.259,nose+0.022),vec(0.026,0.041,0.005),RAIN_BRASS)
+    rain_detail(mut g,h,vec(0.0,0.145,-tail+0.09),vec(w*0.968,0.247,0.125),RAIN_GARNET)
+    rain_detail(mut g,h,vec(0.0,0.263,-tail-0.036),vec(w*0.947,0.069,0.011),RAIN_TRIM)
+    rain_detail(mut g,h,vec(0.0,0.255,-tail-0.048),vec(w*0.933,0.017,0.012),
+        if c.brake>0.0 {0xff5e39u32} else {0xcc1820u32})
+    rain_detail(mut g,h,vec(0.0,0.464,-tail+0.018),vec(w*0.907,0.022,0.069),RAIN_GARNET)
+    // Hood, trunk and continuous shoulder line.
+    rain_panel(mut g,h,vec(-w*0.81,low,front),vec(w*0.81,low,front),
+        vec(w*0.83,0.397,nose),vec(-w*0.83,0.397,nose),RAIN_ENAMEL)
+    rain_panel(mut g,h,vec(-w*0.84,low,back),vec(w*0.84,low,back),
+        vec(w*0.82,0.428,-tail),vec(-w*0.82,0.428,-tail),RAIN_ENAMEL)
+    rain_detail(mut g,h,vec(0.0,high,0.5*(lead+trail)),vec(w*0.683,0.024,(lead-trail)*0.5),RAIN_ENAMEL)
+    rain_window(mut g,h,vec(-w*0.844,low,front),vec(w*0.844,low,front),
+        vec(w*0.678,high,lead),vec(-w*0.678,high,lead))
+    rain_window(mut g,h,vec(-w*0.838,low,back),vec(w*0.838,low,back),
+        vec(w*0.678,high,trail),vec(-w*0.678,high,trail))
+    for dir in [-1.0f32,1.0] {
+        let x=w*dir
+        rain_arch(mut g,h,x,a,r)
+        rain_arch(mut g,h,x,-a,r)
+        let post=vec(x*0.678,high,trail);let pillar=vec(x*0.678,high,lead)
+        let tail_post=vec(x*0.845,low,back);let wind=vec(x*0.845,low,front)
+        rain_window(mut g,h,tail_post,wind,pillar,post)
+        rain_panel(mut g,h,tail_post,mix(tail_post,wind,0.124),mix(post,pillar,0.03),post,RAIN_ENAMEL)
+        rain_trim(mut g,h,mix(tail_post,wind,0.38),mix(post,pillar,0.21),0.019,RAIN_TRIM)
+        rain_trim(mut g,h,post,pillar,0.02,RAIN_ENAMEL)
+        rain_trim(mut g,h,wind,pillar,0.019,RAIN_ENAMEL)
+        rain_trim(mut g,h,tail_post,post,0.024,RAIN_ENAMEL)
+        rain_panel(mut g,h,tail_post,wind,vec(x,0.403,front),vec(x,0.403,back),RAIN_ENAMEL)
+        rain_panel(mut g,h,wind,vec(x*0.826,0.395,nose),vec(x*0.947,0.376,nose),vec(x,0.403,front),RAIN_ENAMEL)
+        rain_panel(mut g,h,tail_post,vec(x*0.826,0.428,-tail),vec(x*0.95,0.389,-tail),vec(x,0.403,back),RAIN_ENAMEL)
+        rain_trim(mut g,h,vec(x,0.388,-a-0.37),vec(x,0.388,a+0.37),0.009,RAIN_HIGHLIGHT)
+        rain_detail(mut g,h,vec(x,0.31,-0.405*a),vec(0.009,0.015,0.073),RAIN_TRIM)
+        rain_detail(mut g,h,vec(x,0.011,0.0),vec(0.008,0.011,a-r),RAIN_GARNET)
+        rain_detail(mut g,h,vec(x*0.49,0.443,nose-0.563),vec(w*0.056,0.009,0.121),RAIN_TRIM)
+        rain_trim(mut g,h,vec(x*0.809,low,front),vec(x*0.639,0.399,nose),0.007,RAIN_HIGHLIGHT)
+        rain_trim(mut g,h,vec(x*0.795,0.456,front-0.132),vec(x*1.065,0.543,front-0.13),0.023,RAIN_TRIM)
+        rain_detail(mut g,h,vec(x*1.064,0.562,front-0.13),vec(0.086,0.044,0.066),RAIN_GARNET)
+        rain_detail(mut g,h,vec(x*1.064,0.562,front-0.193),vec(0.073,0.035,0.006),RAIN_GLASS_TINT)
+        rain_detail(mut g,h,vec(x*0.982,0.062,a+0.49),vec(w*0.032,0.15,0.119),RAIN_GARNET)
+        rain_detail(mut g,h,vec(x*0.976,0.19,-a-0.453),vec(w*0.035,0.121,0.09),RAIN_GARNET)
+        // The headlamp panels use an emissive material.
+        for k in 0u64..3 {
+            let u=x*(0.4+0.198*k.to_f32())
+            let left=vec(u-0.063,0.193,nose+0.022);let right=vec(u+0.063,0.193,nose+0.022)
+            rain_face(mut g,rain_panel_point(h,left),rain_panel_point(h,right),
+                rain_panel_point(h,add(right,V {y:0.11})),rain_panel_point(h,add(left,V {y:0.11})),0xe9ffff)
+        }
+        rain_detail(mut g,h,vec(x*0.812,0.052,nose),vec(0.055,0.025,0.015),0xff941e)
+    }
+}
+
+fn rain_lamps(mut g:RainPlate,c:RainCar) {
+    let h=RainHull {at:vec(c.x,c.r+c.rise,c.z),r:euler(c.pitch,0.0,0.0)}
+    if dot(h.r.z,g.basis.z)<0.07 {return}
+    for dir in [-1.0f32,1.0] {
+        let local=vec(dir*0.598*(c.gauge+c.tire),0.247,c.axle+0.673)
+        let p=rain_project(g,rain_panel_point(h,local))
+        if !rain_visible(g,p) {continue}
+        let size=lo(0.55*g.scale_m,404.0)
+        let x0=hi(0.0,p.x-size*1.8);let x1=lo(g.cam.width.to_f32(),p.x+size*1.8)
+        let y0=hi(0.0,p.y-size);let y1=lo(g.cam.height.to_f32(),p.y+size)
+        for y in y0.to_u64()..y1.to_u64() {
+            for x in x0.to_u64()..x1.to_u64() {
+                let dx=(x.to_f32()-p.x)/size;let dy=(y.to_f32()-p.y)/size
+                let bloom=0.23*bell(dx*1.7)*bell(dy*2.53)+0.27*bell(dy*39.0)*bell(dx*1.52)
+                let i=y*g.cam.width+x
+                g.p.pixels[i]=mix4(g.p.pixels[i],0xbfecff,rain_alpha(bloom))
+            }
+        }
+    }
+}

@@ -1,0 +1,103 @@
+namespace plasma
+
+// The cosmetic particles are tracers. The water inventory uses only the
+// finite-volume budget in RainBed. Changing the FX count must not alter grip.
+@derive(Copy)
+struct RainStreak {
+    p:V=V {},v:V=V {},seed:f32=0.0
+}
+struct RainWeather {
+    next:u64=0,bed:RainBed=RainBed {},air:RainAir=RainAir {},
+    car:RainCar=RainCar {},joint:RainJoint=RainJoint {},
+    plates:[RainShingle;2]=[RainShingle {},RainShingle {half:V {x:0.102,y:0.018,z:0.144}}],
+    streaks:Vec<RainStreak> = [],weather:Stream=Stream {state:7161},
+    pulse:f32=0.0,light:V=V {},heat:f32=1.0,clearance:f32=999.0,
+    wall_impulse:f32=0.0,wall_sample:u64=0,curb:V=V {},released:V=V {},
+    dust:u64=0,ice_marks:u64=0,warm_marks:u64=0,first_spray:u64=0
+}
+fn rain_shower(mut u:RainWeather,s:RainSurface,n:u64) {
+    let c=s.cfg
+    for i in 0u64..n {
+        let seed=u.weather.next();let vel=if seed<0.194 {1.47f32+1.8*seed} else {7.5f32+3.46*seed}
+        let p=add(c.origin,vec(u.weather.next()*c.cell*c.nx.to_f32(),4.2*u.weather.next(),u.weather.next()*c.cell*c.nz.to_f32()))
+        u.streaks.push(RainStreak {p,v:vec(0.21,-vel,0.11),seed})
+    }
+}
+fn rain_trace_drops(mut rain:[RainStreak],air:RainAir,mut s:RainSurface,mut rand:Stream,mut fx:RainSpray,dt:f32) {
+    let c=s.cfg
+    for part in mut rain {
+        let snow=part.seed<0.194
+        let wind=rain_local_air(air,part.p)
+        let along=mixf(7.5,10.96,part.seed)
+        let target=add(wind,V {y:if snow {-1.47-1.8*part.seed} else {-along}})
+        part.v=mix(part.v,target,dt*(if snow {4.84f32} else {2.39f32}))
+        part.p=add(part.p,scale(part.v,dt))
+        let p=part.p
+        let i=rain_index(c,p)
+        let floor=rain_bed(s,i)+s.field[i].water
+        if p.y<=floor || p.y>5.04 || !rain_inside(c,p) {
+            if !snow && rain_inside(c,p) && p.y<=floor {
+                rain_ripple(mut s,p,0.034+0.065*part.seed)
+                fx.rain+=1
+                if fx.rain%6==1 {
+                    rain_spray(mut fx,RainFleck {at:vec(p.x,floor+0.001,p.z),v:vec(rand.between(-0.34,0.32),rand.between(0.24,0.94),0.05),
+                        life:0.146,size:rand.between(0.0015,0.005),hue:part.seed,id:RAIN_SPLASH})
+                }
+            }
+            part.p=add(c.origin,vec(rand.next()*c.cell*c.nx.to_f32(),4.02+rand.next()*0.73,rand.next()*c.cell*c.nz.to_f32()))
+            part.v=add(air.base,V {y:if snow {-1.47-1.8*part.seed} else {-along}})
+        }
+    }
+}
+fn rain_vapor(mut fx:RainSpray,mut rng:Stream,source:V,hot:f32) {
+    if hot<0.001 || rng.next()>0.22*hot {return}
+    let p=add(source,vec(rng.between(-0.125,0.125),0.013,rng.between(-0.11,0.11)))
+    let v=vec(rng.between(-0.19,0.22),rng.between(0.65,1.16),rng.between(-0.17,0.16))
+    rain_spray(mut fx,RainFleck {at:p,v,id:RAIN_DUST,life:rng.between(1.18,1.93),size:rng.between(0.064,0.139),hue:2.1+rng.next()})
+}
+fn rain_air_particles(mut fx:RainSpray,air:RainAir,mut s:RainSurface,dt:f32) {
+    for q in mut fx.live {
+        if q.id==RAIN_DUST {
+            let target=add(rain_local_air(air,q.at),V {y:if q.hue>2.0 {0.82f32} else {0.45f32}})
+            q.v=mix(q.v,target,dt*5.67)
+        } else if q.id==RAIN_SPRAY || q.id==RAIN_SPLASH {
+            q.v=mix(q.v,rain_local_air(air,q.at),dt*(if q.id==RAIN_SPRAY {0.902f32} else {1.43f32}))
+        }
+    }
+    rain_fall(mut fx,mut s,dt)
+}
+fn rain_tick_road(mut w:RainGround,mut u:RainWeather,cmd:RainPedal,dt:f32,fx:bool) {
+    // Zero motor scale is still a real parked car. A scene without a
+    // vehicle must not stamp four stationary tire patches.
+    if u.car.present {
+        rain_wheels(mut u.car,cmd,mut w.road,mut u.bed,mut w.fx,mut u.weather,dt,fx)
+    }
+    rain_steer(mut u.air,u.car,dt)
+    let thermal=hi(0.0,u.heat)*(0.86+0.14*sat(length(rain_local_air(u.air,u.air.vent.centre))*0.54))
+    rain_snow_step(mut u.bed,mut w.road,dt,thermal)
+    let blocked=rain_occlusion(u.bed,w.road,w.graph,u.plates)
+    rain_transport(mut u.bed,mut w.road,blocked,u.next,dt)
+    if fx {
+        rain_air_particles(mut w.fx,u.air,mut w.road,dt)
+        rain_trace_drops(mut u.streaks,u.air,mut w.road,mut u.weather,mut w.fx,dt)
+        if length(u.air.vent.outflow)>0.0 {rain_vapor(mut w.fx,mut u.weather,u.air.vent.centre,thermal)}
+        if length(u.air.vent2.outflow)>0.0 {rain_vapor(mut w.fx,mut u.weather,u.air.vent2.centre,0.68*thermal)}
+    }
+}
+fn rain_box_step(mut w:RainGround,mut u:RainWeather,part:u32,dt:f32,free:bool) fails {std.Malformed} {
+    let mark=w.bus.events.len()
+    let old=w.graph.opened
+    rain_integrate_case(mut w.prop,mut w.road,mut w.graph,mut w.bus,w.tick,part,dt,free)?
+    rain_advance_blocks(mut w.graph,w.road,w.prop,mut w.bus,w.tick,part,dt)?
+    for i in mark..w.bus.events.len() {
+        let ev=w.bus.events[i]
+        rain_excite(mut u.joint,w.prop,ev)
+        if ev.hit.body==4 && ev.phase==RAIN_BEGIN {
+            u.wall_sample=u.next;u.curb=ev.hit.p;u.wall_impulse=ev.hit.impulse
+            if w.graph.opened>old {rain_peel(mut u.plates,ev)}
+        }
+        if ev.hit.body==3 && ev.hit.active {rain_imprint(mut u.bed,mut w.road,ev.hit.p)}
+    }
+    rain_constrain(mut u.joint,w.prop,u.next,dt)
+    rain_drift(mut u.plates,w.road,w.prop,dt)
+}

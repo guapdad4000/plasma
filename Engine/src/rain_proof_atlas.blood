@@ -1,0 +1,77 @@
+namespace plasma
+
+fn rain_identical(a:[u8],b:[u8])->bool {
+    if a.len()!=b.len() {return false}
+    for i in 0u64..a.len() {if a[i]!=b[i] {return false}}
+    true
+}
+fn rain_verify_atlas() fails {std.Malformed} {
+    let c=rain_small_patch()
+    c.pool=0.019;c.initial=0.002;c.precip=0.000009
+    let w=rain_ground(c,932)?
+    for t in 0u64..10 {rain_evolve_test(mut w)?}
+    let a=rain_atlas(w.road,64)?
+    let home=rain_pack_ground(w,80)
+    let p=V {z:0.174}
+    let before=rain_sample(w.road,p,RAIN_STEEL)
+    rain_slide(mut w.road,mut a,RainPage {x:-1,z:1})?
+    let overlap=rain_sample(w.road,p,RAIN_STEEL)
+    rain_demand(overlap.inside && overlap.water==before.water && overlap.solid==before.solid &&
+        a.pages.len()==9 && a.sleeping.len()==9*256,4175)?
+    rain_slide(mut w.road,mut a,RainPage {z:30})?
+    rain_demand(!rain_inside(w.road.cfg,p) && a.pages.len()==34,4176)?
+    w.road.field[140].wear=0.555
+    let save=rain_pack_tour(w,a,82)
+    let trip=rain_unpack_tour(save.view_of(),82)?
+    let wrong=try {let _=rain_unpack_ground(save.view_of(),82)?;false} catch {std.Malformed {..}=>true}
+    let stale=try {let _=rain_unpack_tour(save.view_of(),83)?;false} catch {std.Malformed {..}=>true}
+    let reload=rain_pack_tour(trip.world,trip.atlas,82)
+    rain_demand(wrong && stale && rain_identical(save.view_of(),reload.view_of()),4177)?
+    rain_slide(mut trip.world.road,mut trip.atlas,RainPage {})?
+    let back=rain_pack_ground(trip.world,80)
+    rain_demand(rain_identical(home.view_of(),back.view_of()),4178)?
+    rain_slide(mut trip.world.road,mut trip.atlas,RainPage {z:30})?
+    rain_demand(trip.world.road.field[140].wear==0.555,4179)?
+    rain_slide(mut trip.world.road,mut trip.atlas,RainPage {})?
+    let other=rain_unpack_ground(home.view_of(),80)?
+    for t in 0u64..9 {rain_evolve_test(mut trip.world)?;rain_evolve_test(mut other)?}
+    let out=rain_pack_ground(trip.world,83);let compare=rain_pack_ground(other,83)
+    rain_demand(rain_identical(out.view_of(),compare.view_of()),4180)?
+    let tiny=rain_atlas(other.road,5)?
+    rain_slide(mut other.road,mut tiny,RainPage {x:1})?
+    let old=rain_pack_tour(other,tiny,12)
+    let full=try {rain_slide(mut other.road,mut tiny,RainPage {z:30})?;false} catch {std.Malformed {..}=>true}
+    let frozen=rain_pack_tour(other,tiny,12)
+    rain_demand(full && rain_identical(old.view_of(),frozen.view_of()),4181)?
+    rain_slide(mut other.road,mut tiny,RainPage {})?
+    let start=rain_pack_ground(other,83)
+    rain_demand(rain_identical(start.view_of(),compare.view_of()),4182)?
+}
+fn rain_verify_bursts() fails {std.Malformed} {
+    let c=rain_small_patch()
+    let w=rain_ground(c,61)?
+    for v in mut w.road.field {v.water=0.0}
+    let initial=w.bus.events.len()
+    rain_step_shoe(mut w,0,V {},0.0,true,65.0)?
+    rain_finish(mut w,initial,0)?
+    rain_demand(w.fx.emitted[1]==0 && w.bus.pairs[0].visits==1,4183)?
+    rain_step_shoe(mut w,0,V {y:0.05},0.0,false,65.0)?
+    rain_finish(mut w,1,0)?
+    for v in mut w.road.field {v.water=0.012}
+    rain_step_shoe(mut w,0,V {},0.0,true,65.0)?
+    rain_finish(mut w,2,0)?
+    let drops=w.fx.emitted[1]
+    rain_demand(drops>0 && w.bus.pairs[0].visits==2 && w.bus.events[1].phase==RAIN_END,4184)?
+    for t in 0u64..33 {
+        let index=w.bus.events.len()
+        rain_step_shoe(mut w,0,V {},0.0,true,65.0)?
+        rain_finish(mut w,index,0)?
+    }
+    rain_demand(w.fx.emitted[1]==drops && w.bus.pairs[0].visits==2,4185)?
+    let count=w.bus.events.len()
+    rain_step_shoe(mut w,0,V {y:0.08},0.0,false,65.0)?
+    rain_finish(mut w,count,0)?
+    rain_step_shoe(mut w,0,V {},0.0,true,65.0)?
+    rain_finish(mut w,count+1,0)?
+    rain_demand(w.fx.emitted[1]>drops && w.bus.pairs[0].visits==3,4186)?
+}

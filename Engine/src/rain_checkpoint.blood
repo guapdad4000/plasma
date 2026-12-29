@@ -1,0 +1,231 @@
+namespace plasma
+
+// Same-build continuation files. The observation track is separate and
+// cannot be mistaken for a checkpoint. No raw pointers or native padding.
+// Multi-byte fields are little endian. Check every count before allocation.
+const RAIN_SNAP:u32=0x30474c50
+const RAIN_REV:u32=6
+@derive(Copy)
+struct RainRead {at:u64=0,bad:bool=false}
+fn rain_get_u32(mut r:RainRead,d:[u8])->u32 {
+    if r.at+4>d.len() {r.bad=true;return 0}
+    let x=std.bytes.load_u32_le(d,r.at);r.at+=4;x
+}
+fn rain_get_f32(mut r:RainRead,d:[u8])->f32 {
+    let v=std.f32.from_bits(rain_get_u32(mut r,d))
+    if !v.is_finite() {r.bad=true;return 0.0}
+    v
+}
+fn rain_xyz(mut r:RainRead,d:[u8])->V {
+    let x=rain_get_f32(mut r,d);let y=rain_get_f32(mut r,d);let z=rain_get_f32(mut r,d)
+    vec(x,y,z)
+}
+fn rain_amount(mut r:RainRead,d:[u8],limit:u64)->u64 fails {std.Malformed} {
+    let n=rain_get_u32(mut r,d).to_u64()
+    if r.bad || n>limit {fail std.Malformed {at:r.at}}
+    n
+}
+fn rain_put_u32(mut b:std.bytes.Bytes,v:u64) {b.push_u32_le(v.to_u32())}
+fn rain_put_f32(mut b:std.bytes.Bytes,v:f32) {b.push_u32_le(v.to_bits())}
+fn rain_bit(mut b:std.bytes.Bytes,v:bool) {b.push_u32_le(if v {1u32} else {0u32})}
+fn rain_checksum(d:[u8])->u32 {
+    // Accidental corruption guard for private, local scratch files.
+    let state=2166136261u32
+    for x in d {state=(state ^ x.to_u32()).wrapping_mul(16777619)}
+    state
+}
+fn rain_put_cfg(mut b:std.bytes.Bytes,c:RainPatch) {
+    rain_put_u32(mut b,c.nx);rain_put_u32(mut b,c.nz);rain_put_f32(mut b,c.cell);put_vector(mut b,c.origin)
+    rain_put_f32(mut b,c.left);rain_put_f32(mut b,c.right);rain_put_f32(mut b,c.kerb);rain_put_f32(mut b,c.rise);rain_put_f32(mut b,c.line)
+    put_vector(mut b,c.basin);rain_put_f32(mut b,c.pool);b.push_u32_le(c.material);rain_put_f32(mut b,c.initial);rain_put_f32(mut b,c.precip)
+}
+fn rain_put_touch(mut b:std.bytes.Bytes,h:RainTouch) {
+    b.push_u32_le(h.body);b.push_u32_le(h.surface);b.push_u32_le(h.source)
+    b.push_u32_le(h.material);b.push_u32_le(h.shape)
+    put_vector(mut b,h.p);put_vector(mut b,h.n);put_vector(mut b,h.velocity)
+    rain_put_f32(mut b,h.angle);rain_put_f32(mut b,h.impulse);rain_put_f32(mut b,h.depth);b.push_u32_le(h.substrate);rain_bit(mut b,h.active)
+}
+fn rain_get_touch(mut r:RainRead,d:[u8])->RainTouch {
+    let h=RainTouch {}
+    h.body=rain_get_u32(mut r,d);h.surface=rain_get_u32(mut r,d);h.source=rain_get_u32(mut r,d)
+    h.material=rain_get_u32(mut r,d);h.shape=rain_get_u32(mut r,d)
+    h.p=rain_xyz(mut r,d);h.n=rain_xyz(mut r,d);h.velocity=rain_xyz(mut r,d)
+    h.angle=rain_get_f32(mut r,d);h.impulse=rain_get_f32(mut r,d);h.depth=rain_get_f32(mut r,d);h.substrate=rain_get_u32(mut r,d);h.active=rain_get_u32(mut r,d)!=0
+    h
+}
+fn rain_put_events(mut b:std.bytes.Bytes,events:[RainEvent]) {
+    rain_put_u32(mut b,events.len())
+    for e in events {
+        rain_put_u32(mut b,e.tick);b.push_u32_le(e.phase);b.push_u32_le(e.serial);b.push_u32_le(e.subtick)
+        rain_put_touch(mut b,e.hit)
+        rain_put_f32(mut b,e.approach);rain_put_f32(mut b,e.slip);rain_put_f32(mut b,e.travel);rain_put_f32(mut b,e.work);rain_put_f32(mut b,e.transfer)
+    }
+}
+fn rain_get_events(mut r:RainRead,d:[u8])->Vec<RainEvent> fails {std.Malformed} {
+    let n=rain_amount(mut r,d,650000)?
+    if r.at+112*n>d.len() {fail std.Malformed {at:r.at}}
+    let out:Vec<RainEvent> = Vec.with_capacity(n)
+    let tick=0u64;let half=0u32
+    for i in 0u64..n {
+        let e=RainEvent {}
+        e.tick=rain_get_u32(mut r,d).to_u64();e.phase=rain_get_u32(mut r,d);e.serial=rain_get_u32(mut r,d);e.subtick=rain_get_u32(mut r,d)
+        e.hit=rain_get_touch(mut r,d)
+        e.approach=rain_get_f32(mut r,d);e.slip=rain_get_f32(mut r,d);e.travel=rain_get_f32(mut r,d);e.work=rain_get_f32(mut r,d);e.transfer=rain_get_f32(mut r,d)
+        if r.bad || e.tick<tick || (e.tick==tick && e.subtick<half) || e.subtick>3 ||
+            e.phase<1 || e.phase>4 || e.hit.depth<0.0 || e.hit.impulse<0.0 || e.travel<0.0 || e.slip<0.0 {fail std.Malformed {at:r.at}}
+        tick=e.tick;half=e.subtick;out.push(e)
+    }
+    move out
+}
+fn rain_put_ground(mut b:std.bytes.Bytes,w:RainGround) {
+    rain_put_u32(mut b,w.tick);b.push_u32_le(w.rand.state)
+    rain_put_cfg(mut b,w.road.cfg)
+    for v in w.road.field {
+        rain_put_f32(mut b,v.water);rain_put_f32(mut b,v.wave);rain_put_f32(mut b,v.rate);rain_put_f32(mut b,v.foam)
+        rain_put_f32(mut b,v.stain);rain_put_f32(mut b,v.wear);rain_put_f32(mut b,v.settle);rain_put_f32(mut b,v.gap)
+    }
+    for p in w.prior {put_vector(mut b,p)}
+    let a=w.prop
+    put_vector(mut b,a.half);rain_put_f32(mut b,a.mass)
+    put_vector(mut b,a.at);put_vector(mut b,a.v);put_vector(mut b,a.r);put_vector(mut b,a.spin)
+    b.push_u32_le(a.mode);rain_put_u32(mut b,a.let_go);rain_put_u32(mut b,a.wall);rain_put_u32(mut b,a.rest);b.push_u32_le(a.quiet)
+    b.push_u32_le(w.bus.serial)
+    rain_put_u32(mut b,w.bus.pairs.len())
+    for k in w.bus.pairs {
+        rain_put_touch(mut b,k.prior);b.push_u32_le(k.serial);put_vector(mut b,k.stamp)
+        rain_put_f32(mut b,k.slip);rain_put_f32(mut b,k.load);rain_put_f32(mut b,k.carried);b.push_u32_le(k.visits)
+    }
+    rain_put_events(mut b,w.bus.events.view_of())
+    b.push_u32_le(w.graph.opened);b.push_u32_le(w.graph.islands)
+    rain_put_u32(mut b,w.graph.blocks.len())
+    for p in w.graph.blocks {
+        put_vector(mut b,p.origin);put_vector(mut b,p.half);b.push_u32_le(p.mat)
+        b.push_u32_le(p.group);b.push_u32_le(p.stage)
+        put_vector(mut b,p.at);put_vector(mut b,p.v);put_vector(mut b,p.angle);put_vector(mut b,p.spin)
+        rain_put_u32(mut b,p.born)
+    }
+    rain_put_u32(mut b,w.graph.welds.len())
+    for bond in w.graph.welds {
+        b.push_u32_le(bond.a);b.push_u32_le(bond.b);put_vector(mut b,bond.p)
+        rain_put_f32(mut b,bond.capacity);rain_put_f32(mut b,bond.fatigue);rain_bit(mut b,bond.opened)
+    }
+    rain_put_u32(mut b,w.graph.seams.len())
+    for j in w.graph.seams {
+        put_vector(mut b,j.a);put_vector(mut b,j.b);rain_put_f32(mut b,j.width);rain_put_f32(mut b,j.power);rain_put_u32(mut b,j.born)
+    }
+    rain_put_u32(mut b,w.fx.ceiling);rain_put_u32(mut b,w.fx.dropped);rain_put_u32(mut b,w.fx.rain)
+    for n in w.fx.emitted {rain_put_u32(mut b,n)}
+    rain_put_u32(mut b,w.fx.live.len())
+    for q in w.fx.live {
+        put_vector(mut b,q.at);put_vector(mut b,q.v)
+        rain_put_f32(mut b,q.age);rain_put_f32(mut b,q.life);rain_put_f32(mut b,q.size);rain_put_f32(mut b,q.hue)
+        b.push_u32_le(q.id);b.push_u32_le(q.bounces)
+    }
+}
+fn rain_get_ground(mut r:RainRead,d:[u8])->RainGround fails {std.Malformed} {
+    let tick=rain_get_u32(mut r,d).to_u64();let seed=rain_get_u32(mut r,d)
+    let c=RainPatch {}
+    c.nx=rain_get_u32(mut r,d).to_u64();c.nz=rain_get_u32(mut r,d).to_u64();c.cell=rain_get_f32(mut r,d);c.origin=rain_xyz(mut r,d)
+    c.left=rain_get_f32(mut r,d);c.right=rain_get_f32(mut r,d);c.kerb=rain_get_f32(mut r,d);c.rise=rain_get_f32(mut r,d);c.line=rain_get_f32(mut r,d)
+    c.basin=rain_xyz(mut r,d);c.pool=rain_get_f32(mut r,d);c.material=rain_get_u32(mut r,d);c.initial=rain_get_f32(mut r,d);c.precip=rain_get_f32(mut r,d)
+    if r.bad || c.nx>2048 || c.nz>2048 || r.at+c.nx*c.nz*32>d.len() {fail std.Malformed {at:r.at}}
+    let w=rain_ground(c,seed)?;w.tick=tick
+    for v in mut w.road.field {
+        v.water=rain_get_f32(mut r,d);v.wave=rain_get_f32(mut r,d);v.rate=rain_get_f32(mut r,d);v.foam=rain_get_f32(mut r,d)
+        v.stain=rain_get_f32(mut r,d);v.wear=rain_get_f32(mut r,d);v.settle=rain_get_f32(mut r,d);v.gap=rain_get_f32(mut r,d)
+        if v.water<0.0 || v.gap<0.0 || v.gap>1.0 || v.wear<0.0 || v.wear>1.0 ||
+           v.stain<0.0 || v.stain>1.0 || v.settle<0.0 || absf(v.wave)>1.0 {fail std.Malformed {at:r.at}}
+    }
+    for i in 0u64..2 {w.prior[i]=rain_xyz(mut r,d)}
+    let a=RainBox {}
+    a.half=rain_xyz(mut r,d);a.mass=rain_get_f32(mut r,d)
+    a.at=rain_xyz(mut r,d);a.v=rain_xyz(mut r,d);a.r=rain_xyz(mut r,d);a.spin=rain_xyz(mut r,d)
+    a.mode=rain_get_u32(mut r,d);a.let_go=rain_get_u32(mut r,d).to_u64();a.wall=rain_get_u32(mut r,d).to_u64()
+    a.rest=rain_get_u32(mut r,d).to_u64();a.quiet=rain_get_u32(mut r,d)
+    if a.mode>3 || a.mass<=0.0 || a.half.x<=0.0 || a.half.y<=0.0 || a.half.z<=0.0 {fail std.Malformed {at:r.at}}
+    w.prop=a
+    w.bus.serial=rain_get_u32(mut r,d)
+    let pairs=rain_amount(mut r,d,4100)?
+    if pairs<4 {fail std.Malformed {at:r.at}}
+    w.bus.pairs=Vec.filled(pairs,RainPair {})
+    for k in mut w.bus.pairs {
+        k.prior=rain_get_touch(mut r,d);k.serial=rain_get_u32(mut r,d);k.stamp=rain_xyz(mut r,d)
+        k.slip=rain_get_f32(mut r,d);k.load=rain_get_f32(mut r,d);k.carried=rain_get_f32(mut r,d);k.visits=rain_get_u32(mut r,d)
+    }
+    w.bus.events=rain_get_events(mut r,d)?
+    w.graph.opened=rain_get_u32(mut r,d);w.graph.islands=rain_get_u32(mut r,d)
+    let n=rain_amount(mut r,d,4096)?
+    for i in 0u64..n {
+        let p=RainBlock {}
+        p.origin=rain_xyz(mut r,d);p.half=rain_xyz(mut r,d);p.mat=rain_get_u32(mut r,d)
+        p.group=rain_get_u32(mut r,d);p.stage=rain_get_u32(mut r,d)
+        p.at=rain_xyz(mut r,d);p.v=rain_xyz(mut r,d);p.angle=rain_xyz(mut r,d);p.spin=rain_xyz(mut r,d)
+        p.born=rain_get_u32(mut r,d).to_u64()
+        if p.stage>2 || (p.group!=RAIN_WORLD && p.group.to_u64()>=n) {fail std.Malformed {at:r.at}}
+        w.graph.blocks.push(p)
+    }
+    let count=rain_amount(mut r,d,16384)?
+    for i in 0u64..count {
+        let e=RainWeld {}
+        e.a=rain_get_u32(mut r,d);e.b=rain_get_u32(mut r,d);e.p=rain_xyz(mut r,d)
+        e.capacity=rain_get_f32(mut r,d);e.fatigue=rain_get_f32(mut r,d);e.opened=rain_get_u32(mut r,d)!=0
+        if e.a.to_u64()>=n || (e.b!=RAIN_WORLD && e.b.to_u64()>=n) || e.capacity<=0.0 {fail std.Malformed {at:r.at}}
+        w.graph.welds.push(e)
+    }
+    let seams=rain_amount(mut r,d,131072)?
+    for i in 0u64..seams {
+        let j=RainSeam {}
+        j.a=rain_xyz(mut r,d);j.b=rain_xyz(mut r,d);j.width=rain_get_f32(mut r,d);j.power=rain_get_f32(mut r,d);j.born=rain_get_u32(mut r,d).to_u64()
+        w.graph.seams.push(j)
+    }
+    w.fx.ceiling=rain_amount(mut r,d,200000)?;w.fx.dropped=rain_get_u32(mut r,d).to_u64();w.fx.rain=rain_get_u32(mut r,d).to_u64()
+    for i in 0u64..6 {w.fx.emitted[i]=rain_get_u32(mut r,d).to_u64()}
+    let particles=rain_amount(mut r,d,w.fx.ceiling)?
+    for i in 0u64..particles {
+        let p=RainFleck {}
+        p.at=rain_xyz(mut r,d);p.v=rain_xyz(mut r,d)
+        p.age=rain_get_f32(mut r,d);p.life=rain_get_f32(mut r,d);p.size=rain_get_f32(mut r,d);p.hue=rain_get_f32(mut r,d)
+        p.id=rain_get_u32(mut r,d);p.bounces=rain_get_u32(mut r,d)
+        if p.id==0 || p.id>5 || r.bad {fail std.Malformed {at:r.at}}
+        w.fx.live.push(p)
+    }
+    if r.bad {fail std.Malformed {at:r.at}}
+    move w
+}
+fn rain_seal(mut b:std.bytes.Bytes) {
+    let sum=rain_checksum(b.view_of())
+    b.push_u32_le(sum)
+}
+fn rain_header(mut b:std.bytes.Bytes,tag:u32,revision:u32) {
+    b.push_u32_le(tag);b.push_u32_le(RAIN_REV);b.push_u32_le(revision)
+}
+fn rain_open(mut r:RainRead,d:[u8],tag:u32,revision:u32) fails {std.Malformed} {
+    if d.len()<16 || d.len()>96000000 || std.bytes.load_u32_le(d,d.len()-4)!=rain_checksum(d[0..d.len()-4]) ||
+        rain_get_u32(mut r,d)!=tag || rain_get_u32(mut r,d)!=RAIN_REV || rain_get_u32(mut r,d)!=revision {fail std.Malformed {at:4060}}
+}
+fn rain_close(r:RainRead,d:[u8]) fails {std.Malformed} {
+    if r.bad || r.at+4!=d.len() {fail std.Malformed {at:4061}}
+}
+fn rain_write(path:str,d:[u8]) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let file=std.sys.AtomicFile.create(path,0o600)?
+    {errdefer std.sys.AtomicFile.abort(move file);file.write_all(d)?}
+    std.sys.AtomicFile.commit(move file)?
+}
+
+// Use a separate tag for a take that has no performer. A surface-only
+// consumer cannot accidentally load a full garment checkpoint or a log.
+const RAIN_FIELD:u32=0x30464c50
+fn rain_pack_ground(w:RainGround,key:u32)->std.bytes.Bytes {
+    let data=std.bytes.Bytes.with_capacity(w.road.field.len()*32+65536)
+    rain_header(mut data,RAIN_FIELD,key)
+    rain_put_ground(mut data,w)
+    rain_seal(mut data)
+    data
+}
+fn rain_unpack_ground(data:[u8],key:u32)->RainGround fails {std.Malformed} {
+    let reader=RainRead {}
+    rain_open(mut reader,data,RAIN_FIELD,key)?
+    let w=rain_get_ground(mut reader,data)?
+    rain_close(reader,data)?
+    move w
+}

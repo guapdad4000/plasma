@@ -1,0 +1,119 @@
+namespace plasma
+
+// Persistent sole transfer, swept contact wear and pavement fractures.
+// Never lift a new stencil until the old contact is off the surface.
+fn rain_tread(x:f32,z:f32)->f32 {
+    let u=absf(x)
+    let heel=sq(sq(u/0.051))+sq((z+0.107)/0.043)
+    let toe=sq(u/0.062)+sq((z-0.059)/0.102)
+    let shape=lo(heel,toe)
+    let trim=ease(1.045,0.85,shape)
+    let row=fract((z-0.47*u)*28.0)
+    let rib=if row<0.34 && u<0.047 {0.14f32} else {1.0f32}
+    let pad=if absf(z+0.112)<0.005 {0.19f32} else {0.93f32}
+    trim*if shape>0.72 {1.0f32} else if shape>0.49 {0.22f32} else if z< -0.046 {pad} else {rib}
+}
+fn rain_stamp(mut s:RainSurface,h:RainTouch,centre:V,plant:bool,carried:f32)->f32 {
+    let c=s.cfg
+    if !rain_inside(c,centre) {return carried}
+    let w=c.cell;let shoe=h.shape==RAIN_SOLE
+    let radius=if shoe {0.195f32} else {0.12f32}
+    let ca=h.angle.cos();let sa=h.angle.sin()
+    let area=w*w
+    let take=shoe && plant && h.depth>0.002
+    let give=shoe && plant && !take && carried>0.0
+    let pickup=0.0f32;let laid=0.0f32
+    let stow=carried*0.74
+    // Normalize over the actual covered cells. A sole clipped at a patch
+    // boundary must not favour whichever end was visited by the loop first.
+    let weight=0.0f32;let available=0.0f32
+    if take || give {
+        for z in rain_iz(c,centre.z-radius)..(rain_iz(c,centre.z+radius)+1) {
+            for x in rain_ix(c,centre.x-radius)..(rain_ix(c,centre.x+radius)+1) {
+                let j=z*c.nx+x;let q=sub(rain_point(c,j),centre)
+                let mask=rain_tread(q.x*ca-q.z*sa,q.x*sa+q.z*ca)
+                weight+=mask
+                available+=s.field[j].water*mask*area*0.11
+            }
+        }
+    }
+    let share=sat((0.000030-carried)/hi(0.000000001,available))
+    for iz in rain_iz(c,centre.z-radius)..(rain_iz(c,centre.z+radius)+1) {
+        for ix in rain_ix(c,centre.x-radius)..(rain_ix(c,centre.x+radius)+1) {
+            let i=iz*c.nx+ix
+            let p=rain_point(c,i);let dx=p.x-centre.x;let dz=p.z-centre.z
+            let x=dx*ca-dz*sa;let z=dx*sa+dz*ca
+            let cover=if shoe {rain_tread(x,z)} else {
+                let pair=if h.shape==RAIN_EDGE {absf(x)-0.067} else {x}
+                ease(0.026+w*0.52,0.004,absf(pair))*ease(0.066,0.025,absf(z))
+            }
+            if cover<=0.0 {continue}
+            let t=s.field[i]
+            let strength=if shoe {0.44f32} else {0.98f32}
+            let saturation=sat(h.impulse*0.136+length(h.velocity)*0.063)
+            let amount=strength*cover*(0.42+0.58*saturation)
+            t.wear=hi(t.wear,amount)
+            if s.soil[i].id==RAIN_CLAY || s.soil[i].id==RAIN_SNOW {
+                let limit=if s.soil[i].id==RAIN_CLAY {0.065f32} else {0.14f32}
+                t.settle=lo(limit,t.settle+amount*limit)
+            }
+            if give && weight>0.0 {
+                let volume=hi(0.0,lo(stow-laid,stow*cover/weight))
+                t.water+=volume/area;laid+=volume
+                if volume>0.0 {t.stain=hi(t.stain,cover*sat(carried/0.000012))}
+            }
+            if take {
+                let vol=hi(0.0,lo(0.000030-carried-pickup,t.water*cover*area*0.11*share))
+                t.water-=vol/area;pickup+=vol
+            }
+            // Push a film to either side instead of deleting it.
+            let sweep=if shoe {0.091f32} else {0.042f32}
+            let shift=(if x>0.0 {1.0f32} else {-1.0f32})*sweep
+            let dst=rain_index(c,vec(p.x+shift*ca,0.0,p.z-shift*sa))
+            if dst!=i {
+                let displaced=t.water*cover*0.72
+                t.water-=displaced
+                s.field[dst].water+=displaced
+                s.field[dst].rate=hi(s.field[dst].rate,cover*0.49)
+                s.field[dst].foam=hi(s.field[dst].foam,cover*sat(0.3+h.depth*95.0))
+            }
+            t.rate=lo(t.rate,-amount*0.61)
+            s.field[i]=t
+        }
+    }
+    hi(0.0,carried+pickup-laid)
+}
+fn rain_mark(mut s:RainSurface,mut bus:RainContacts,slot:u64) {
+    if slot>=bus.pairs.len() || bus.events.len()==0 {return}
+    let j=bus.events.len()-1
+    let e=bus.events[j];let h=e.hit;let k=bus.pairs[slot]
+    if k.serial!=e.serial || !h.active {return}
+    let plant=e.phase==RAIN_BEGIN
+    let d=(sq(h.p.x-k.stamp.x)+sq(h.p.z-k.stamp.z)).sqrt()
+    let pitch=if h.shape==RAIN_SOLE {s.cfg.cell*0.91} else {s.cfg.cell*0.48}
+    if !plant && (d<pitch || (h.shape==RAIN_SOLE && e.slip<0.20)) {return}
+    let steps=if plant {1u64} else {lo(8192.0,1.0+d/pitch).to_u64()}
+    let carry=k.carried
+    for i in 1u64..(steps+1) {
+        let q=mix(k.stamp,h.p,i.to_f32()/steps.to_f32())
+        carry=rain_stamp(mut s,h,q,plant,carry)
+    }
+    bus.events[j].transfer=k.carried-carry
+    k.carried=carry;k.stamp=h.p;bus.pairs[slot]=k
+    if plant {rain_ripple(mut s,h.p,sat(0.15+0.013*h.impulse))}
+}
+fn rain_score(mut s:RainSurface,a:V,b:V,w:f32,strength:f32) {
+    let c=s.cfg;let r=w+c.cell
+    let d=sub(b,a);let inv=1.0/hi(0.0000001,d.x*d.x+d.z*d.z)
+    for iz in rain_iz(c,lo(a.z,b.z)-r)..(rain_iz(c,hi(a.z,b.z)+r)+1) {
+        for ix in rain_ix(c,lo(a.x,b.x)-r)..(rain_ix(c,hi(a.x,b.x)+r)+1) {
+            let i=iz*c.nx+ix
+            let q=sub(rain_point(c,i),a)
+            let t=sat((q.x*d.x+q.z*d.z)*inv)
+            let distance=(sq(q.x-t*d.x)+sq(q.z-t*d.z)).sqrt()
+            let edge=ease(w+c.cell*0.68,w*0.23,distance)
+            s.field[i].gap=hi(s.field[i].gap,edge*strength)
+            s.field[i].foam=hi(s.field[i].foam,edge*strength*0.4)
+        }
+    }
+}

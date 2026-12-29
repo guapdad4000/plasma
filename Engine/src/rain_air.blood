@@ -1,0 +1,74 @@
+namespace plasma
+
+// Semi-Lagrangian velocity patch, Y up. Locally forced bow flow, trailing
+// shear, a warm inlet and diffusion. Sampling uses the eight adjacent nodes.
+const RAIN_AX:u64=14
+const RAIN_AY:u64=7
+const RAIN_AZ:u64=23
+const RAIN_AIR_CELLS:u64=RAIN_AX*RAIN_AY*RAIN_AZ
+const RAIN_GRID:f32=0.55
+const RAIN_LOWER:V=V {x:-4.12,y:0.0,z:-6.24}
+@derive(Copy)
+struct RainSource {
+    centre:V=V {},outflow:V=V {},falloff:f32=1.0
+}
+struct RainAir {
+    lower:V=RAIN_LOWER,
+    grid:Vec<V> = [],swap:Vec<V> = [],
+    base:V=V {x:0.25,z:0.12},vent:RainSource=RainSource {},
+    vent2:RainSource=RainSource {},scale:f32=1.0,sensed:V=V {},peak:f32=0.0
+}
+fn rain_air_patch(base:V)->RainAir {
+    RainAir {grid:Vec.filled(RAIN_AIR_CELLS,base),swap:Vec.filled(RAIN_AIR_CELLS,base),base}
+}
+fn rain_air_row(a:[V],i:u64,f:V)->V {
+    let j=i+RAIN_AX
+    mix(mix(a[i],a[i+1],f.x),mix(a[j],a[j+1],f.x),f.y)
+}
+fn rain_local_air(a:RainAir,p:V)->V {
+    let q=over(sub(p,a.lower),RAIN_GRID)
+    let x=within4(q.x,0.0,12.9999);let y=within4(q.y,0.0,5.9999);let z=within4(q.z,0.0,21.9999)
+    let j=x.to_u64()+RAIN_AX*(y.to_u64()+RAIN_AY*z.to_u64())
+    let cell=vec(fract(x),fract(y),fract(z))
+    mix(rain_air_row(a.grid.view_of(),j,cell),rain_air_row(a.grid.view_of(),j+RAIN_AX*RAIN_AY,cell),cell.z)
+}
+fn rain_jet(vent:RainSource,p:V)->V {
+    let v=sub(p,vent.centre)
+    scale(vent.outflow,sq(1.0/(1.0+dot(v,v)*vent.falloff)))
+}
+fn rain_steer(mut air:RainAir,car:RainCar,dt:f32) {
+    let head=car.z+1.84
+    let tail=car.z-1.82
+    let speed=if car.present {lo(11.0,car.speed)} else {0.0f32}
+    let press=if car.present {hi(0.0,-car.accel)*0.34} else {0.0f32}
+    let beat=if car.present {hi(0.0,car.wheels[3].slip)} else {0.0f32}
+    let dx=RAIN_AX;let dz=RAIN_AX*RAIN_AY
+    for z in 0u64..RAIN_AZ {
+        for y in 0u64..RAIN_AY {
+            for x in 0u64..RAIN_AX {
+                let k=z*dz+y*dx+x
+                let p=add(air.lower,scale(vec(x.to_f32(),y.to_f32(),z.to_f32()),RAIN_GRID))
+                let flow=air.grid[k]
+                let carried=rain_local_air(air,sub(p,scale(flow,dt)))
+                let x0=if x>0 {k-1} else {k};let x1=if x<RAIN_AX-1 {k+1} else {k}
+                let z0=if z>0 {k-dz} else {k};let z1=if z<RAIN_AZ-1 {k+dz} else {k}
+                let y0=if y>0 {k-dx} else {k};let y1=if y<RAIN_AY-1 {k+dx} else {k}
+                let avg=scale(add(add(add(air.grid[x0],air.grid[x1]),add(air.grid[y0],air.grid[y1])),
+                         add(air.grid[z0],air.grid[z1])),1.0/6.0)
+                let d=p.x-car.x
+                let sign=within4(d*2.2,-1.0,1.0)
+                let side=sq(absf(d)-0.77)
+                let bow=1.0/(1.0+side*0.59+sq(p.z-head)*1.21+sq(p.y-0.89)*0.68)
+                let wake=1.0/(1.0+side*0.91+sq(p.z-tail)*0.41+sq(p.y-0.81)*0.99)
+                let front=scale(vec(sign*2.13,0.57,0.67),bow*(speed+press))
+                let rear=scale(vec(-sign*0.87,0.19,1.28),speed*wake)
+                let vent=add(rain_jet(air.vent,p),rain_jet(air.vent2,p))
+                let force=add(vent,add(add(front,rear),vec(0.0,beat*0.055*wake,-beat*0.081*wake)))
+                let velocity=mix(mix(carried,avg,sat(dt*2.01)),add(air.base,scale(force,air.scale)),sat(8.8*dt))
+                if y==0 {velocity.y=hi(0.0,velocity.y)}
+                air.swap[k]=velocity
+            }
+        }
+    }
+    for k in 0u64..RAIN_AIR_CELLS {air.grid[k]=air.swap[k]}
+}

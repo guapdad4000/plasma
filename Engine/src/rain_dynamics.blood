@@ -1,0 +1,102 @@
+namespace plasma
+
+// Box prop with a constrained wrist pivot, a release and two independent
+// contact pairs. State is entirely local to the take, including sleep.
+struct RainBox {
+    half:V=V {x:0.072,y:0.279,z:0.294},mass:f32=7.4,
+    at:V=V {},v:V=V {},r:V=V {},spin:V=V {},
+    mode:u32=0,let_go:u64=0,wall:u64=0,rest:u64=0,quiet:u32=0
+}
+fn rain_box_basis(q:V)->Basis {compose(euler(0.0,q.y,0.0),euler(q.x,0.0,q.z))}
+fn rain_support(b:RainBox,n:V)->f32 {
+    let h=b.half;let r=rain_box_basis(b.r)
+    absf(dot(n,r.x))*h.x+absf(dot(n,r.y))*h.y+absf(dot(n,r.z))*h.z
+}
+fn rain_grip(mut b:RainBox,hand:V,from_grip:V,r:V,release:bool,tick:u64) {
+    if b.mode!=0 {return}
+    let p=add(hand,basis_mul(rain_box_basis(r),from_grip))
+    if tick!=0 {b.v=scale(sub(p,b.at),RAIN_FPS);b.spin=scale(sub(r,b.r),RAIN_FPS)}
+    b.at=p;b.r=r
+    if release {
+        b.mode=1;b.let_go=tick
+        // Wrist rotation is converted to centre velocity before uncoupling.
+        // Friction in the hinge arrests the free spin of the latch.
+        b.spin=scale(b.spin,0.15)
+    }
+}
+fn rain_contact_site(b:RainBox)->V {
+    let trailing=0.22*lo(1.0,absf(b.r.x)*32.0)
+    let z=if b.r.x>0.0 {trailing} else {-trailing}
+    let p=add(b.at,turn(vec(0.0,0.0,z),b.r.y))
+    p.y=b.at.y-rain_support(b,RAIN_UP)
+    p
+}
+fn rain_box_substep(mut b:RainBox,mut s:RainSurface,mut g:RainLattice,mut bus:RainContacts,tick:u64,substep:u32) fails {std.Malformed} {
+    rain_integrate_case(mut b,mut s,mut g,mut bus,tick,substep,1.0/120.0,tick>b.let_go)?
+}
+fn rain_integrate_case(mut b:RainBox,mut s:RainSurface,mut g:RainLattice,mut bus:RainContacts,tick:u64,substep:u32,dt:f32,active:bool) fails {std.Malformed} {
+    if b.mode==0 || !active || b.mode==3 {return}
+    let step=dt*120.0
+    let old=b.at
+    b.v.y-=9.81*dt
+    b.at=add(b.at,scale(b.v,dt))
+    b.r=add(b.r,scale(b.spin,dt))
+    let side=V {x:1.0}
+    let size=rain_support(b,side);let h=rain_support(b,RAIN_UP)
+    let head=vec(s.cfg.right+0.012,b.at.y-h+0.04,b.at.z)
+    let boundary=rain_sample(s,head,RAIN_STEEL)
+    if b.at.x+size>=s.cfg.right && boundary.id!=RAIN_CURB {
+        // The centre may be over the new hole while either end is still
+        // supported. An object narrower than the opening may pass through.
+        let span=rain_support(b,V {z:1.0})
+        for end in [-1.0f32,1.0] {
+            let q=add(head,V {z:end*span})
+            let lip=rain_sample(s,q,RAIN_STEEL)
+            if lip.id==RAIN_CURB && lip.solid>boundary.solid {boundary=lip;head=q}
+        }
+    }
+    if b.wall>0 && b.at.x+size>s.cfg.right && boundary.id==RAIN_CURB && b.at.y-h<boundary.solid {
+        b.at.x=s.cfg.right-size-0.001
+        if b.v.x>0.0 {b.v.x=0.0}
+    }
+    let wall=b.at.x+size>=s.cfg.right && b.at.y-h<boundary.solid && boundary.id==RAIN_CURB && b.v.x>0.0 && b.wall==0
+    let hit=RainTouch {body:4,surface:2}
+    if wall {
+        let impulse=b.v.x*b.mass*(1.0+boundary.bounce)
+        hit=RainTouch {body:4,surface:2,p:vec(s.cfg.right,lo(head.y,0.11),head.z),velocity:b.v,n:neg(side),
+            impulse,depth:boundary.water,substrate:RAIN_CURB,active:true}
+        b.at.x=s.cfg.right-size-0.001
+        b.v.x*=-boundary.bounce;b.v.z*=0.55;b.v.y=hi(b.v.y,0.71)
+        b.spin=vec(0.0,-1.34,3.14);b.mode=2;b.wall=tick
+    }
+    rain_contact(mut bus,3,tick,substep,hit)?
+    if wall {
+        let e=bus.events[bus.events.len()-1]
+        let _=rain_load(mut g,mut s,mut bus,e)
+    }
+    let p=rain_contact_site(b)
+    let bed=rain_sample(s,p,RAIN_STEEL)
+    let seated=bus.pairs[2].prior.active && b.v.y<=0.06
+    let contact=p.y<=bed.solid+(if seated {0.009f32} else {0.001f32})
+    let v=b.v;let impulse=0.0f32
+    if contact {
+        b.at.y+=bed.solid+0.0007-p.y
+        let speed=hi(0.0,-b.v.y)
+        let bounce=if speed>1.6 {bed.bounce} else {0.0f32}
+        let force=speed*(1.0+bounce)
+        impulse=force*b.mass
+        let length0=(sq(b.v.x)+sq(b.v.z)).sqrt()
+        let length1=rain_slowdown(length0,bed,force,dt)
+        let ratio=length1/hi(0.000001,length0)
+        b.v=vec(b.v.x*ratio,hi(0.0,b.v.y)+speed*bounce,b.v.z*ratio)
+        let target=if b.mode==2 {1.57079633f32} else {0.0f32}
+        b.spin.x+=step*(-0.21*b.spin.x-3.5*b.r.x)
+        b.spin.z+=step*(-0.14*b.spin.z+1.52*(target-b.r.z))
+        b.spin.y*=1.0-step*0.037
+        if length(b.v)<0.028 && length(b.spin)<0.049 && length(sub(b.at,old))<0.0015 {b.quiet+=1} else {b.quiet=0}
+        if b.quiet.to_f32()*step>=21.0 {b.mode=3;b.rest=tick;b.v=V {};b.spin=V {}}
+    }
+    let touch=rain_touch(s,3,RAIN_EDGE,p,v,b.r.y,impulse,contact)
+    rain_contact(mut bus,2,tick,substep,touch)?
+    if contact {rain_mark(mut s,mut bus,2)}
+}
