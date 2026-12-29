@@ -94,3 +94,7 @@ The matched Full and Stage trio scenes differ only in mesh resolution and the re
 - stage_pin6 in crowd6 emits the lower-resolution patches. Normal Pinstripe generation remains in main. look6, look6_hair and look6_surface own bind edits, dyes and shading. look6_trace and look6_glb handle studio transmission and interchange.
 - motion6, motion6_body and motion6_fx handle camera keys, light, phased gait, spring response and stage effects. The viewport and APNG render the same sampled scene. GLB carries the selected skeleton and materials. Avoid assuming that a GLB includes the entire stage.
 - Check editor6_tests and the relevant geometry, motion, shader, GLB and native tests when adding commands or tools. Verify the old 25 Hz export separately. Do not include the build cache in a release.
+
+## Garage R29 · realistic interiors
+
+Use [the Garage R29 field guide](docs/garage-r29/README.md) as the benchmark for found-footage interiors. Reproduce local frame 178 and check the start and end of the walk after changes. Run `./scripts/check-garage29` after rebuilding. The portable P29A renderer is pure Blood. Keep the Studio master, production rigs, private audio, raw logo assets and compiler products out of this repository. Label public renders separately from the Studio stills.

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Service Hours — Garage R29 · 80M / Plasma</title>
+<style>
+:root{--ink:#0e1311;--paper:#f5f2e7;--fade:#acb9b1;--line:#36423c;--cue:#ffb15a;--jade:#b2ebcd;--pos:43%;color:var(--paper);background:var(--ink);font-family:Inter,Lato,Arial,sans-serif}
+*{box-sizing:border-box}body,h1,h2,p,figure{margin:0}main{width:min(94%,1510px);margin:auto}
+header,footer,.line,.legend,.options{display:flex;justify-content:space-between;align-items:center;gap:1rem}
+header,footer{border-bottom:1px solid var(--line);padding:1.2rem 0}
+footer{border-top:1px solid var(--line);border-bottom:0;margin:3rem 0 1rem}
+.logo{font:bold 25px/1 Arial;letter-spacing:-.09em;font-style:italic;vertical-align:-.12em}
+small,button,.label,output,.caps{font:normal .79rem/1.45 "DejaVu Sans Mono",monospace;text-transform:uppercase;letter-spacing:.06em}
+.tag{color:var(--cue)}.tag:before{content:"";display:inline-block;background:var(--cue);width:9px;height:9px;margin-right:10px}
+h1,h2{font-weight:650;letter-spacing:-.045em}h1{font-size:clamp(2.4rem,5.6vw,5.35rem);line-height:1}
+h2{font-size:clamp(1.8rem,3.2vw,3.4rem)}.lede{padding:clamp(1.3rem,3vw,2.75rem) 0 1.6rem;align-items:end}
+p{color:var(--fade);font-size:clamp(1rem,1.3vw,1.22rem);line-height:1.5;max-width:46em}
+.lede p{max-width:29em}img{display:block;width:100%;height:auto}.screen{width:100%;max-width:min(100%,calc(113vh + 6rem));margin:auto}
+#compare{position:relative;cursor:ew-resize;touch-action:pan-y;user-select:none;isolation:isolate;background:#202822;aspect-ratio:16/9;overflow:hidden}
+#compare img{pointer-events:none}#early{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--pos)) 0 0)}
+#split{position:absolute;left:var(--pos);height:100%;width:2px;top:0;transform:translateX(-50%);background:#faf7e4;box-shadow:0 0 8px #0007;pointer-events:none}
+#split span{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:46px;height:46px;border-radius:100%;background:var(--paper);color:#141714;display:grid;place-items:center;font:700 18px monospace;letter-spacing:.07em}
+.label{position:absolute;top:1rem;background:#0b100fe0;padding:.34rem .64rem;color:var(--paper);font-size:clamp(.61rem,1.3vw,.85rem);pointer-events:none}
+#oldName{left:1rem}#newName{right:1rem;color:var(--jade)}
+#range{opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:ew-resize}
+#compare:focus-within{outline:3px solid var(--cue);outline-offset:5px}
+.legend{padding:.9rem 0;color:var(--fade)}output{color:var(--jade)}
+.options{justify-content:flex-start;flex-wrap:wrap;gap:6px;padding:.65rem 0}
+button{border:1px solid var(--line);border-radius:2px;background:none;padding:.66rem .96rem;color:var(--fade);cursor:pointer}
+button:hover{border-color:var(--paper);color:var(--paper)}button:focus-visible,a:focus-visible{outline:2px solid var(--cue);outline-offset:4px}
+button[aria-pressed=true]{background:var(--jade);border-color:var(--jade);color:#102018}
+#note{min-height:3.3em;padding-top:.5rem}
+section{margin-top:3.3rem;padding-top:2.1rem;border-top:1px solid var(--line)}section h2{margin-bottom:.9rem}
+#pass{margin-top:1rem}.cols{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin:1.3rem auto}a{color:var(--jade);text-decoration-thickness:1px;text-underline-offset:.3em}
+.sheet{border:1px solid var(--line);display:block;padding:0;width:100%;text-align:left;align-self:start}.sheet:hover{border-color:var(--jade)}
+dialog{border:1px solid var(--line);background:var(--ink);padding:.5em;max-width:97vw;max-height:99vh}
+dialog img{width:auto;max-width:94vw;max-height:85vh;object-fit:contain}dialog::backdrop{background:#000e}dialog form{text-align:right;margin-top:8px}
+@media(max-width:790px){main{width:92%}.line{flex-wrap:wrap}.legend,.lead{align-items:flex-start}.cols{grid-template-columns:1fr}.lede p{max-width:100%}small,button,.caps,output{font-size:.68rem}.legend{flex-wrap:wrap;gap:.4rem}#split span{width:34px;height:34px}.label{top:.55rem}#oldName{left:.55rem}#newName{right:.55rem}.tag:before{display:none}button{padding:.65rem}.screen{max-width:100%}.cols{gap:.8rem}footer{flex-wrap:wrap}#note{min-height:0}}
+</style>
+</head>
+<body>
+<main>
+<header><div><span class="logo">80M.</span>　<small>/　PLASMA</small></div><small class="tag">Garage R29　/　P2</small></header>
+<div class="line lede"><h1>Service Hours</h1><p>One walk through an underground garage. Drag the line to compare the same instant in two cuts.</p></div>
+<div class="screen">
+<figure id="compare">
+<img src="benchmark.jpg" width="1920" height="1080" alt="R29, with individual fluorescent tubes, old concrete and reflected ceiling lights on a wet floor.">
+<img id="early" src="before.jpg" width="1920" height="1080" alt="Original garage with straight rows of identical lights and columns.">
+<div id="split" aria-hidden="true"><span>‹ ›</span></div>
+<span id="oldName" class="label">Original</span><span id="newName" class="label">Studio R29</span>
+<input id="range" aria-label="Share of earlier frame on the left" type="range" min="0" max="100" step="1" value="43">
+</figure>
+<div class="legend"><small>Frame 178　/　Source tick 562</small><output id="pct" for="range">43% original</output><small>← →　or drag</small></div>
+<div class="options" id="steps" role="group" aria-label="Left comparison image">
+<button data-photo="before" aria-pressed="true">Original</button>
+<button data-photo="light" aria-pressed="false">Lighting</button>
+<button data-photo="bays" aria-pressed="false">Bays · R10</button>
+<button data-photo="concrete" aria-pressed="false">Concrete · R16</button>
+<button id="reset" type="button">Center line</button>
+</div>
+<p id="note" aria-live="polite">Look at the repeated light boxes and the far wall. The final lens bends straight lines slightly near the edges.</p>
+</div>
+<section class="screen">
+<h2>Inside the wet floor</h2>
+<p>The public Blood renderer keeps the set and camera track. It leaves the Studio actor and sound out. Switch between the saved render passes at the same frame.</p>
+<div class="options" id="passes" role="group" aria-label="Diagnostic pass">
+<button aria-pressed="true" data-photo="public">Beauty</button>
+<button aria-pressed="false" data-photo="base">Base</button>
+<button aria-pressed="false" data-photo="water">Water</button>
+<button aria-pressed="false" data-photo="mirror">Mirror</button>
+<button aria-pressed="false" data-photo="depth">Depth</button>
+</div>
+<img id="pass" width="1920" height="1080" src="public.jpg" alt="Public 3D render, with active puddle reflections.">
+<div class="legend"><p id="explain" aria-live="polite">The finished room with the full optical treatment and reflected fixtures.</p></div>
+</section>
+<section>
+<h2>Field notes</h2><p>Select a plate to see it at a larger size.</p>
+<div class="cols">
+<button class="sheet"><img loading="lazy" src="before-after.jpg" alt="Two cuts from the original film and R29 at source tick 562."></button>
+<button class="sheet"><img loading="lazy" src="details.jpg" alt="Before and after crops of lamp housings, the stair entrance and puddles."></button>
+<button class="sheet"><img loading="lazy" src="reflection.jpg" alt="Cross section of the lamp, water surface, lens and virtual camera."></button>
+<button class="sheet"><img loading="lazy" src="motion.jpg" alt="Four moments in the shot and a measured motion plot across all 360 frames."></button>
+</div>
+</section>
+<footer><small>80M　/　Plasma　/　1920 × 1080　/　60 Hz</small><a href="https://github.com/guapdad4000/plasma/tree/main/docs/garage-r29" rel="noreferrer">Source and field guide ↗</a></footer>
+</main>
+<dialog id="plate"><img id="large" alt=""><form method="dialog"><button>Close　×</button></form></dialog>
+<script>
+const $=s=>document.querySelector(s), compare=$('#compare'), slider=$('#range')
+const src=name=>name+'.jpg'
+const notes={
+before:'Look at the repeated light boxes and the far wall. The final lens bends straight lines slightly near the edges.',
+light:'Compare the light on the pavement and the reflections near the drain. The ceiling is still built from identical fittings.',
+bays:'Look for the mixture of hanging tubes, retrofit housings, new bay depths and a route to the ramp.',
+concrete:'The stair enclosure gains water tracks and repairs. The final pass adds fitted services, indirect light and a more detailed slab.',
+public:'The finished room with the full optical treatment and reflected fixtures.',
+base:'The underlying surface keeps baked light and dampness. The direct floor gloss and live mirror are disabled.',
+water:'Cyan shows standing water. Red shows rougher concrete. The other surfaces stay black.',
+mirror:'A virtual camera below the floor sees the structure above it. The renderer clips the slab out of this view.',
+depth:'Objects closer to the camera are brighter. The map uses the camera’s forward axis.'
+}
+function split(value){
+ slider.value=value
+ const p=Number(slider.value)
+ compare.style.setProperty('--pos',p+'%')
+ $('#pct').textContent=p+'% '+$('#oldName').textContent
+ $('#oldName').hidden=p<21
+ $('#newName').hidden=p>79
+}
+slider.addEventListener('input',()=>split(slider.value))
+function drag(e){const r=compare.getBoundingClientRect();split(Math.round(100*(e.clientX-r.left)/r.width))}
+slider.addEventListener('pointerdown',e=>{slider.setPointerCapture(e.pointerId);drag(e)})
+slider.addEventListener('pointermove',e=>{if(slider.hasPointerCapture(e.pointerId))drag(e)})
+$('#reset').onclick=()=>split(50)
+for(const group of ['steps','passes']){
+ for(const b of document.querySelectorAll('#'+group+' [data-photo]')){
+  b.onclick=()=>{
+   for(const el of document.querySelectorAll('#'+group+' [data-photo]'))el.setAttribute('aria-pressed',String(el===b))
+   const key=b.dataset.photo, img=group==='steps'?$('#early'):$('#pass')
+   img.src=src(key);img.alt=notes[key]
+   if(group==='steps'){$('#oldName').textContent=b.textContent;$('#note').textContent=notes[key];split(slider.value)}
+   else $('#explain').textContent=notes[key]
+  }
+ }
+}
+for(const b of document.querySelectorAll('.sheet'))b.onclick=()=>{
+ $('#large').src=b.firstElementChild.src;$('#large').alt=b.firstElementChild.alt;$('#plate').showModal()
+}
+$('#plate').onclick=e=>{if(e.target===$('#plate'))$('#plate').close()}
+</script>
+</body>
+</html>

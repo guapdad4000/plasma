@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Exercise the public set in a fresh directory. No display, rig or GPU needed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exe=${PLASMA:-./Engine/bin/plasma}
+set=Examples/P2.p29
+mkdir -p build
+proof=$(mktemp -d build/garage29-XXXXXXXX)
+unset DISPLAY WAYLAND_DISPLAY
+sha256sum -c docs/garage-r29/set.sha256
+for pass in beauty base water mirror depth pinhole; do
+    "$exe" garage29 "$set" "$proof/$pass.png" 178 640 "$pass"
+done
+"$exe" garage29 "$set" "$proof/walk.png" 177 640 beauty 3
+for f in 0 359; do "$exe" garage29 "$set" "$proof/$f.png" "$f" 640; done
+decode() {
+    ffmpeg -nostdin -loglevel error -xerror -n -threads 1 -filter_threads 1 -i "$1" \
+        -fps_mode passthrough -c:v rawvideo -threads 1 -pix_fmt rgb24 -f rawvideo "$2"
+}
+decode "$proof/walk.png" "$proof/walk.rgb"
+decode "$proof/beauty.png" "$proof/still.rgb"
+python3 - "$proof" <<'PY'
+import hashlib
+from pathlib import Path
+import struct
+import sys
+
+root = Path(sys.argv[1])
+def require(test, message):
+    if not test:
+        raise SystemExit(message)
+
+def chunks(path):
+    blob = path.read_bytes()
+    require(blob[:8] == bytes.fromhex("89504e470d0a1a0a"), "Missing PNG signature")
+    pos = 8
+    while pos + 12 <= len(blob):
+        size, chunk = struct.unpack_from(">I4s", blob, pos)
+        require(pos + 12 + size <= len(blob), "Truncated PNG")
+        yield chunk, blob[pos+8:pos+8+size]
+        pos += 12 + size
+    require(pos == len(blob), "Unexpected PNG data")
+
+hashes = set()
+for path in sorted(root.glob("*.png")):
+    data = list(chunks(path))
+    require(data[0][0] == b"IHDR" and struct.unpack_from(">II", data[0][1]) == (640, 360), path.name)
+    require(data[-1][0] == b"IEND", "Unfinished PNG")
+    times = [struct.unpack_from(">HH", item, 20) for tag, item in data if tag == b"fcTL"]
+    require(times == ([(1, 60)]*3 if path.name == "walk.png" else []), "Incorrect presentation clock")
+    hashes.add(hashlib.sha256(path.read_bytes()).hexdigest())
+require(len(hashes) == 9, "Repeated diagnostic or boundary frame")
+still = (root/"still.rgb").read_bytes()
+walk = (root/"walk.rgb").read_bytes()
+n = 640*360*3
+require(len(still) == n and len(walk) == 3*n, "Unexpected decode length")
+require(len(set(walk[i:i+n] for i in range(0, 3*n, n))) == 3, "Repeated motion sample")
+require(still == walk[n:2*n], "Seek and sequential rendering differ")
+require(8 < sum(still)/n < 170 and max(still) > 200, "Check exposure")
+print("PASS  6 passes, both cut boundaries, 3 distinct frames at 60 Hz, identical seek")
+PY
+reject() {
+    if "$exe" garage29 "$@" >"$proof/error.log" 2>&1; then
+        echo 'Invalid request unexpectedly succeeded' >&2
+        exit 1
+    fi
+}
+sha256sum "$proof/beauty.png" > "$proof/still.sha256"
+reject "$set" "$proof/beauty.png" 0 640
+sha256sum -c "$proof/still.sha256"
+reject "$set" "$proof/past.png" 359 640 beauty 2
+reject "$set" "$proof/oversize.png" 178 3840
+reject "$set" "$proof/mode.png" 178 640 unknown
+head -c 96 "$set" > "$proof/truncated.p29"
+reject "$proof/truncated.p29" "$proof/bad.png" 178 640
+for output in past oversize mode bad; do test ! -e "$proof/$output.png"; done
+echo "PASS  bounded input, failed writes, existing output protection. Proof in $proof"

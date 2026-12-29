@@ -4,9 +4,26 @@
 
 ![Original Plasma 1.0 release banner](docs/media/hero-banner.png)
 
-**Plasma is a 3D studio and renderer written in [Blood](https://github.com/anomalyco/blood).** It includes a real-time viewport, XPBD cloth, trainable volumetric clouds, the Rainline street simulation and a standalone MCP server.
+**Plasma is a 3D studio and renderer written in [Blood](https://github.com/anomalyco/blood).** It includes a real-time viewport, XPBD cloth, trainable volumetric clouds, the Garage R29 interior renderer, the Rainline street simulation and a standalone MCP server.
 
-[Why Plasma?](#why-plasma-10) · [Live Demos](#live-showcase) · [vs. Bob, Sculta & Blender](#full-3d-suite-vs-script-only-tools) · [AI Agents & MCP](#ai-agents--mcp-server) · [Benchmarks](BENCHMARKS.md) · [Agent Spec](AGENT_SPEC.md) · [Credits & Licensing](CREDITS.md)
+[Garage R29](docs/garage-r29/README.md) · [Rainline](#rainline) · [Why Plasma?](#why-plasma-10) · [Live Demos](#live-showcase) · [vs. Bob, Sculta & Blender](#full-3d-suite-vs-script-only-tools) · [AI Agents & MCP](#ai-agents--mcp-server) · [Benchmarks](BENCHMARKS.md) · [Agent Spec](AGENT_SPEC.md) · [Credits & Licensing](CREDITS.md)
+
+---
+
+## Service Hours · Garage R29
+
+**A six-second found-footage benchmark from 80M.** Follow the same walk through an underground garage as fluorescent housings, stained concrete, uneven reflections and a small handheld camera replace the first blocking pass.
+
+[![The original garage and approved R29 frame at the same camera tick](docs/garage-r29/before-after.jpg)](docs/garage-r29/README.md)
+
+[Read the field guide](docs/garage-r29/README.md) · [Inspect the close-ups](docs/garage-r29/details.jpg) · [Trace a reflection](docs/garage-r29/reflection.jpg) · [Check the motion](docs/garage-r29/motion.jpg) · [See the public render](docs/garage-r29/public.jpg)
+
+After [building Plasma](BUILD.md), render the public 3D set on the CPU. The Studio comparison above includes the original actor. The portable example carries the room, lights, wet floor and full camera track.
+
+```sh
+./Engine/bin/plasma garage29 Examples/P2.p29 garage.png 178 1920
+./scripts/check-garage29
+```
 
 ---
 

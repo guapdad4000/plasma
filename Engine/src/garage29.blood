@@ -1,0 +1,307 @@
+namespace plasma
+
+// P29A contains only room geometry, view-independent chart samples and
+// 360 calibrated lenses. All units are metres and all shading is scene-linear.
+const P29_HEAD:u64=23056
+const P29_ROOM:u64=4194304
+const P29_CROP:u64=1048576
+const P29_NEAR:f32=0.045
+
+@derive(Copy)
+struct Lens29 { eye:V, right:V, up:V, forward:V, tangent:f32, sx:f32, sy:f32, gain:f32 }
+@derive(Copy)
+struct Point29 { p:V=V {}, attr:V=V {}, height:f32=0.0 }
+@derive(Copy)
+struct Hit29 { attr:V=V {}, iz:f32=0.0, tag:u8=0 }
+@derive(Copy)
+struct Surface29 {
+    energy:V=V {}, wet:f32=0.0, rough:f32=0.8, nx:f32=0.0, nz:f32=0.0
+}
+
+fn room_count29(data:[u8]) -> u64 fails {std.Malformed} {
+    if data.len()<P29_HEAD || std.bytes.load_u32_le(data,0)!=0x41393250 ||
+       std.bytes.load_u32_le(data,8)!=360 || std.bytes.load_u32_le(data,12)!=0 {
+        fail std.Malformed {at:0}
+    }
+    let n=std.bytes.load_u32_le(data,4).to_u64()
+    if n==0 || n>160000 || data.len()!=P29_HEAD+n*32+3*P29_ROOM+4*P29_CROP {
+        fail std.Malformed {at:4}
+    }
+    for i in 0u64..n {
+        let off=P29_HEAD+i*32
+        if data[off]>3 || data[off+1]==0 {fail std.Malformed {at:off}}
+    }
+    n
+}
+
+fn lens29(data:[u8],frame:u64) -> Lens29 fails {std.Malformed} {
+    if frame>=360 || data.len()<P29_HEAD {fail std.Malformed {at:frame}}
+    let at=16+frame*64
+    let a=read_vector(data,at)
+    let r=read_vector(data,at+12)
+    let u=read_vector(data,at+24)
+    let f=read_vector(data,at+36)
+    let t=read_scalar(data,at+48)
+    let sx=read_scalar(data,at+52)
+    let sy=read_scalar(data,at+56)
+    let g=read_scalar(data,at+60)
+    if !valid_v(a) || !valid_v(r) || !valid_v(u) || !valid_v(f) ||
+       absf(length(r)-1.0)>0.001 || absf(length(u)-1.0)>0.001 ||
+       absf(length(f)-1.0)>0.001 || length(add(cross(r,u),f))>0.001 ||
+       absf(dot(r,u))>0.001 || length(a)>1000.0 || a.y<0.05 ||
+       !(t>0.05 && t<4.0 && g>0.0 && g<=16.0 && absf(sx)<0.1 && absf(sy)<0.1) {
+        fail std.Malformed {at:at}
+    }
+    Lens29 {eye:a,right:r,up:u,forward:f,tangent:t,sx:sx,sy:sy,gain:g}
+}
+
+fn cube29(x:f32) -> f32 {x*x*x}
+
+fn room_vertex29(data:[u8],at:u64,chart:bool) -> Point29 {
+    let p=vec(std.bytes.load_u16_le(data,at).to_f32()/1600.0-20.0,
+              std.bytes.load_u16_le(data,at+2).to_f32()/4096.0-8.0,
+              std.bytes.load_u16_le(data,at+4).to_f32()/800.0-64.0)
+    let value=if chart {
+        vec(std.bytes.load_u16_le(data,at+6).to_f32()/65535.0,
+            std.bytes.load_u16_le(data,at+8).to_f32()/65535.0,0.0)
+    } else {
+        scale(vec(cube29(data[at+6].to_f32()/255.0),cube29(data[at+7].to_f32()/255.0),
+                  cube29(data[at+8].to_f32()/255.0)),32.0)
+    }
+    Point29 {p:p,attr:value,height:p.y}
+}
+
+fn camera_point29(v:Point29,c:Lens29,sign:f32) -> Point29 {
+    let d=sub(vec(v.p.x,v.p.y*sign,v.p.z),c.eye)
+    Point29 {p:vec(dot(d,c.right),dot(d,c.up),dot(d,c.forward)),attr:v.attr,height:v.height}
+}
+fn clipped29(a:Point29,b:Point29) -> Point29 {
+    let t=(P29_NEAR-a.p.z)/(b.p.z-a.p.z)
+    Point29 {p:mix(a.p,b.p,t),attr:mix(a.attr,b.attr,t),height:mixf(a.height,b.height,t)}
+}
+fn screen29(p:V,w:u64,h:u64,tangent:f32) -> V {
+    let scale_y=h.to_f32()*0.5/tangent
+    let iz=1.0/hi(P29_NEAR,p.z)
+    vec(w.to_f32()*0.5+p.x*scale_y*iz,h.to_f32()*0.5-p.y*scale_y*iz,iz)
+}
+
+// Shade only the final visible surface. Both passes use the same clipped mesh,
+// reciprocal depth interpolation and stable triangle order.
+fn triangle29(mut hits:[Hit29],a:Point29,b:Point29,c:Point29,tag:u8,w:u64,h:u64,t:f32,mirror:bool,jitter:V) {
+    let x=add(screen29(a.p,w,h,t),jitter)
+    let y=add(screen29(b.p,w,h,t),jitter)
+    let z=add(screen29(c.p,w,h,t),jitter)
+    let left=hi(0.0,lo(x.x,lo(y.x,z.x))-0.5).ceil()
+    let right=lo(w.to_f32()-1.0,hi(x.x,hi(y.x,z.x))-0.5)
+    let top=hi(0.0,lo(x.y,lo(y.y,z.y))-0.5).ceil()
+    let end=lo(h.to_f32()-1.0,hi(x.y,hi(y.y,z.y))-0.5)
+    if left>right || top>end {return}
+    let d=sub(y,x)
+    let e=sub(z,x)
+    let area=d.x*e.y-d.y*e.x
+    if absf(area)<0.000001 || (area>0.0)!=mirror {return}
+    let inv=1.0/area
+    for j in top.to_u64()..(end.to_u64()+1) {
+        let py=j.to_f32()+0.5-x.y
+        for i in left.to_u64()..(right.to_u64()+1) {
+            let px=i.to_f32()+0.5-x.x
+            let v=(px*e.y-py*e.x)*inv
+            let u=(py*d.x-px*d.y)*inv
+            let r=1.0-u-v
+            if lo(r,lo(u,v))< -0.000001 {continue}
+            let k=j*w+i
+            let az=r*x.z
+            let bz=v*y.z
+            let cz=u*z.z
+            let iz=az+bz+cz
+            if iz<=hits[k].iz {continue}
+            if mirror && az*a.height+bz*b.height+cz*c.height<0.012*iz {continue}
+            let attr=over(add(add(scale(a.attr,az),scale(b.attr,bz)),scale(c.attr,cz)),iz)
+            hits[k]=Hit29 {attr:attr,iz:iz,tag:tag}
+        }
+    }
+}
+fn room_raster29(data:[u8],n:u64,c:Lens29,w:u64,h:u64,mirror:bool,jitter:V) -> Vec<Hit29> {
+    let result=Vec.filled(w*h,Hit29 {})
+    let sign=if mirror {-1.0f32} else {1.0f32}
+    let src=[Point29 {};3]
+    let poly=[Point29 {};4]
+    for face in 0u64..n {
+        let offset=P29_HEAD+face*32
+        let tag=data[offset]
+        if mirror && (tag&2)!=0 {continue}
+        for i in 0u64..3 {
+            let v=room_vertex29(data,offset+2+i*10,(tag&1)!=0)
+            src[i]=camera_point29(v,c,sign)
+        }
+        let count=0u64
+        let last=src[2]
+        for i in 0u64..3 {
+            let next=src[i]
+            if (last.p.z>=P29_NEAR)!=(next.p.z>=P29_NEAR) {
+                poly[count]=clipped29(last,next)
+                count+=1
+            }
+            if next.p.z>=P29_NEAR {
+                poly[count]=next
+                count+=1
+            }
+            last=next
+        }
+        if count>=3 {triangle29(mut result,poly[0],poly[1],poly[2],tag,w,h,c.tangent,mirror,jitter)}
+        if count==4 {triangle29(mut result,poly[0],poly[2],poly[3],tag,w,h,c.tangent,mirror,jitter)}
+    }
+    result
+}
+
+fn texel29(data:[u8],start:u64,plane:u64,k:u64,deck:bool) -> Surface29 {
+    let y=data[start+k].to_f32()
+    let uv=data[start+plane+k]
+    let r=hi(0.0,(y+2.0*((uv>>4).to_f32()-8.0))/255.0)
+    let b=hi(0.0,(y+2.0*((uv&15).to_f32()-8.0))/255.0)
+    let prop=data[start+2*plane+k]
+    let nm=if deck {data[start+3*plane+k]} else {136u8}
+    Surface29 {energy:vec(cube29(r),cube29(y/255.0),cube29(b)),
+               wet:(prop&15).to_f32()/15.0,rough:(prop>>4).to_f32()*(0.8/15.0),
+               nx:((nm>>4).to_f32()-8.0)/170.0,nz:((nm&15).to_f32()-8.0)/170.0}
+}
+fn blend29(a:Surface29,b:Surface29,f:f32) -> Surface29 {
+    Surface29 {energy:mix(a.energy,b.energy,f),wet:mixf(a.wet,b.wet,f),rough:mixf(a.rough,b.rough,f),
+               nx:mixf(a.nx,b.nx,f),nz:mixf(a.nz,b.nz,f)}
+}
+fn surface29(data:[u8],start:u64,u:f32,v:f32,deck:bool) -> Surface29 {
+    let size=if deck {1024u64} else {2048u64}
+    let plane=size*size
+    let x=lo(size.to_f32()-1.001,hi(0.0,u*size.to_f32()-0.5))
+    let y=lo(size.to_f32()-1.001,hi(0.0,v*size.to_f32()-0.5))
+    let k=x.to_u64()+size*y.to_u64()
+    let a=texel29(data,start,plane,k,deck)
+    let b=texel29(data,start,plane,k+1,deck)
+    let d=texel29(data,start,plane,k+size,deck)
+    let e=texel29(data,start,plane,k+size+1,deck)
+    blend29(blend29(a,b,fract(x)),blend29(d,e,fract(x)),fract(y))
+}
+fn static29(data:[u8],start:u64,hit:Hit29) -> Surface29 {
+    if hit.iz==0.0 {return Surface29 {energy:vec(0.00021,0.00031,0.00053)}}
+    if (hit.tag&1)==0 {return Surface29 {energy:hit.attr}}
+    surface29(data,start,hit.attr.x,hit.attr.y,false)
+}
+
+fn virtual29(data:[u8],n:u64,c:Lens29,w:u64,h:u64) -> Pyramid29 {
+    let hits=room_raster29(data,n,c,w,h,true,V {})
+    let rgb=Vec.filled(w*h,V {})
+    let start=P29_HEAD+n*32
+    for k in 0u64..(w*h) {
+        rgb[k]=static29(data,start,hits[k]).energy
+    }
+    reduce29(rgb.view_of(),w,h,false)
+}
+fn room_ray29(c:Lens29,x:f32,y:f32,aspect:f32) -> V {
+    add(c.forward,add(scale(c.right,(x*2.0-1.0)*c.tangent*aspect),scale(c.up,(1.0-y*2.0)*c.tangent)))
+}
+fn pixel29(data:[u8],start:u64,hit:Hit29,mirror:Pyramid29,c:Lens29,x:f32,y:f32,t:f32,mode:str) -> V {
+    if mode=="mirror" {return level29(mirror,0,x,y)}
+    if mode=="depth" {return splat(if hit.iz>0.0 {1.0/(1.0+0.083/hit.iz)} else {0.0})}
+    let s=static29(data,start,hit)
+    if hit.iz==0.0 || (hit.tag&1)==0 {
+        return if mode=="water" {V {}} else {s.energy}
+    }
+    let ray=room_ray29(c,x,y,16.0/9.0)
+    let p=add(c.eye,over(ray,hit.iz))
+    if (hit.tag&2)==0 {
+        if mode=="water" {return V {}}
+        // The last pore octave stays pinned to the pour as the camera moves.
+        let falloff=ease(0.03,0.18,hit.iz)
+        let detail=noise(scale(p,27.1))*0.12+noise(scale(p,93.7))*0.21
+        return scale(s.energy,1.0+falloff*detail)
+    }
+    let u=(p.x+6.0)/12.0
+    let v=(p.z+14.0)/16.0
+    let margin=lo(lo(u,v),lo(1.0-u,1.0-v))
+    if margin>0.0 {
+        let detail=surface29(data,start+3*P29_ROOM,u,v,true)
+        s=blend29(s,detail,ease(0.0,0.035,margin))
+    }
+    if mode=="water" {return vec(s.rough,s.wet,s.wet*0.78)}
+    if mode=="base" {return s.energy}
+    let eye=unit(neg(ray))
+    let a=1.0-s.wet*(0.11+0.35*p5(1.0-sat(eye.y)))
+    add(add(scale(s.energy,a),deck_gloss29(p,eye,s,t)),reflected29(mirror,s,p,eye,c.right,x,y,t))
+}
+
+fn garage_image29(data:[u8],n:u64,tick:u64,w:u64,mode:str) -> Vec<u8> fails {std.Malformed} {
+    let h=w*9/16
+    let c=lens29(data,tick)?
+    let mirror=virtual29(data,n,c,w,h)
+    let rgb=Vec.filled(w*h,V {})
+    let time=(tick+384).to_f32()/60.0
+    // Four rotated subpixel coverage samples. Each depth target stays at
+    // delivery resolution. Stream samples to avoid four resident buffers.
+    let grid=[vec(-0.125,0.375,0.0),vec(0.375,0.125,0.0),
+              vec(0.125,-0.375,0.0),vec(-0.375,-0.125,0.0)]
+    let samples=if mode=="beauty" || mode=="base" {4u64} else {1u64}
+    for index in 0u64..samples {
+        let jitter=if samples==4 {grid[index]} else {V {}}
+        let hits=room_raster29(data,n,c,w,h,false,jitter)
+        for y in 0u64..h {
+            for x in 0u64..w {
+                let k=y*w+x
+                let raw=pixel29(data,P29_HEAD+n*32,hits[k],mirror,c,
+                                (x.to_f32()+0.5-jitter.x)/w.to_f32(),
+                                (y.to_f32()+0.5-jitter.y)/h.to_f32(),time,mode)
+                rgb[k]=add(rgb[k],over(raw,samples.to_f32()))
+            }
+        }
+    }
+    let glow=reduce29(rgb.view_of(),w,h,true)
+    let bytes=Vec.filled(w*h*3,0u8)
+    for k in 0u64..(w*h) {
+        let col=if mode=="water" || mode=="depth" {rgb[k]}
+                else if mode=="pinhole" || mode=="mirror" {
+                    develop29(rgb[k],0.0,c.gain,k%w,k/w,tick+384)
+                } else {glass29(rgb.view_of(),glow,c,k%w,k/w,tick+384)}
+        bytes[k*3]=(255.0*sat(col.x)+0.5).to_u8()
+        bytes[k*3+1]=(255.0*sat(col.y)+0.5).to_u8()
+        bytes[k*3+2]=(255.0*sat(col.z)+0.5).to_u8()
+    }
+    bytes
+}
+
+fn valid_shot29(frame:u64,w:u64,mode:str,count:u64) -> bool {
+    frame<360 && count>0 && count<=360-frame && w>=320 && w<=1920 && w%32==0 &&
+    (mode=="beauty" || mode=="base" || mode=="water" || mode=="mirror" || mode=="depth" || mode=="pinhole")
+}
+fn unpack29(z:[u8]) -> Vec<u8> fails {std.Malformed} {
+    try {std.compress.deflate.inflate_zlib(z,std.compress.deflate.Options {max_out:22000000})?}
+    catch {_ => fail std.Malformed {at:0}}
+}
+fn garage29(args:[str]) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if args.len()<4 || args.len()>7 {fail std.Malformed {at:29}}
+    let frame=std.num.parse_u64(args[3])?
+    let width=if args.len()>4 {std.num.parse_u64(args[4])?} else {1280u64}
+    let mode=if args.len()>5 {args[5].clone()} else {"beauty"}
+    let count=if args.len()>6 {std.num.parse_u64(args[6])?} else {1u64}
+    if !valid_shot29(frame,width,mode,count) || !std.text.ends_with(args[2],".png") {
+        fail std.Malformed {at:29}
+    }
+    if std.sys.Fs.exists(args[2])? {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("Choose a new output path for this garage proof.\n"))?
+        fail std.Malformed {at:2}
+    }
+    let z=std.sys.Fs.read_regular_bounded(args[1],24000000)?
+    let raw=unpack29(z.view_of())?
+    let n=room_count29(raw.view_of())?
+    let h=width*9/16
+    let out=std.sys.AtomicFile.create(args[2],420)?
+    {
+        errdefer std.sys.AtomicFile.abort(move out)
+        let header=png_header(width,h,count)
+        out.write_all(header.view_of())?
+        for i in 0u64..count {
+            let rgb=garage_image29(raw.view_of(),n,frame+i,width,mode)?
+            let chunk=png_frame(rgb.view_of(),width,h,i,count,60)?
+            out.write_all(chunk.view_of())?
+        }
+    }
+    std.sys.AtomicFile.commit(move out)?
+}

@@ -1,0 +1,108 @@
+namespace plasma
+
+test "R29 keeps the 360-tick cut and rejects oversized APNG ranges" {
+    assert valid_shot29(0,1920,"beauty",360)
+    assert valid_shot29(359,320,"depth",1)
+    assert !valid_shot29(359,1920,"beauty",2)
+    assert !valid_shot29(360,1920,"beauty",1)
+    assert !valid_shot29(1,320,"water",0)
+    assert !valid_shot29(1,3840,"beauty",1)
+    assert !valid_shot29(1,720,"beauty",1)
+    assert !valid_shot29(1,1280,"unknown",1)
+}
+
+test "R29 rejects truncated exchange sets and non-finite camera data" {
+    let bytes=Vec.filled(P29_HEAD,0u8)
+    let short=try {let _=room_count29(bytes.view_of())?;false} catch {std.Malformed {..}=>true}
+    assert short
+    let wrong=try {let _=unpack29([0u8,1u8,2u8])?;false} catch {std.Malformed {..}=>true}
+    assert wrong
+    bytes[18]=192
+    bytes[19]=127
+    let bad=try {let _=lens29(bytes.view_of(),0)?;false} catch {std.Malformed {..}=>true}
+    assert bad
+}
+
+test "R29 clips in view space and preserves the interpolated attributes" {
+    let a=Point29 {p:vec(1.0,0.0,0.0),height:0.0,attr:splat(0.5)}
+    let b=Point29 {p:vec(3.0,2.0,2.0*P29_NEAR),height:1.0,attr:splat(1.0)}
+    let v=clipped29(a,b)
+    assert absf(v.p.z-P29_NEAR)<0.000001 && v.p.x==2.0 && v.attr.y==0.75
+    assert v.height==0.5
+    let center=screen29(vec(0.0,0.0,2.0),1920,1080,0.5)
+    assert center.x==960.0 && center.y==540.0 && center.z==0.5
+}
+
+test "R29 only the nearest front-facing triangle survives the depth buffer" {
+    let image=Vec.filled(16,Hit29 {})
+    let a=Point29 {p:vec(-1.0,-1.0,1.0),attr:splat(1.0),height:1.0}
+    let b=Point29 {p:vec(1.0,-1.0,1.0),attr:splat(1.0),height:1.0}
+    let c=Point29 {p:vec(0.0,1.0,1.0),attr:splat(1.0),height:1.0}
+    triangle29(mut image,a,c,b,1,4,4,1.0,false,V {})
+    assert image[9].iz==0.0
+    triangle29(mut image,a,b,c,1,4,4,1.0,false,V {})
+    assert image[9].iz==1.0
+    a.p=scale(a.p,2.0)
+    b.p=scale(b.p,2.0)
+    c.p=scale(c.p,2.0)
+    triangle29(mut image,a,b,c,2,4,4,1.0,false,V {})
+    assert image[9].tag==1
+    let reflected=Vec.filled(16,Hit29 {})
+    triangle29(mut reflected,a,c,b,0,4,4,1.0,true,V {})
+    assert reflected[9].iz==0.5
+}
+
+test "R29 odd-sized mirror filters preserve flat radiance through all seven levels" {
+    let pixels=Vec.filled(63,vec(0.125,0.75,3.0))
+    let mip=reduce29(pixels.view_of(),9,7,false)
+    for level in 0u64..7 {
+        assert length(sub(level29(mip,level,1.02,-0.1),pixels[0]))<0.000001
+    }
+    assert length(sub(filter29(mip,5.7,0.1,0.7),pixels[0]))<0.000001
+    let dim=reduce29([splat(0.05)],1,1,true)
+    assert length(level29(dim,6,0.5,0.5))==0.0
+}
+
+test "R29 roughness attenuates reflected peaks and Fresnel rises at grazing angles" {
+    assert absf(fresnel29(1.0,1.0)-0.0204)<0.000001
+    assert fresnel29(0.12,1.0)>fresnel29(0.62,1.0)
+    let points=Vec.filled(128*128,V {})
+    points[64*128+64]=splat(12.0)
+    let mip=reduce29(points.view_of(),128,128,false)
+    let p=vec(0.0,0.0,-12.0)
+    let wet=Surface29 {rough:0.035,wet:1.0}
+    let dry=Surface29 {rough:0.8,wet:0.0}
+    let low=reflected29(mip,dry,p,V {y:1.0},V {x:1.0},0.504,0.504,9.0)
+    let high=reflected29(mip,wet,p,V {y:1.0},V {x:1.0},0.504,0.504,9.0)
+    assert valid_v(low) && valid_v(high) && high.y>low.y*10.0
+}
+
+test "R29 ripple is radial and periodic and never injects light" {
+    let p=vec(0.22,0.0,0.0)
+    let a=ripple29(p,0.0,0.48,2.25,0.37)
+    let b=ripple29(p,2.25,0.48,2.25,0.37)
+    assert length(sub(a,b))<0.00001 && a.z==0.0 && a.y==0.0
+    assert length(ripple29(V {},0.0,0.48,2.25,0.37))==0.0
+    assert length(ripple29(p,1.4,0.48,2.25,0.37))==0.0
+}
+
+test "R29 sensor noise is keyed to source tick rather than render order" {
+    let c=vec(0.023,0.055,0.065)
+    let a=develop29(c,0.5,1.0,21,12,562)
+    let b=develop29(c,0.5,1.0,21,12,563)
+    let again=develop29(c,0.5,1.0,21,12,562)
+    assert length(sub(a,b))>0.00001 && length(sub(a,again))==0.0
+    assert response29(0.0)==0.0 && response29(0.12)<response29(1.0)
+    assert valid_v(develop29(splat(31.0),1.5,1.0,0,0,384))
+}
+
+test "R29 closed fittings and lights below the slab contribute no specular light" {
+    let lamp=Fixture29 {center:V {y:2.9},half_axis:V {z:0.55},energy:splat(4.1)}
+    let n=V {y:1.0}
+    let bright=fixture29(lamp,V {},n,n,0.24,1.0)
+    let shadow=fixture29(lamp,V {},n,n,0.24,0.0)
+    let reverse=fixture29(lamp,V {y:3.5},n,n,0.24,1.0)
+    assert bright.x>0.0 && valid_v(bright)
+    assert length(shadow)==0.0 && length(reverse)==0.0
+    assert absf(fixture29(lamp,V {},n,n,0.24,0.5).y-0.5*bright.y)<0.00001
+}

@@ -105,3 +105,15 @@ Plasma 1.0 is benchmarked openly and respectfully against peer CLI/micro-3D and 
 - **GCC (`g++ 15.2.0`) & Rust (`rustc 1.95.0`):** Cross-language benchmark harnesses in `benchmarks/` (and optional C++20/OpenMP reference importer in `import/`).
 - **Blender 5.2.3 LTS:** Optional `.glb`/`.blend` asset export validation and CPU Cycles benchmark baseline (`benchmarks/blender_compare.py`).
 - **GNU `time` & Python 3 (stdlib):** Wall-clock timing, peak resident memory (RSS) telemetry, and benchmark result aggregation.
+
+## Garage R29
+
+*Service Hours* is an 80M production. The field guide contains flattened production stills and diagrams for identifying the benchmark. The marks and the featured likeness remain with their owners. The standalone example contains the static environment and lens track. The actor, logo source files, sound mix and Studio project are excluded.
+
+The environment uses surface information derived from [Poly Haven CC0 materials](https://polyhaven.com/license). Source artists and maps are listed below.
+
+- Jenelle van Heerden — [Garage Floor](https://polyhaven.com/a/garage_floor)
+- Dimitrios Savva — [Hangar Concrete Floor](https://polyhaven.com/a/hangar_concrete_floor) and [Smooth Concrete Floor](https://polyhaven.com/a/smooth_concrete_floor)
+- Rob Tuytel — [Damaged Concrete Floor](https://polyhaven.com/a/damaged_concrete_floor), [Dirty Concrete](https://polyhaven.com/a/dirty_concrete) and [Concrete](https://polyhaven.com/a/concrete)
+
+The wayfinding graphics use rasterized lettering from Liberation Sans and OSP-DIN. The example includes no font software.
