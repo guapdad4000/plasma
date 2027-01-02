@@ -1,0 +1,101 @@
+namespace plasma
+
+fn aj_new(path:str,suffix:str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    aj_require(std.text.ends_with(path,suffix) && !std.sys.Fs.exists(path)?,7181)?
+}
+fn aj_vec_text(p:V)->str {
+    let x=p.x;let y=p.y;let z=p.z
+    "$x,$y,$z"
+}
+fn aj_quat_text(q:AjQ)->str {
+    let xyz=aj_vec_text(q.v);let w=q.w
+    "$xyz,$w"
+}
+fn aj_pose_text(mut b:std.bytes.Bytes,p:AjPose) {
+    b.push_str("[");b.push_str(aj_vec_text(p.root))
+    for j in 0u64..51 {b.push_str(",");b.push_str(aj_quat_text(p.q[j]))}
+    b.push_str("]")
+}
+fn aj_emit_objects(mut b:std.bytes.Bytes,c:AjClip,e:AjEdit,start:u64,end:u64,geometry:bool) {
+    b.push_str("{")
+    for k in 0u64..c.props.len() {
+        if k>0 {b.push_str(",")}
+        let prop=c.props[k]
+        b.push_str(std.json.encode(prop.name))
+        b.push_str(":{")
+        if geometry {
+            b.push_str(prop.info)
+            if prop.wrist53 {b.push_str("\"plasmaGrip\":\"wrist53\",")}
+        }
+        else {
+            b.push_str("\"shape\":");b.push_str(std.json.encode(prop.shape));b.push_str(",")
+        }
+        b.push_str("\"xyz_xyzw\":[")
+        for i in start..end {
+            let o=aj_object(c,e,k,i)
+            if i>start {b.push_str(",")}
+            b.push_str("[");b.push_str(aj_vec_text(o.at));b.push_str(",")
+            b.push_str(aj_quat_text(o.q));b.push_str("]")
+        }
+        b.push_str("]")
+        if prop.sizes.len()>0 {
+            b.push_str(",\"scale\":[")
+            for i in start..end {
+                if i>start {b.push_str(",")}
+                let s=aj_prop_at(prop,aj_fraction(c,e,i)).size
+                b.push_str("[");b.push_str(aj_vec_text(s));b.push_str("]")
+            }
+            b.push_str("]")
+        }
+        b.push_str("}")
+    }
+    b.push_str("}")
+}
+fn aj_emit_events(mut b:std.bytes.Bytes,c:AjClip,e:AjEdit) {
+    b.push_str("[")
+    let first=true
+    for i in 0u64..c.events.len() {
+        let m=c.events[if e.reverse {c.events.len()-1-i} else {i}]
+        if m.t<e.start || m.t>e.end {continue}
+        let t=if e.reverse {(e.end-m.t)/e.speed} else {(m.t-e.start)/e.speed}
+        if !first {b.push_str(",")}
+        first=false
+        if m.name=="" {b.push_str("$t")}
+        else {b.push_str("[");b.push_str(std.json.encode(m.name));b.push_str(",$t]")}
+    }
+    b.push_str("]")
+}
+fn aj_export(c:AjClip,e:AjEdit)->std.bytes.Bytes fails {std.Malformed} {
+    let n=aj_ticks(e);let t=aj_seconds(e)
+    aj_require(n*(210+10*c.props.len())<2300000,7182)?
+    let b=std.bytes.Bytes.with_capacity(n*2150)
+    b.push_str("{\"duration\":$t,\"poses\":[")
+    for i in 0u64..n {
+        if i>0 {b.push_str(",")}
+        aj_pose_text(mut b,aj_sample(c,e,i))
+    }
+    b.push_str("],\"events\":");aj_emit_events(mut b,c,e)
+    b.push_str(",\"props\":");aj_emit_objects(mut b,c,e,0,n,true)
+    b.push_str("}\n")
+    aj_require(b.len()<=33554432,7183)?
+    move b
+}
+fn aj_pose_report(c:AjClip,e:AjEdit,i:u64) needs {std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+    aj_require(i<aj_ticks(e),7184)?
+    let p=aj_sample(c,e,i);let w=aj_world(p)
+    let names=std.text.split_whitespace(AJ_NAMES)
+    let b=std.bytes.Bytes.with_capacity(8192)
+    let seconds=aj_fraction(c,e,i)*c.seconds
+    b.push_str("{\"tick\":$i,\"source_seconds\":$seconds,\"pose\":")
+    aj_pose_text(mut b,p)
+    b.push_str(",\"world_metres\":{")
+    for j in 0u64..51 {
+        if j>0 {b.push_str(",")}
+        let name=names[j];let pos=aj_vec_text(w.point[j])
+        b.push_str("\"$name\":[$pos]")
+    }
+    b.push_str("},\"props\":")
+    aj_emit_objects(mut b,c,e,i,i+1,false)
+    b.push_str("}\n")
+    std.sys.Stdio.write_out(b.to_str()?)?
+}

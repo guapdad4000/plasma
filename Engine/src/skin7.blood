@@ -62,6 +62,16 @@ fn rig4_skin(rig:Rig4,pose:[Joint],rest:[Vertex],mut points:Vec<Vertex>) {
     if !valid_skin8(rig,pose,rest,points) {return}
     let columns=palette8(pose)
     let palette=columns[0..pose.len()]
+    if rig.shape37 {
+        let joints=joint_palette37(pose)
+        let dq=joints[0..pose.len()]
+        let k=0u64
+        for dst in mut points {
+            joint_skin37(mut dst,rest[k],rig.weights[k],rig.rest,dq,palette)
+            k+=1
+        }
+        return
+    }
     let i=0u64
     for dst in mut points {
         skin_point8(mut dst,rest[i],rig.weights[i],palette)
@@ -80,6 +90,18 @@ fn parallel_skin8(rig:Rig4,pose:[Joint],rest:[Vertex],mut points:Vec<Vertex>) ne
     // Tasks passes the chunk ordinal, so derive the first vertex here.
     let stride=((rest.len()+2047)/2048)*256
     if stride==0 {return}
+    if rig.shape37 {
+        let joints=joint_palette37(pose)
+        let dq=joints[0..pose.len()]
+        std.tasks.par_for_chunks_mut<Vertex>(mut points,stride,|band:u64,mut chunk:[Vertex]| {
+            let k=band*stride
+            for dst in mut chunk {
+                joint_skin37(mut dst,rest[k],rig.weights[k],rig.rest,dq,palette)
+                k+=1
+            }
+        })
+        return
+    }
     std.tasks.par_for_chunks_mut<Vertex>(mut points,stride,|band:u64,mut chunk:[Vertex]| {
         let i=band*stride
         for dst in mut chunk {

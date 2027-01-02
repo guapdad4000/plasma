@@ -106,6 +106,7 @@ fn actor_bind4(mut a:Actor4,definition:str) fails {std.Malformed} {
     if a.rest.len()>0 {mesh.points.append_copy(a.rest)} else {mesh.points.append_copy(a.mesh.points)}
     let rig=if definition=="" {rig4_auto(mesh)?} else {rig4_custom(mesh,definition)?}
     a.rig=move rig
+    a.rig.shape37=true
     a.keys.clear()
     a.custom=definition!=""
     if !a.custom {a.source="auto"}
@@ -218,7 +219,8 @@ fn document_base4(w:World4,base:str) -> str {
     let detail=flag4(w.auto8)
     let shadow=w.shadow8
     let live=if modern8 {"live $lit $shadow $detail\n"} else {""}
-    let revision=if modern8 {5u32} else if lens!="" || w.objects.len()>12 || (for a in w.objects {if a.crowd {break true}} else {false}) {4u32} else {3u32}
+    let shaped=for a in w.objects {if a.rig.shape37 {break true}} else {false}
+    let revision=if shaped {6u32} else if modern8 {5u32} else if lens!="" || w.objects.len()>12 || (for a in w.objects {if a.crowd {break true}} else {false}) {4u32} else {3u32}
     let s=if modern || revision>=4 {"PLASMA4 $revision\nview $c $view $l $g $b $wire $hdr\n$live$lens$track"} else if w.hdr {"PLASMA4 2\nview $c $view $l $g $b $wire 1\n"} else {"PLASMA4 1\nview $c $view $l $g $b $wire\n"}
     for a in w.objects {
         let name=a.source
@@ -232,6 +234,7 @@ fn document_base4(w:World4,base:str) -> str {
                 if r!="" && !std.text.starts_with(r,"#") {std.text.push(mut s,"bone $r\n")}
             }
         }
+        if a.rig.shape37 {std.text.push(mut s,"skin shape\n")}
         if a.crowd {std.text.push(mut s,"stage 2\n")} else if a.stage {std.text.push(mut s,"stage 1\n")}
         if a.phase!=0 || a.sway {
             let shift=a.phase
@@ -302,6 +305,7 @@ fn parse4(text:str,folder:str) -> World4 needs {std.sys.Fs}
     let lens=false
     let rev4=false
     let rev5=false
+    let rev6=false
     let live=false
     let face=Expression8 {}
     let crowd=false
@@ -322,6 +326,7 @@ fn parse4(text:str,folder:str) -> World4 needs {std.sys.Fs}
         let cmd=words[0]
         let n=words.len()
         if stage==0 && s=="PLASMA4 1" {stage=1;continue}
+        if stage==0 && s=="PLASMA4 6" {stage=1;extended=true;modern=true;rev4=true;rev5=true;rev6=true;continue}
         if stage==0 && s=="PLASMA4 5" {stage=1;extended=true;modern=true;rev4=true;rev5=true;continue}
         if stage==0 && s=="PLASMA4 4" {stage=1;extended=true;modern=true;rev4=true;continue}
         if stage==0 && s=="PLASMA4 3" {stage=1;extended=true;modern=true;continue}
@@ -359,6 +364,8 @@ fn parse4(text:str,folder:str) -> World4 needs {std.sys.Fs}
             look=Look6 {}
             face=Expression8 {}
             seen=0
+        } else if stage==3 && rev6 && s=="skin shape" && (seen&8192)==0 {
+            seen=seen|8192
         } else if stage==3 && rev5 && source=="pinstripe" && cmd=="face" && n==6 && (seen&4096)==0 {
             let v=docvec4(words,1,-1.0,1.0)?
             face=Expression8 {smile:v.x,brow:v.y,gaze:v.z,blink:docflag4(words[4])?,alive:docflag4(words[5])?}
@@ -400,6 +407,9 @@ fn parse4(text:str,folder:str) -> World4 needs {std.sys.Fs}
             a.look=copy_look6(look)
             if (seen&4)!=0 {shape6(mut a)}
             if bones!="" {actor_bind4(mut a,bones)?}
+            // Older documents keep their authored path, including custom skeletons.
+            a.rig.shape37=(seen&8192)!=0
+            if a.rig.shape37 && a.rig.rest.len()==0 {fail std.Malformed {at:row}}
             a.position=docvec4(words,1,-10000.0,10000.0)?
             a.rotation=docvec4(words,4,-36000.0,36000.0)?
             a.size=within(words[7],0.0000001,200000.0)?

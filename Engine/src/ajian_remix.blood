@@ -1,0 +1,92 @@
+namespace plasma
+
+struct AjRemix {
+    arc:f32=0.0,gesture:str="",part:str="upper",at:u64=0,span:u64=0,
+    blend:u64=18,strength:f32=1.0
+}
+fn aj_mask(part:str,j:u64)->bool {
+    if part=="upper" {return j>0 && j<43}
+    if part=="head" {return j==3 || j==4}
+    if part=="arms" {return j>=5 && j<43}
+    if part=="left-arm" {return j>=5 && j<24}
+    part=="right-arm" && j>=24 && j<43
+}
+fn aj_remix_flags(flags:[str])->AjRemix fails {std.Malformed,std.Overflow} {
+    let s=AjRemix {};let k=0u64;let layering=false
+    while k<flags.len() {
+        let flag=flags[k];k+=1
+        aj_require(k<flags.len(),7340)?
+        let val=flags[k];k+=1
+        if flag=="--arc" {s.arc=within(val,-180.0,180.0)?;continue}
+        layering=true
+        if flag=="--gesture" {s.gesture=val.clone()}
+        else if flag=="--part" {
+            aj_require(val=="head" || val=="upper" || val=="arms" || val=="left-arm" || val=="right-arm",7341)?
+            s.part=val.clone()
+        } else if flag=="--at" {s.at=whole(val,0,7200)?}
+        else if flag=="--span" {s.span=whole(val,3,7201)?}
+        else if flag=="--blend" {s.blend=whole(val,0,3600)?}
+        else if flag=="--strength" {s.strength=within(val,0.0,1.0)?}
+        else {fail std.Malformed {at:7342}}
+    }
+    aj_require(s.gesture!="" || (!layering && s.arc!=0.0),7343)?
+    move s
+}
+fn aj_layer(mut c:AjClip,g:AjClip,s:AjRemix) fails {std.Malformed} {
+    let n=c.poses.len()
+    aj_require(s.at+3<=n,7344)?
+    let span=s.span
+    if span==0 {
+        span=aj_ticks(AjEdit {end:g.seconds})
+        if span>n-s.at {span=n-s.at}
+    }
+    aj_require(span>=3 && s.at+span<=n && c.events.len()+g.events.len()+2<=4096,7345)?
+    let fade=if s.blend*2<span {s.blend} else {(span-1)/2}
+    for i in 0u64..span {
+        let t=i.to_f32()/(span-1).to_f32()
+        let p=aj_at(g,t)
+        let edge=if i<span-1-i {i} else {span-1-i}
+        let weight=s.strength*if fade==0 {1.0} else {ease(0.0,fade.to_f32(),edge.to_f32())}
+        if weight<=0.0 {continue}
+        for j in 1u64..43 {
+            if !aj_mask(s.part,j) {continue}
+            let base=c.poses[s.at+i].q[j]
+            c.poses[s.at+i].q[j]=aj_slerp(base,p.q[j],weight)
+        }
+    }
+    let part=s.part
+    let begin=c.seconds*(s.at.to_f32()/(n-1).to_f32())
+    let end=c.seconds*((s.at+span-1).to_f32()/(n-1).to_f32())
+    c.events.push(AjMark {name:"Gesture in / $part",t:begin})
+    for mark in g.events {
+        c.events.push(AjMark {name:mark.name.clone(),t:mixf(begin,end,sat(mark.t/g.seconds))})
+    }
+    c.events.push(AjMark {name:"Gesture out / $part",t:end})
+    c.events.sort_unstable_by({x,y=>
+        if x.t<y.t {std.Ordering.Less} else if x.t>y.t {std.Ordering.Greater} else {std.Ordering.Equal}
+    })
+}
+fn aj_remix_cmd(root:str,mut c:AjClip,args:[str]) needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    let m=args.len()
+    aj_require(m>=6,7346)?
+    aj_new(args[3],".json")?
+    let spec=aj_remix_flags(args[4..m])?
+    let edit=AjEdit {end:c.seconds}
+    let n=aj_ticks(edit)
+    if spec.arc!=0.0 && c.props.len()!=0 {
+        std.sys.Stdio.write_err_bytes(b"Choose a body-only locomotion track for --arc. Stationary objects would lose their contacts.\n")?
+        fail std.Malformed {at:7347}
+    }
+    let sampled:Vec<AjPose> = Vec.with_capacity(n)
+    for i in 0u64..n {sampled.push(aj_sample(c,edit,i))}
+    c.poses=move sampled
+    if spec.arc!=0.0 {aj_curve(mut c,spec.arc)}
+    if spec.gesture!="" {
+        let g=aj_open(root,spec.gesture)?
+        aj_layer(mut c,g,spec)?
+    }
+    let data=aj_export(c,edit)?
+    aj_publish(args[3],data.view_of())?
+    aj_describe(c,edit)?
+}

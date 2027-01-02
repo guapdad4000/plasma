@@ -108,18 +108,19 @@ fn actors9(s:Flight9,t:u64,offsets:[V],mut points:Vec<Vertex>) needs {std.tasks.
             let p=s.patches[id]
             let end=if p.base+p.count>begin+dst.len() {dst.len()} else {p.base+p.count-begin}
             expand9(s,t,p,begin+j,mut dst[j..end])
-            if p.group!=2 {
+            if p.group!=2 && courier_patch37(id,p,s.patches.len())==0 {
                 for k in j..end {
                     let raw=dst[k].p
                     if id==575 {raw=add(raw,offsets[t*8+(begin+k-p.base)/37])}
                     dst[k].p=place9(q,t,p.group,raw)
                 }
-            } else {
+            } else if p.group==2 {
                 for k in j..end {dst[k].local=mul(dst[k].local,s.prefs.dye)}
             }
             j=end
         }
     })
+    courier_stage37(s,t,mut points)
 }
 fn normal9(points:[Vertex],k:u64,p:Patch9,t:u64,q:[f32]) -> V {
     let x=(k-p.base)%p.cols

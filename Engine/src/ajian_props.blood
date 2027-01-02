@@ -1,0 +1,77 @@
+namespace plasma
+
+// Small, character-free primitives for standalone dense takes (for example
+// the portable raise-cup example). Box parameters below are full extents.
+fn aj_cylinder(mut mesh:AjMesh,at:V,height:f32,radius:f32,color:V) {
+    for i in 0u64..24 {
+        let a=TAU*i.to_f32()/24.0;let b=TAU*(i+1).to_f32()/24.0
+        let up=V {y:height}
+        let top=add(at,up)
+        let p=aj_ring(at,Basis {},0.0,radius,a)
+        let q=aj_ring(at,Basis {},0.0,radius,b)
+        mesh.faces.push(AjQuad {a:p,b:add(p,up),c:add(q,up),d:q,rgb:color})
+        mesh.faces.push(AjQuad {a:top,b:add(q,up),c:add(p,up),d:top,rgb:color})
+        mesh.faces.push(AjQuad {a:at,b:p,c:q,d:at,rgb:color})
+    }
+}
+fn aj_primitive(mut mesh:AjMesh,shape:str,h:f32) fails {std.Malformed} {
+    let gold=vec(0.90,0.64,0.28);let dark=vec(0.18,0.24,0.29);let mint=vec(0.31,0.74,0.68)
+    let r=Basis {}
+    if shape=="knife" {
+        let handle=Basis {x:r.x,y:r.z,z:neg(r.y)}
+        let at=V {}
+        for i in 0u64..16 {
+            let a=TAU*i.to_f32()/16.0;let b=TAU*(i+1).to_f32()/16.0
+            let p=aj_ring(at,handle,-0.065,0.013,a);let q=aj_ring(at,handle,-0.065,0.013,b)
+            let u=V {z:0.119}
+            mesh.faces.push(AjQuad {a:p,b:add(p,u),c:add(q,u),d:q,rgb:dark})
+            mesh.faces.push(AjQuad {a:V {z: -0.065},b:p,c:q,d:V {z: -0.065},rgb:gold})
+        }
+        aj_box(mut mesh,V {z:0.058},r,vec(0.020,0.021,0.026),gold)
+        aj_box(mut mesh,vec(0.0,-0.025,0.146),r,vec(0.0027,0.073,0.164),vec(0.57,0.66,0.71))
+        aj_box(mut mesh,vec(0.0,-0.0627,0.146),r,vec(0.0012,0.0026,0.164),vec(0.84,0.93,0.94))
+    } else if shape=="cup" {
+        aj_cylinder(mut mesh,V {y: -0.054},0.108,0.036,mint)
+        aj_cylinder(mut mesh,V {y:0.050},0.006,0.037,gold)
+        aj_cylinder(mut mesh,V {y:0.056},0.001,0.032,dark)
+    } else if shape=="stand" {
+        aj_require(h>0.05 && h<10.0,7245)?
+        aj_cylinder(mut mesh,V {y:h-0.024},0.024,0.104,gold)
+        aj_cylinder(mut mesh,V {},h-0.024,0.020,dark)
+        aj_cylinder(mut mesh,V {},0.024,0.105,dark)
+    } else if shape=="table" || shape=="seat" {
+        let seat=shape=="seat"
+        let top=if seat {0.0f32} else {h}
+        let height=if seat {0.46f32} else {h}
+        aj_require(height>0.04 && height<10.0,7246)?
+        let sz=if seat {vec(0.40,0.036,0.36)} else {vec(0.56,0.032,0.32)}
+        aj_box(mut mesh,V {y:top-sz.y*0.5},r,sz,gold)
+        for a in [-1.0f32,1.0f32] {
+            for b in [-1.0f32,1.0f32] {
+                let pos=vec(a*(sz.x*0.5-0.033),top-height*0.5,b*(sz.z*0.5-0.03))
+                aj_box(mut mesh,pos,r,vec(0.027,height,0.027),dark)
+            }
+        }
+    } else if shape=="tray" {
+        aj_box(mut mesh,V {},r,vec(0.264,0.010,0.178),gold)
+        for s in [-1.0f32,1.0f32] {
+            aj_box(mut mesh,vec(s*0.128,0.017,0.0),r,vec(0.008,0.034,0.178),dark)
+            aj_box(mut mesh,vec(0.0,0.010,s*0.085),r,vec(0.248,0.020,0.008),dark)
+        }
+    } else if shape=="box" {
+        aj_require(h> -0.08 && h<10.0,7247)?
+        aj_box(mut mesh,V {y:0.036},r,vec(0.17+2.0*h,0.102,0.150),gold)
+        aj_box(mut mesh,V {y:0.087},r,vec(0.176+2.0*h,0.018,0.152),mint)
+        aj_box(mut mesh,V {y:0.040},r,vec(0.024,0.116,0.154),dark)
+    } else if shape=="case" || shape=="artcase" {
+        let handle=shape=="artcase"
+        let w=if handle {0.151f32} else {0.125+h}
+        let y=if handle {-0.197f32} else {-0.012f32}
+        aj_require(w>0.0 && w<10.0,7248)?
+        aj_box(mut mesh,V {y},r,vec(w*2.0,if handle {0.226f32} else {0.122f32},0.132),dark)
+        for a in [-1.0f32,1.0f32] {
+            aj_box(mut mesh,vec(a*w*0.64,y,0.0),r,vec(0.024,-y+0.115,0.137),gold)
+        }
+        if handle {aj_box(mut mesh,V {},r,vec(0.204,0.026,0.027),gold)}
+    } else {fail std.Malformed {at:7249}}
+}

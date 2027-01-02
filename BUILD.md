@@ -1,6 +1,10 @@
 # Building the handoff
 
-## Use the included executable
+For a Git checkout, start with the [Blood toolchain](#rebuild-plasma) and run `./scripts/build` from the root. The engine binary is generated locally. Use `./scripts/check-upgrades` for the headless fixtures or `./scripts/check` for native release and guarded tests plus Garage and the integration checks. FFmpeg is required for decoded frame comparisons. Use `node mcp/test-rigs.mjs` for the MCP server.
+
+The Flight and Prisma sections of `scripts/check` run when their handoff files exist. Use `PLASMA_FLIGHT_DIR` for the directory containing `Flight.pflight` and its dependencies. Use `PLASMA_PRISMA_DIR` for the one containing `Prisma/` and `Comparison.jsonl`. Missing optional roots report a skip. An incomplete or explicitly requested fixture fails the check. Keep those files outside Git.
+
+## Run a built executable
 
 Linux x86-64, glibc, the OpenGL and EGL loaders and their normal runtime dependencies are required. Run `ldd Engine/bin/plasma` to diagnose missing libraries. No display is needed for Flight, headless stills or the cloth audit. The .p4 editor uses a local X11 or XWayland display. The GPU depth feature belongs to the interactive .p4 editor. Flight renders on the CPU.
 

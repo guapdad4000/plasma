@@ -1,0 +1,16 @@
+namespace plasma
+// Scene-owned exposure sheet. The clock starts at zero. This starter is silent.
+fn impacts34()->Vec<Impact34> {
+    let track:Vec<Impact34> = Vec.with_capacity(4)
+    // The six-drawing heavy cue holds the complete plate for 2, 2, 3, 3, 2, 2 ticks.
+    // track.push(Impact34 {tick:60,anchor:RIGHT34,point:vec(0.0,-0.01,0.0),degrees:-60.0,holds:weight34(),palette:SOLAR34})
+    track
+}
+fn story34(mut p:Plate34,c:Impact34,d:u64) fails {std.Malformed} {
+    if c.art==FORCE34 {forceInk34(mut p,c,d)?;return}
+    // An optional image on drawing 3. Assign art:1 on a six-drawing cue to use it.
+    if c.art==1 && d==3 {
+        oval34(mut p,0.0,0.0,0.24,0.19,10.0,0.018,LIGHT34)?
+        pen34(mut p,-0.27,-0.08,0.35,0.13,0.023,0.0,PAPER34)?
+    }
+}

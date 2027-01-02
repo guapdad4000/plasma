@@ -1,0 +1,128 @@
+namespace plasma
+
+// Stable WAC1 delta order. CSV columns are resolved by name once per take.
+struct WitRig {v:[f32;52]=[0.0f32;52]}
+struct WitnessFace {t:f64,rig:WitRig}
+struct WitMap {col:[u64;52]=[0u64;52],count:u64=0}
+fn wit_names()->[str;52] {
+    ["browDownLeft",
+    "browDownRight",
+    "browInnerUp",
+    "browOuterUpLeft",
+    "browOuterUpRight",
+    "cheekPuff",
+    "cheekSquintLeft",
+    "cheekSquintRight",
+    "eyeBlinkLeft",
+    "eyeBlinkRight",
+    "eyeLookDownLeft",
+    "eyeLookDownRight",
+    "eyeLookInLeft",
+    "eyeLookInRight",
+    "eyeLookOutLeft",
+    "eyeLookOutRight",
+    "eyeLookUpLeft",
+    "eyeLookUpRight",
+    "eyeSquintLeft",
+    "eyeSquintRight",
+    "eyeWideLeft",
+    "eyeWideRight",
+    "jawForward",
+    "jawLeft",
+    "jawOpen",
+    "jawRight",
+    "mouthClose",
+    "mouthDimpleLeft",
+    "mouthDimpleRight",
+    "mouthFrownLeft",
+    "mouthFrownRight",
+    "mouthFunnel",
+    "mouthLeft",
+    "mouthLowerDownLeft",
+    "mouthLowerDownRight",
+    "mouthPressLeft",
+    "mouthPressRight",
+    "mouthPucker",
+    "mouthRight",
+    "mouthRollLower",
+    "mouthRollUpper",
+    "mouthShrugLower",
+    "mouthShrugUpper",
+    "mouthSmileLeft",
+    "mouthSmileRight",
+    "mouthStretchLeft",
+    "mouthStretchRight",
+    "mouthUpperUpLeft",
+    "mouthUpperUpRight",
+    "noseSneerLeft",
+    "noseSneerRight",
+    "tongueOut"]
+}
+// Witness device CSV uses side suffixes only on paired controls.
+fn wit_label(label:str)->str {
+    let pair=std.text.split(label,"_")
+    if pair.len()==2 && pair[0]!="mouth" && pair[0]!="jaw" {
+        let stem=pair[0]
+        if pair[1]=="L" {return "${stem}Left"}
+        if pair[1]=="R" {return "${stem}Right"}
+    }
+    label.clone()
+}
+fn wit_map(head:[str])->WitMap fails {std.Malformed} {
+    let names=wit_names()
+    let map=WitMap {}
+    for j in 0u64..head.len() {
+        let label=wit_label(head[j])
+        for i in 0u64..52 {
+            if label==names[i] {
+                rain_demand(map.col[i]==0,6100)?
+                map.col[i]=j+1;map.count+=1
+            }
+        }
+    }
+    let legacy=map.count==5 && map.col[8]*map.col[9]>0 && map.col[24]>0 && map.col[43]>0 && map.col[44]>0
+    rain_demand(map.count==52 || legacy,6101)?
+    move map
+}
+fn wit_key(row:[str],map:WitMap)->WitRig fails {std.Malformed} {
+    let rig=WitRig {}
+    for i in 0u64..52 {
+        let j=map.col[i]
+        if j>0 {rig.v[i]=within(row[j-1],0.0,1.0)?}
+    }
+    move rig
+}
+fn wit_channels(keys:[WitnessFace],time:f64)->WitRig {
+    let result=WitRig {}
+    let end=keys.len()
+    if end==0 || time<keys[0].t || time>keys[end-1].t+0.000001 {return move result}
+    let i=0u64
+    while i+1<end {let mid=(i+end)/2;if keys[mid].t<=time {i=mid} else {end=mid}}
+    if i+1==keys.len() || time==keys[i].t {return keys[i].rig.clone()}
+    let gap=keys[i+1].t-keys[i].t
+    if gap>0.125 {return move result}
+    let f=((time-keys[i].t)/gap).to_f32()
+    for k in 0u64..52 {result.v[k]=mixf(keys[i].rig.v[k],keys[i+1].rig.v[k],f)}
+    move result
+}
+fn wit_legacy(r:WitRig)->V {
+    vec((r.v[43]+r.v[44])*0.5,(r.v[8]+r.v[9])*0.5,r.v[24])
+}
+fn wit_print52(r:WitRig) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let names=wit_names()
+    for i in 0u64..52 {
+        let name=names[i];let value=r.v[i]
+        std.sys.Stdio.write_out("$name,$value\n")?
+    }
+}
+
+test "Witness phone aliases preserve sides and reject duplicate canonical channels" {
+    assert try {
+        let map=wit_map(["eyeBlink_R","eyeBlink_L","mouthSmile_L","mouthSmile_R","jawOpen"])?
+        map.col[8]==2 && map.col[9]==1 && map.col[43]==3 && map.col[44]==4 && wit_label("jawLeft")=="jawLeft"
+    } catch {std.Malformed {..}=>false}
+    assert try {
+        let _=wit_map(["eyeBlink_L","eyeBlinkLeft","eyeBlink_R","mouthSmile_L","mouthSmile_R","jawOpen"])?
+        false
+    } catch {std.Malformed {..}=>true}
+}

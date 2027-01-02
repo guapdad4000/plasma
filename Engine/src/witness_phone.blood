@@ -1,0 +1,64 @@
+namespace plasma
+
+fn wit_be(d:[u8],p:u64)->u32 {
+    std.bytes.load_u32_be(d,p)
+}
+// Demuxed QuickTime mebx packets with an accompanying PTS,size index.
+fn wit_phone(root:str,kind:str,time:f64)->V needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    let d=std.sys.Fs.read_regular_bounded("$root/$kind.bin",16777216)?
+    let index=read4("$root/$kind.csv",8388608)?
+    let p=0u64;let result=V {};let best=0.051
+    for line in std.text.lines(index) {
+        if line=="" {continue}
+        let a=std.text.split(line,",")
+        rain_demand(a.len()>=2,6020)?
+        let t=wit_num(a[0])?
+        let n=whole(a[1],8,65536)?
+        rain_demand(p+n<=d.len() && wit_be(d.view_of(),p).to_u64()==n,6021)?
+        let dt=if t>time {t-time} else {time-t}
+        if dt<best {
+            best=dt
+            if kind=="lux" {
+                rain_demand(n==12,6022)?
+                result=V {x:wit_be(d.view_of(),p+8).to_f32()*0.001}
+            } else if n==8 {result=V {}} else {
+                rain_demand(n==100 && wit_be(d.view_of(),p+12)==0x63726563 && wit_be(d.view_of(),p+40)==3,6023)?
+                let x=std.f32.from_bits(wit_be(d.view_of(),p+44))
+                let y=std.f32.from_bits(wit_be(d.view_of(),p+48))
+                let u=std.f32.from_bits(wit_be(d.view_of(),p+60))
+                let v=std.f32.from_bits(wit_be(d.view_of(),p+64))
+                rain_demand(x>=0.0 && u<=1.0 && y>=0.0 && v<=1.0 && u>x && v>y,6024)?
+                result=vec((x+u)*0.5,(y+v)*0.5,v-y)
+            }
+        }
+        p+=n
+    }
+    rain_demand(p==d.len() && (kind!="lux" || best<0.051),6025)?
+    result
+}
+fn wit_audio(path:str,out:str,c:WitnessCam,source:V) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let d=std.sys.Fs.read_regular_bounded(path,67108864)?
+    rain_demand(d.len()>0 && d.len()%2==0,6026)?
+    let offset=sub(source,c.eye)
+    let pan=dot(unit(offset),c.r)
+    let gain=1.0/hi(1.0,length(offset))
+    let lag=(absf(pan)*30.0).to_u64()
+    let n=d.len()/2+lag
+    let b=std.bytes.Bytes.with_capacity(44+n*4)
+    b.push_str("RIFF");rain_put_u32(mut b,36+4*n);b.push_str("WAVEfmt ")
+    b.push_u32_le(16);b.push_u16_le(1);b.push_u16_le(2);b.push_u32_le(48000);b.push_u32_le(192000)
+    b.push_u16_le(4);b.push_u16_le(16);b.push_str("data");rain_put_u32(mut b,n*4)
+    for i in 0u64..n {
+        for side in [-1.0f32,1.0f32] {
+            let delay=if side*pan<0.0 {lag} else {0u64}
+            let s=0i32
+            if i>=delay && i-delay<d.len()/2 {
+                s=std.bytes.load_u16_le(d.view_of(),2*(i-delay)).to_i32()
+                if s>=32768 {s-=65536}
+            }
+            let q=(s.to_f32()*gain*sat((1.0+pan*side)*0.5).sqrt()).to_i32()
+            b.push_u16_le(((q+65536)%65536).to_u16())
+        }
+    }
+    rain_write(out,b.view_of())?
+}

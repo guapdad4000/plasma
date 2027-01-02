@@ -181,3 +181,58 @@ test "End-to-end PT training converges, round-trips PNC2, and renders all 3 mode
         }
     }
 }
+
+test "CloudLab 8-family SDF scaffolds, 96^3 Value+Worley noise, 4D airflow, and AVX2 ScatterNet fusion render cleanly" {
+    provide { std.tasks.PoolTasks } {
+        // 1. Deterministic Mulberry32 & all 8 meteorological families produce valid non-empty volumes
+        let r0 = 18u32
+        let a = cl_mulberry32(mut r0)
+        let r1 = 18u32
+        let b = cl_mulberry32(mut r1)
+        assert absf(a - b) < 1.0e-7 && a >= 0.0 && a < 1.0
+
+        for k in 0u32..8u32 {
+            let (vol, off, lobes) = cl_build_form(k, 18)
+            assert vol.len() == CL_FORM_NX * CL_FORM_NY * CL_FORM_NZ
+            assert lobes >= 40
+            assert off.x >= 0.0 && off.x <= 1.0
+            let inside = 0u64
+            for v in vol { if v >= 128u8 { inside += 1 } }
+            assert inside > 200
+        }
+
+        // 2. Full CloudLab + AVX2 ScatterNet render, seamless 96^3 Value+Worley noise, and 4D airflow!
+        let model = neural_cloud_model_init(2026)
+        let bank = cl_bank_new()
+        let frame = CloudFrame {}
+        let cfg = CloudLabCfg { w: 80, h: 45, kind: 0, light_id: 3, seed: 18, time_sec: 4.0, steps: 96, neural_mix: 0.45 }
+        render_cloudlab_frame(model, mut bank, cfg, mut frame)
+        assert bank.cells.len() == CL_CELLS_SIDE * CL_CELLS_SIDE * CL_CELLS_SIDE * 4
+        let lo_v = 255u8; let hi_v = 0u8
+        for i in 0u64..(CL_CELLS_SIDE * CL_CELLS_SIDE * 4) {
+            let v = bank.cells[i * 4 + 1]
+            if v < lo_v { lo_v = v }
+            if v > hi_v { hi_v = v }
+        }
+        assert hi_v - lo_v > 100
+
+        // 3. Deterministic 4D airflow reverse-seeks identically and differs from t=0
+        let fam = cl_family(0)
+        let p = vec(0.4, 2.2, -0.3)
+        let q0 = cl_advect(p, fam, bank.cells.view_of(), bank.offset, 0.0)
+        let q1 = cl_advect(p, fam, bank.cells.view_of(), bank.offset, 18.0)
+        let q2 = cl_advect(p, fam, bank.cells.view_of(), bank.offset, 18.0)
+        assert absf(q1.x - q2.x) < 1.0e-6 && absf(q1.y - q2.y) < 1.0e-6
+        assert length(sub(q1, q0)) > 0.02
+
+        assert frame.pixels.len() == 80 * 45
+        assert frame.neural_evals > 0
+        let min_l = 255u32; let max_l = 0u32
+        for px in frame.pixels {
+            let l = (((px >> 16) & 255) + ((px >> 8) & 255) + (px & 255)) / 3
+            if l < min_l { min_l = l }
+            if l > max_l { max_l = l }
+        }
+        assert max_l - min_l > 60
+    }
+}

@@ -1,0 +1,79 @@
+namespace plasma
+
+// Original Plasma calibration figure. No external character, skin, texture
+// or source-model attachment. The mesh uses the 51 named animation nodes.
+fn aj_bind_space(v:V)->V {vec(v.x,-v.z,v.y)}
+fn aj_shell(mut m:Model,j:u64,p:V,r:V,color:V,axes:Basis) {
+    let large=length(r)>0.060
+    let nx=if large {16u64} else {8u64}
+    let ny=if large {10u64} else {6u64}
+    m.parts.push(Part {start:m.points.len(),nu:nx,nv:ny,looped:true,flip:false,mat:MAT_SATIN})
+    for y in 0u64..(ny+1) {
+        let lat=PI*(y.to_f32()/ny.to_f32()-0.5)
+        for x in 0u64..(nx+1) {
+            let a=TAU*x.to_f32()/nx.to_f32()
+            let u=vec(a.cos()*lat.cos(),a.sin()*lat.cos(),lat.sin())
+            m.points.push(Vertex {p:add(p,basis_mul(axes,mul(u,r))),local:color})
+            m.binds.push(bind(j.to_u32()))
+        }
+    }
+}
+fn aj_segment(mut m:Model,j:u64,p:V,q:V,radius:f32,color:V) {
+    let diff=sub(q,p)
+    let axes=rig4_aim(V {z:1.0},diff)
+    aj_shell(mut m,j,mix(p,q,0.5),vec(radius,radius,0.5*length(diff)+radius*0.46),color,axes)
+}
+fn aj_mannequin()->(Mesh,Rig4) {
+    let names=std.text.split_whitespace(AJ_NAMES)
+    let rest=aj_rest()
+    let rig=rig4_empty()
+    let model=Model {points:[],binds:[],parts:[],anchors:[V {};36]}
+    let stone=srgb(0xe7e8e3);let dark=srgb(0x222c3b);let lime=srgb(0xd6f54b);let teal=srgb(0x169891)
+    let v=[V {};51]
+    for j in 0u64..51 {
+        v[j]=aj_bind_space(rest[j])
+        rig4_add(mut rig,names[j],if j==0 {255u32} else {aj_parent(j).to_u32()},v[j])
+    }
+    let b=Basis {}
+    aj_shell(mut model,0,add(v[0],V {z:0.026}),vec(0.142,0.101,0.107),dark,b)
+    aj_segment(mut model,0,v[0],v[1],0.089,teal)
+    aj_segment(mut model,1,v[1],v[2],0.090,dark)
+    aj_shell(mut model,2,add(v[2],V {z:0.02}),vec(0.142,0.096,0.146),stone,b)
+    aj_shell(mut model,2,add(v[2],vec(0.0,-0.091,0.029)),vec(0.031,0.009,0.043),teal,b)
+    aj_segment(mut model,3,v[3],v[4],0.051,dark)
+    let head=add(v[4],vec(0.0,-0.009,0.072))
+    aj_shell(mut model,4,head,vec(0.104,0.101,0.137),stone,b)
+    aj_shell(mut model,4,add(head,V {y: -0.065}),vec(0.101,0.066,0.055),dark,b)
+    aj_shell(mut model,4,add(head,V {y: -0.125}),vec(0.057,0.009,0.008),lime,b)
+    for side in 0u64..2 {
+        let accent=if side==0 {teal} else {lime}
+        let s=5+19*side;let l=43+4*side
+        aj_segment(mut model,s,v[s],v[s+1],0.048,stone)
+        aj_segment(mut model,s+1,v[s+1],v[s+2],0.048,stone)
+        aj_segment(mut model,s+2,v[s+2],v[s+3],0.039,teal)
+        aj_shell(mut model,s+1,v[s+1],splat(0.054),accent,b)
+        aj_shell(mut model,s+2,v[s+2],splat(0.034),dark,b)
+        let h=s+3
+        aj_segment(mut model,h,v[h],v[h+4],0.030,dark)
+        for d in 0u64..5 {
+            let first=h+1+d*3
+            aj_segment(mut model,h,v[h],v[first],0.011,stone)
+            for k in 0u64..3 {
+                let j=first+k
+                let end=if k<2 {v[j+1]} else {add(v[j],scale(sub(v[j],v[j-1]),0.8))}
+                aj_segment(mut model,j,v[j],end,0.0075,if k==2 {accent} else {stone})
+            }
+        }
+        aj_segment(mut model,l,v[l],v[l+1],0.074,stone)
+        aj_shell(mut model,l+1,v[l+1],splat(0.058),dark,b)
+        aj_segment(mut model,l+1,v[l+1],v[l+2],0.057,stone)
+        aj_segment(mut model,l+2,v[l+2],v[l+3],0.046,dark)
+        aj_shell(mut model,l+2,add(v[l+2],vec(0.0,-0.019,-0.037)),vec(0.053,0.075,0.038),teal,b)
+        aj_shell(mut model,l+3,v[l+3],vec(0.052,0.059,0.025),accent,b)
+    }
+    let mesh=mesh_new()
+    std.mem.swap(mut mesh.points,mut model.points)
+    std.mem.swap(mut rig.weights,mut model.binds)
+    mesh_surface(mut mesh,model.parts)
+    (move mesh,move rig)
+}

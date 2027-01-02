@@ -1,0 +1,111 @@
+namespace plasma
+
+// A turn changes the heading of each horizontal step, including sway.
+// The pelvis follows the arc. A loaded boot keeps the heading of the
+// middle of its support window until it is free to turn in the swing.
+// Spend the turn during swing, when at least one foot can be moved.
+// Close to a double plant, twisting the pelvis would slide both shoes.
+fn aj_turn_progress(free:[f32],degrees:f32)->Vec<f32> {
+    let n=free.len()
+    let path:Vec<f32> = Vec.with_capacity(n)
+    let sum=0.0f32
+    path.push(sum)
+    for i in 1u64..n {
+        sum+=lo(free[i-1],free[i])
+        path.push(sum)
+    }
+    for i in 0u64..n {
+        let x=if sum<1.0 {i.to_f32()/(n-1).to_f32()} else {path[i]/sum}
+        path[i]=degrees*ease(0.0,1.0,x)
+    }
+    move path
+}
+fn aj_boot_angles(ground:[u32],side:u64,angle:[f32])->Vec<f32> {
+    let n=ground.len()
+    let result:Vec<f32> = Vec.filled(n,0.0f32)
+    let i=0u64;let last=0u64
+    while i<n {
+        if (ground[i]&aj_bit(side))==0 {i+=1;continue}
+        let start=i
+        while i+1<n && (ground[i+1]&aj_bit(side))!=0 {i+=1}
+        let anchor=if start==0 {start} else if i==n-1 {i} else {(start+i)/2}
+        let target=angle[anchor]
+        for k in start..(i+1) {
+            result[k]=lo(18.0,hi(-18.0,target-angle[k]))
+        }
+        if last+1<start {
+            for k in (last+1)..start {
+                result[k]=mixf(result[last],result[start],ease(last.to_f32(),start.to_f32(),k.to_f32()))
+            }
+        }
+        last=i;i+=1
+    }
+    if last+1<n {
+        for k in (last+1)..n {
+            result[k]=result[last]*(1.0-ease(last.to_f32(),(n-1).to_f32(),k.to_f32()))
+        }
+    }
+    move result
+}
+fn aj_turn_ankle(mut p:AjPose,j:u64,degrees:f32) {
+    if absf(degrees)<0.00001 {return}
+    let parent=aj_unit(aj_mul(aj_mul(p.q[0],p.q[j-2]),p.q[j-1]))
+    let local_axis=aj_rotate(AjQ {v:neg(parent.v),w:parent.w},V {y:1.0})
+    p.q[j]=aj_unit(aj_mul(aj_axis(local_axis,degrees),p.q[j]))
+}
+// Dampen residual slip at each plant in the new direction. Never
+// borrow the motion of a swinging toe to slow down the grounded foot.
+fn aj_curve_delta(old:[V],source:[V],prev:[V],feet:[V],degrees:f32)->V {
+    let sum=V {};let weight=0.0f32
+    for k in [0u64,1u64,3u64,4u64] {
+        let elev=hi(absf(old[k].y-0.002),absf(source[k].y-0.002))
+        let actual=aj_flat(sub(feet[k],prev[k]))
+        let step=turn(aj_flat(sub(source[k],old[k])),rad(degrees))
+        let w=(1.0-ease(0.0042,0.0062,elev))*(1.0-ease(0.001,0.005,length(step)))
+        sum=add(sum,scale(sub(scale(step,0.12),actual),w));weight+=w
+    }
+    over(sum,hi(weight,1.0))
+}
+fn aj_curve(mut c:AjClip,degrees:f32) {
+    let n=c.poses.len()
+    let ground:Vec<u32> = Vec.with_capacity(n)
+    let free:Vec<f32> = Vec.with_capacity(n)
+    for p in c.poses {
+        let feet=aj_feet(aj_world(p))
+        let lift=0.0f32
+        let mask=0u32
+        for side in 0u64..2 {
+            let gap=lo(feet[side*3].y,feet[side*3+1].y)
+            lift=hi(lift,gap)
+            if absf(gap-0.002)<0.010 {mask=mask|aj_bit(side)}
+        }
+        ground.push(mask)
+        free.push(ease(0.007,0.022,lift))
+    }
+    let angle=aj_turn_progress(free.view_of(),degrees)
+    let left=aj_boot_angles(ground.view_of(),0,angle.view_of())
+    let right=aj_boot_angles(ground.view_of(),1,angle.view_of())
+    let original=c.poses[0].root
+    let last=original
+    let prev=aj_feet(aj_world(c.poses[0]))
+    let old=prev
+    for i in 1u64..n {
+        let yaw=angle[i]
+        let mid=0.5*(yaw+angle[i-1])
+        let pose=c.poses[i]
+        let source=aj_feet(aj_world(pose))
+        let step=turn(sub(pose.root,original),rad(mid))
+        original=pose.root
+        pose.root=add(last,step)
+        pose.root.y=original.y
+        pose.q[0]=aj_mul(aj_axis(V {y:1.0},yaw),pose.q[0])
+        aj_turn_ankle(mut pose,45,left[i])
+        aj_turn_ankle(mut pose,49,right[i])
+        let feet=aj_feet(aj_world(pose))
+        let correction=aj_curve_delta(old,source,prev,feet,mid)
+        old=source
+        pose.root=add(pose.root,correction)
+        for k in 0u64..6 {prev[k]=add(feet[k],correction)}
+        last=pose.root;c.poses[i]=move pose
+    }
+}

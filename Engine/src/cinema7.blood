@@ -4,7 +4,10 @@ namespace plasma
 // field and key rotation come from the same authored shot as the viewport.
 @derive(Copy)
 struct Lens7 {center:V,distance:f32,radius:f32,focus:f32,aspect:f32}
-struct Cinema7 {scene:Studio4,rest:Vec<V>,boxes:Vec<Softbox>,lens:Lens7,ground:f32,pixel_span:f32}
+struct Cinema7 {
+    scene:Studio4,rest:Vec<V>,boxes:Vec<Softbox>,lens:Lens7,ground:f32,pixel_span:f32,
+    surface:ReliefMap=ReliefMap {},quality:u32=RELIEF_HIGH,tick:u32=0
+}
 
 fn light_rig7(center:V,b:Basis,size:f32) -> Vec<Softbox> fails {std.Malformed} {
     // Set the tilt in camera space. A world-space up vector would rotate
@@ -32,6 +35,12 @@ fn light_rig7(center:V,b:Basis,size:f32) -> Vec<Softbox> fails {std.Malformed} {
 }
 fn cinema7(w:World4,opt:RenderOptions,width:u64,aperture:f32,focus:f32) -> Encoded
     needs {std.tasks.Tasks} fails {std.Malformed} {
+    let empty=ReliefMap {}
+    cinema_relief7(w,opt,width,aperture,focus,mut empty,RELIEF_HIGH,0)?
+}
+fn cinema_relief7(w:World4,opt:RenderOptions,width:u64,aperture:f32,focus:f32,
+                   mut surface:ReliefMap,quality:u32,tick:u32) -> Encoded
+    needs {std.tasks.Tasks} fails {std.Malformed} {
     if opt.size==0 || opt.size>8192 || width==0 || width>8192 ||
         !(aperture>=0.0 && aperture<=100.0 && focus.is_finite()) {fail std.Malformed {at:1}}
     let scene=studio4_for_trace(w,opt)?
@@ -53,7 +62,10 @@ fn cinema7(w:World4,opt:RenderOptions,width:u64,aperture:f32,focus:f32) -> Encod
     }
     let boxes=light_rig7(w.center,scene.light,hi(0.64,scene.span*0.52))?
     let film=Cinema7 {scene:move scene,rest:move rest,boxes:move boxes,lens,ground:lo(bound.lo.z,0.0),
-                      pixel_span:2.35/(w.zoom*opt.size.to_f32())}
+                      pixel_span:2.35/(w.zoom*opt.size.to_f32()),quality,tick}
+    // A reel owns one mip chain. Lend it to the worker pool for this frame.
+    std.mem.swap(mut film.surface,mut surface)
+    defer std.mem.swap(mut film.surface,mut surface)
     let settings=opt
     settings.width=width
     integrate_ppm(film,settings)?

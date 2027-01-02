@@ -1,37 +1,39 @@
-# Plasma Neural Cloud Shader (100% Pure Blood)
+# Plasma Neural Cloud Shader v7 (100% Pure Blood)
 
-A real, trainable, pure-Blood **Neural Volumetric Cloud Shader** for Plasma 1.0 — zero C++, zero GLSL, zero external ML or graphics libraries.
+A real, trainable, pure-Blood **Neural Volumetric Cloud Engine** for Plasma 1.0 — zero C++, zero GLSL, zero external ML or graphics libraries.
 
-## Neural Architecture
+Now upgraded with **CloudLab 8-Family Volumetric Meteorology** (adapted in 100% pure Blood from [`lovisdotio/cloud-lab`](https://github.com/lovisdotio/cloud-lab), MIT License, Copyright (c) 2026 Lovis Odin) fused directly with Plasma's **8-wide AVX2 `ScatterNet`** multiple-scattering MLP.
 
-Two coupled trainable neural networks trained from scratch in pure Blood with analytical backpropagation (finite-difference gradient verified) and the Adam optimizer:
+## Architecture
 
-1. **`HashDensityNet` (`16,794` parameters)** — Seamlessly periodic 4-level 3D **Instant-NGP Multi-Resolution Spatial Hash-Grid** (`res = [4, 8, 16, 32]`, `T = 2048` slots/level, `F = 2` latent floats -> `16,384` hash parameters) + periodic Fourier positional encoding + `14 -> 24 -> 2` SiLU Shape MLP (`410` parameters). Trained against a seamlessly tileable 3D spherical-puff Perlin-Worley cauliflower cumulus volume (`~30.5 dB` validation PSNR).
-2. **`ScatterNet` (`1,012` parameters, 4 KB L1-hot, 8-wide AVX2 SIMD)** — `12 -> 24 -> 24 -> 4` Residual SiLU MLP with Smooth Softplus HDR output, evaluated 8 rays at a time via `std.simd.f32x8.fma`. Trained against a physical 8-order Wrenninge/Oz + 16-path stratified Monte Carlo multi-bounce cloud radiosity teacher (`~44.8 dB` validation PSNR across all sun elevations and scattering angles).
-
-Both networks serialize to a CRC32-verified binary checkpoint (`Assets/NeuralClouds.pnc`, ~71 KB).
+1. **`HashDensityNet` (`16,794` parameters)** — Seamlessly periodic 4-level 3D Instant-NGP spatial hash-grid (`res = [4, 8, 16, 32]`, `T = 2048`, `F = 2`) + periodic Fourier positional encoding + `14 -> 24 -> 2` SiLU Shape MLP trained with analytical backpropagation & Adam directly in Blood.
+2. **`ScatterNet` (`612` parameters, 2.4 KB L1-hot, 8-wide AVX2 SIMD)** — `16 -> 16 -> 16 -> 4` LeakyReLU Residual MLP trained in pure Blood against an unbiased 36-bounce 3D Woodcock Delta-Tracking + Next-Event-Estimation volumetric path tracer, evaluated 8 rays at a time via `std.simd.f32x8.fma`.
+3. **CloudLab 8-Family Volumetric Engine (`cloudlab_cpu.blood`)** — Pure-Blood parallel `96³` RGBA8 seamless Value+Worley 3D noise generator, 8 seeded meteorological cloud families (`cumulus`, `cumulonimbus`, `cirrus`, `lenticular`, `mammatus`, `stratocumulus`, `supercell`, `sea`) built from smooth-union ellipsoid SDF scaffolds (`112×80×112`), 4-level eroded density & 4-channel lighting mip pyramids (`sun_vis`, `open_sky`, `neighbor_irradiance`, `lower_bounce`), deterministic closed-form 4D airflow advection, 4-lobe Henyey-Greenstein silver lining (`g=0.89`), 3D clear-air god-rays, screen-space radial shafts, and edge-preserving bilateral denoise — fused live with `ScatterNet`.
 
 ## Commands
 
 Run from `Plasma-1.0/`:
 
 ```bash
-# Train both neural networks from scratch in pure Blood (~6s on 24 threads)
-./Engine/bin/plasma-clouds train Assets/NeuralClouds.pnc --density-epochs 36 --scatter-epochs 120
+# Train HashDensityNet + Woodcock Path-Traced ScatterNet from scratch in pure Blood
+./Engine/bin/plasma-clouds train NeuralClouds/neural_clouds_v6.pnc
 
-# Render HD/1080p cloudscapes (presets: golden, shinkai, sunset, storm, dawn)
-./Engine/bin/plasma-clouds render out.png 1920 1080 --preset golden --weights Assets/NeuralClouds.pnc --steps 136
-./Engine/bin/plasma-clouds render out.png 1920 1080 --preset shinkai --weights Assets/NeuralClouds.pnc --steps 136
+# Render any of the 8 seeded CloudLab meteorological families + 8 spectral lighting rigs (pure Blood AVX2 CPU!)
+# Families: cumulus | cumulonimbus | cirrus | lenticular | mammatus | stratocumulus | supercell | sea
+# Lights:   alpine | silver | dawn | gold | ember | storm | moon | street
+./Engine/bin/plasma-clouds render cumulus.png 1280 720 --family cumulus --light gold --seed 18 --neural 0.45 --steps 160 --weights NeuralClouds/neural_clouds_v6.pnc
+./Engine/bin/plasma-clouds render anvil.png 1280 720 --family cumulonimbus --light ember --seed 18 --neural 0.45 --steps 160 --weights NeuralClouds/neural_clouds_v6.pnc
+./Engine/bin/plasma-clouds render supercell.png 1280 720 --family supercell --light storm --seed 18 --neural 0.45 --steps 160 --weights NeuralClouds/neural_clouds_v6.pnc
+./Engine/bin/plasma-clouds render sea.png 1280 720 --family sea --light dawn --seed 18 --neural 0.45 --steps 160 --weights NeuralClouds/neural_clouds_v6.pnc
 
-# Split-screen comparison: Left = Naive Single-Scattering | Right = Plasma Neural Multi-Scattering
-./Engine/bin/plasma-clouds render compare.png 1920 1080 --preset golden --weights Assets/NeuralClouds.pnc --compare
+# Classic Horizon-style canyon & airship presets (canyon, golden, shinkai, sunset, storm, dawn)
+./Engine/bin/plasma-clouds render canyon.png 1280 720 --preset canyon --airship --weights NeuralClouds/neural_clouds_v6.pnc
 
-# Interactive native Linux X11 viewport (1-5 presets, drag orbit, scroll zoom, N split, Space drift, S snap)
-./Engine/bin/plasma-clouds live 1280 720 --preset golden --weights Assets/NeuralClouds.pnc
+# Split-screen comparison: Textured | Classic | Neural
+./Engine/bin/plasma-clouds render split3.png 1280 720 --preset canyon --airship --split3 --weights NeuralClouds/neural_clouds_v6.pnc
 
-# Stream raw RGB24 animation frames to FFmpeg
-./Engine/bin/plasma-clouds movie 1280 720 180 30 --preset golden --weights Assets/NeuralClouds.pnc | \
-  ffmpeg -f rawvideo -pix_fmt rgb24 -s 1280x720 -r 30 -i - -c:v libx264 -crf 18 -pix_fmt yuv420p clouds.mp4
+# Benchmark pure-Blood AVX2 CloudLab throughput
+./Engine/bin/plasma-clouds bench 640 360 --family cumulus --light gold --frames 12 --steps 96 --weights NeuralClouds/neural_clouds_v6.pnc
 ```
 
 ## Build & Verify Tests
@@ -44,3 +46,8 @@ blood test --release
 blood test --release --guard
 blood build --release --opt 3 --lto full -o ../Engine/bin/plasma-clouds
 ```
+
+## Attribution
+
+- **Cloud Lab** (`lovisdotio/cloud-lab`): MIT License, Copyright (c) 2026 Lovis Odin — 8 meteorological cloud formation scaffolds, seamless Value+Worley 3D noise design, 4-channel 3D light cache, closed-form 4D advection, 4-lobe HG phase, and spectral lighting rigs.
+- **Neural Clouds / Charles Grassi**: Path-traced multi-scale mip pyramid & compact multiple-scattering MLP architecture.

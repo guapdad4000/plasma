@@ -1,0 +1,130 @@
+namespace plasma
+
+test "rig audit separates branches and gaps from invalid weights without repainting" {
+    let bones=[Joint {},Joint {parent:0},Joint {parent:1},Joint {parent:2},Joint {parent:1}]
+    assert joint_weights37(bind(4),bones)==1
+    assert joint_weights37(bind4(3,0.1,1,0.2,0,0.4,2,0.3),bones)==2
+    assert joint_weights37(bind4(3,0.6,1,0.2,2,0.2,0,0.0),bones)==2
+    assert joint_weights37(bind4(2,0.5,4,0.2,1,0.3,0,0.0),bones)==3
+    assert joint_weights37(blend(0,2,0.5),bones)==3
+    assert joint_weights37(blend(1,1,0.5),bones)==0
+    assert joint_weights37(bind(5),bones)==0
+    let b=blend(1,2,0.5)
+    b.weights=[1.1,-0.1,0.0,0.0]
+    assert joint_weights37(b,bones)==0
+    b.weights=[0.5,0.0,0.5,0.0]
+    assert joint_weights37(b,bones)==0
+    b.weights=[0.3,0.6,0.0,0.0]
+    assert joint_weights37(b,bones)==0
+    b.weights=[std.f32.from_bits(0x7fc00000),0.5,0.0,0.0]
+    assert joint_weights37(b,bones)==0
+}
+
+test "both bend directions keep an off-centre section through deep flexion and back to rest" {
+    for a in [0.0f32,45.0,90.0,130.0,0.0,-45.0,-90.0,-130.0,0.0] {
+        let (linear,shape)=joint_probe37(a)
+        assert absf(shape-1.0)<0.00001
+        assert absf(linear-rad(a*0.5).cos())<0.00001
+    }
+}
+
+test "a moving parent carries the hinge, twist, and normals in actor space" {
+    let source=vec(-0.8,0.72,0.19)
+    let target=vec(1.2,-0.09,2.75)
+    let normal=unit(vec(2.0,1.0,0.0))
+    let v=Vertex {p:add(source,scale(normal,0.2)),n:normal}
+    for angle in [130.0f32,-130.0,45.0,90.0,0.0] {
+        let r=rot(-33.0,121.0,64.0)
+        let local=rot(0.0,0.0,angle)
+        let moved=Basis {x:basis_mul(r,local.x),y:basis_mul(r,local.y),z:basis_mul(r,local.z)}
+        let pose=[Joint {pos:target,origin:source,rotation:r},Joint {parent:0,pos:target,origin:source,rotation:moved}]
+        let dq=joint_palette37(pose)
+        let p=palette8(pose)
+        let dst=v
+        joint_skin37(mut dst,v,blend(1,0,0.5),pose,dq,p)
+        let n=basis_mul(r,basis_mul(rot(0.0,0.0,angle*0.5),normal))
+        assert length(sub(n,dst.n))<0.00001
+        assert length(sub(dst.p,add(target,scale(n,0.2))))<0.00001
+    }
+}
+
+test "a twist across the quaternion seam takes the short path with its translation" {
+    let t=vec(0.7,-1.1,0.0)
+    let v=Vertex {p:V {x:1.0},n:V {y:1.0}}
+    let pose=[Joint {pos:t,rotation:rot(0.0,0.0,170.0)},Joint {parent:0,pos:t,rotation:rot(0.0,0.0,-170.0)}]
+    let dq=joint_palette37(pose)
+    let p=palette8(pose)
+    let dst=v
+    joint_skin37(mut dst,v,blend(0,1,0.5),pose,dq,p)
+    assert length(sub(dst.p,add(t,V {x:-1.0})))<0.00001 && absf(dst.n.y+1.0)<0.00001
+}
+
+test "shape mode leaves scale, shear, reflections and branch blends on the packed path" {
+    let pose=[Joint {},Joint {parent:0},Joint {parent:0,rotation:rot(85.0,0.0,0.0)}]
+    let v=Vertex {p:vec(0.25,0.7,0.3),n:V {y:1.0}}
+    for r in [Basis {x:V {x:1.3}},Basis {x:vec(1.0,0.1,0.0)},Basis {x:V {x:-1.0}},Basis {}] {
+        pose[1].rotation=r
+        let dq=joint_palette37(pose)
+        let p=palette8(pose)
+        let b=if joint_rigid37(r) {blend(1,2,0.8)} else {blend(0,1,0.6)}
+        let dst=v;let legacy=v
+        joint_skin37(mut dst,v,b,pose,dq,p)
+        skin_point8(mut legacy,v,b,p)
+        assert skin_bits7(dst.p,legacy.p) && skin_bits7(dst.n,legacy.n)
+    }
+}
+
+test "parallel supported skinning matches the scalar path through the last partial chunk" {
+    provide {std.tasks.PoolTasks} {
+        let rig=Rig4 {shape37:true}
+        rig.rest.push(Joint {})
+        rig.rest.push(Joint {parent:0})
+        let pose=[Joint {},Joint {parent:0,rotation:rot(130.0,0.0,0.0)}]
+        let rest:Vec<Vertex> = []
+        let a:Vec<Vertex> = [];let b:Vec<Vertex> = []
+        for i in 0u64..2057 {
+            rig.weights.push(blend(0,1,(i%9).to_f32()*0.125))
+            rest.push(Vertex {p:vec(0.1,0.2,0.3),n:V {y:1.0}})
+            a.push(Vertex {attr:splat(0.3)});b.push(Vertex {attr:splat(0.3)})
+        }
+        rig4_skin(rig,pose,rest,mut a)
+        parallel_skin8(rig,pose,rest,mut b)
+        for i in 0u64..rest.len() {
+            assert skin_bits7(a[i].p,b[i].p) && skin_bits7(a[i].n,b[i].n)
+            assert skin_bits7(a[i].attr,splat(0.3)) && absf(length(a[i].p)-length(rest[i].p))<0.00001
+        }
+    }
+}
+
+test "shape opt-in round trips per actor and legacy files keep their skinning" {
+    provide {std.sys.MemFs} {
+        let w=first_scene4(actor4("mannequin","")?)?
+        world_add4(mut w,actor4("mannequin","")?)?
+        let original=document4(w)
+        let old=parse4(original,".")?
+        assert !old.objects[0].rig.shape37 && document4(old)==original
+        w.objects[1].rig.shape37=true
+        let text=document4(w)
+        assert std.text.starts_with(text,"PLASMA4 6\n")
+        let next=parse4(text,".")?
+        assert !next.objects[0].rig.shape37 && next.objects[1].rig.shape37
+        assert document4(next)==text
+        let counts=joint_counts37(next.objects[1])?
+        assert counts.invalid==0 && counts.chain>0
+    }
+}
+
+test "fresh editor, added actors and casts retain support across detail changes" {
+    provide {std.sys.MemFs,std.tasks.PoolTasks} {
+        let w=new_cast37(2,2)?
+        assert w.objects[0].rig.shape37 && w.objects[1].rig.shape37
+        mesh_quality7(mut w,1,1)?
+        assert w.objects[1].rig.shape37
+        let app=editor4(new_live8()?,"/fresh.p4")?
+        assert app.world.objects[0].rig.shape37
+        add_item4(mut app,crowd_pin7())?
+        assert app.world.objects[1].rig.shape37
+        let text=document4(app.world)
+        assert document4(parse4(text,".")?)==text
+    }
+}

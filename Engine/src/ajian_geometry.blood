@@ -1,0 +1,110 @@
+namespace plasma
+
+// Geometry is compiled once per clip. Object paths stay independent of the
+// body. Part rotations in Ajian assemblies are row-major, unlike Basis.
+@derive(Copy)
+struct AjQuad {a:V,b:V,c:V,d:V,rgb:V}
+struct AjMesh {faces:Vec<AjQuad> = []}
+fn aj_key(x:std.json.DocNode,name:str)->f32 fails {std.Malformed} {
+    let .Some(k)=x.get(name) else {fail std.Malformed {at:7230}}
+    aj_float(k)?
+}
+fn aj_vec3(x:std.json.DocNode,name:str)->V fails {std.Malformed} {
+    let .Some(k)=x.get(name) else {fail std.Malformed {at:7231}}
+    let array=[0.0f32;3]
+    aj_row(k,mut array)?
+    aj_v(array,0)
+}
+fn aj_part_basis(x:std.json.DocNode)->Basis fails {std.Malformed} {
+    if x.get("rot") is .Some(row) {
+        let a=[0.0f32;9]
+        aj_row(row,mut a)?
+        let b=Basis {x:vec(a[0],a[3],a[6]),y:vec(a[1],a[4],a[7]),z:vec(a[2],a[5],a[8])}
+        aj_require(absf(dot(cross(b.x,b.y),b.z)-1.0)<0.005,7232)?
+        return b
+    }
+    if x.get("turn") is .Some(k) {return euler(0.0,aj_float(k)?,0.0)}
+    Basis {}
+}
+fn aj_box(mut mesh:AjMesh,at:V,r:Basis,size:V,color:V) {
+    let h=scale(size,0.5)
+    let half=[scale(r.x,h.x),scale(r.y,h.y),scale(r.z,h.z)]
+    for i in 0u64..3 {
+        for s in [-1.0f32,1.0f32] {
+            let mid=add(at,scale(half[i],s))
+            let u=scale(half[(i+1)%3],s);let v=half[(i+2)%3]
+            mesh.faces.push(AjQuad {a:sub(sub(mid,u),v),b:sub(add(mid,u),v),c:add(add(mid,u),v),
+                d:add(sub(mid,u),v),rgb:color})
+        }
+    }
+}
+fn aj_ring(at:V,r:Basis,h:f32,radius:f32,angle:f32)->V {
+    add(at,basis_mul(r,vec(radius*angle.cos(),h,radius*angle.sin())))
+}
+fn aj_profile(mut mesh:AjMesh,x:std.json.DocNode,rows:std.json.DocNode,at:V,r:Basis,rgb:V) fails {std.Malformed} {
+    let facets=aj_key(x,"facets")?
+    aj_require(facets>=3.0,7233)?
+    let sides=lo(32.0,facets).to_u64()
+    aj_require(sides>=3 && rows.is_array() && rows.len()>=2 && rows.len()<=512,7233)?
+    let it=rows.elems()
+    let first=true;let height=0.0f32;let radius=0.0f32
+    while it.next(rows) is .Some(row) {
+        let .Some(y)=row.at(0) else {fail std.Malformed {at:7234}}
+        let .Some(z)=row.at(1) else {fail std.Malformed {at:7235}}
+        let h=aj_float(y)?;let d=aj_float(z)?
+        aj_require(d>=0.0,7236)?
+        if !first {
+            for k in 0u64..sides {
+                let a=TAU*k.to_f32()/sides.to_f32();let b=TAU*(k+1).to_f32()/sides.to_f32()
+                mesh.faces.push(AjQuad {a:aj_ring(at,r,height,radius,a),b:aj_ring(at,r,h,d,a),
+                    c:aj_ring(at,r,h,d,b),d:aj_ring(at,r,height,radius,b),rgb})
+            }
+        }
+        first=false;height=h;radius=d
+    }
+}
+fn aj_grid(mut mesh:AjMesh,g:std.json.DocNode) fails {std.Malformed} {
+    let width=aj_key(g,"nx")?;let height=aj_key(g,"nz")?
+    aj_require(width>=1.0 && width<=512.0 && height>=1.0 && height<=512.0 && width*height<=65536.0,7237)?
+    let nx=width.to_u64();let nz=height.to_u64()
+    let x0=aj_key(g,"x0")?;let z0=aj_key(g,"z0")?
+    let dx=aj_key(g,"dx")?;let dz=aj_key(g,"dz")?
+    let .Some(y)=g.get("heights") else {fail std.Malformed {at:7238}}
+    aj_require(y.is_array() && y.len()==(nx+1)*(nz+1),7239)?
+    let points:Vec<V> = Vec.with_capacity(y.len())
+    let it=y.elems()
+    while it.next(y) is .Some(el) {
+        let i=points.len()
+        points.push(vec(x0+dx*(i%(nx+1)).to_f32(),aj_float(el)?*0.001,z0+dz*(i/(nx+1)).to_f32()))
+    }
+    for j in 0u64..nz {
+        for i in 0u64..nx {
+            let k=j*(nx+1)+i
+            mesh.faces.push(AjQuad {a:points[k],b:points[k+nx+1],c:points[k+nx+2],d:points[k+1],rgb:vec(0.63,0.77,0.57)})
+        }
+    }
+}
+fn aj_geometry(p:AjProp)->AjMesh fails {std.Malformed} {
+    try {
+        let info=p.info
+        let d=std.json.Doc.parse("{$info\"_\":0}")?
+        let obj=d.root()
+        let mesh=AjMesh {}
+        if p.shape=="assembly" {
+            let .Some(parts)=obj.get("parts") else {fail std.Malformed {at:7240}}
+            aj_require(parts.is_array() && parts.len()<=4096,7241)?
+            let it=parts.elems()
+            while it.next(parts) is .Some(x) {
+                let at=aj_vec3(x,"c")?;let size=aj_vec3(x,"size")?;let color=aj_vec3(x,"rgb")?
+                let basis=aj_part_basis(x)?
+                if x.get("profile") is .Some(rows) {aj_profile(mut mesh,x,rows,at,basis,color)?}
+                else {aj_box(mut mesh,at,basis,size,color)}
+                aj_require(mesh.faces.len()<=65536,7242)?
+            }
+        } else if p.shape=="relief" {
+            let .Some(g)=obj.get("grid") else {fail std.Malformed {at:7243}}
+            aj_grid(mut mesh,g)?
+        } else {aj_primitive(mut mesh,p.shape,aj_key(obj,"parameter")?)?}
+        return move mesh
+    } catch {std.json.Bad {at,..}=>{fail std.Malformed {at}},_=>?}
+}

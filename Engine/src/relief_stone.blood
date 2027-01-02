@@ -1,0 +1,141 @@
+namespace plasma
+
+// Original tileable material sources. Generate once in linear light, never
+// in the ray loop. Wrap lattice addresses, not the shape inside each cell.
+const RELIEF_COBBLE:u32=1
+const RELIEF_GRASS:u32=2
+const RELIEF_TILE:u32=3
+const RELIEF_CONCRETE:u32=4
+const RELIEF_GRAVEL:u32=5
+
+fn relief_id(name:str)->u32 {
+    if name=="cobble" || name=="cobbles" {RELIEF_COBBLE}
+    else if name=="grass" {RELIEF_GRASS}
+    else if name=="tile" {RELIEF_TILE}
+    else if name=="concrete" {RELIEF_CONCRETE}
+    else if name=="gravel" {RELIEF_GRAVEL}
+    else {0u32}
+}
+fn relief_dimensions(id:u32)->ReliefScale {
+    if id==RELIEF_COBBLE {ReliefScale {width:1.6,height:1.44,depth:0.032}}
+    else if id==RELIEF_GRASS {ReliefScale {width:0.64,height:0.64,depth:0.011}}
+    else if id==RELIEF_TILE {ReliefScale {width:0.96,height:0.96,depth:0.009}}
+    else if id==RELIEF_CONCRETE {ReliefScale {width:1.8,height:1.8,depth:0.013}}
+    else {ReliefScale {width:0.72,height:0.72,depth:0.021}}
+}
+fn relief_seed(x:u32,y:u32,seed:u32)->f32 {
+    u01(hash32(x.wrapping_mul(0x9e3779b1)^y.wrapping_mul(0x739ca4d5)^seed))
+}
+fn relief_noise(u:f32,v:f32,n:u32,key:u32)->f32 {
+    let x=fract(u)*n.to_f32();let y=fract(v)*n.to_f32()
+    let i=x.to_u32()%n;let j=y.to_u32()%n
+    let a=(i+1)%n;let b=(j+1)%n
+    let f=ease(0.0,1.0,fract(x));let g=ease(0.0,1.0,fract(y))
+    mixf(mixf(relief_seed(i,j,key),relief_seed(a,j,key),f),
+         mixf(relief_seed(i,b,key),relief_seed(a,b,key),f),g)
+}
+fn relief_stone(color:V,h:f32,r:f32)->ReliefTexel {
+    ReliefTexel {color:vmin(splat(1.0),vmax(V {},color)),height:sat(h),rough:sat(r)}
+}
+fn relief_round(x:f32,y:f32,r:f32)->f32 {
+    let a=r-x;let b=r-y
+    r-lo(hi(a,b),0.0)-(sq(hi(a,0.0))+sq(hi(b,0.0))).sqrt()
+}
+
+// Shared wandering joints, a different width and crown per stone, and
+// smaller chips concentrated on the shoulders of each sett.
+fn relief_cobble(u:f32,v:f32,key:u32)->ReliefTexel {
+    let a=relief_noise(u,v,13,key)-0.5
+    let b=relief_noise(u,v,31,key^71)-0.5
+    let c=relief_noise(u,v,69,key^13)-0.5
+    let d=relief_noise(u,v,153,key^53)-0.5
+    let e=relief_noise(u,v,367,key^19)-0.5
+    let speck=relief_noise(u,v,747,key^23)-0.5
+    let y=fract(v+0.022*a+0.0055*b+0.002*c+0.012*(relief_noise(u,v,6,key^83)-0.5))*11.0
+    let row=y.to_u32()%11
+    let phase=relief_seed(0,row,key^35)
+    let x=fract(u+0.022*(relief_noise(u,v,14,key^51)-0.5)+0.005*c+0.0016*d+
+                (0.45*(row%2).to_f32()+0.31*phase)/8.0)*8.0
+    let ix=x.to_u32()%8
+    let t=fract(x)
+    let left=0.42*(relief_seed(ix,row,key^91)-0.5)
+    let right=0.42*(relief_seed((ix+1)%8,row,key^91)-0.5)
+    let edge=if t<0.5 {t-left} else {t-1.0-right}
+    let i=if t<left {(ix+7)%8} else if t>1.0+right {(ix+1)%8} else {ix}
+    let shade=relief_seed(i,row,key^311);let hue=relief_seed(i,row,key^320)
+    let radius=0.008+0.036*relief_seed(i,row,key^77)
+    let rim=relief_round(absf(edge)*0.20,(0.5-absf(fract(y)-0.5))*0.131,radius)
+    let chip=hi(0.0,d+0.55*c+0.29*e-0.18)
+    let bruise=ease(0.25,0.54,b+0.66*c+0.35*d)
+    let gap=rim-0.0042-0.013*chip-0.009*bruise+0.0019*e+0.0007*speck
+    let joint=ease(-0.002,0.003,gap)
+    let dome=ease(-0.006,0.017+0.007*hue,gap)
+    let chine=ease(0.001,0.039,gap)
+    let pit=ease(0.36,0.62,e+0.7*speck)
+    // Iron staining, pale mineral seams and dark chips cross the crown.
+    let vein=1.0-ease(0.002,0.035,absf(b+0.15*c+0.05*d+0.04*e-0.14))
+    let crystal=vein*ease(0.02,0.38,a+0.2*c+0.36*e)*ease(0.18,0.54,shade)
+    let grain=0.31*a+0.21*b+0.23*c+0.24*d+0.24*e+0.23*speck
+    let cold=vec(0.158,0.174,0.194)
+    let warm=vec(0.309,0.236,0.180)
+    let base=mix(cold,warm,smooth(0.16,0.96,hue))
+    let stone=scale(base,(0.51+0.84*shade)*(0.82+grain+0.16*chine-0.42*pit-0.15*bruise))
+    stone=mix(stone,vec(0.70,0.63,0.51),0.57*crystal)
+    let dirt=scale(vec(0.094,0.073,0.057),1.0+1.51*grain+0.52*e)
+    let moss=ease(0.10,0.34,a+0.21*b+0.17*d)*(1.0-ease(0.001,0.017,gap))
+    let color=mix(mix(dirt,stone,joint),scale(vec(0.126,0.155,0.052),1.0+grain),0.81*moss)
+    let tilt=(fract(y)-0.5)*0.108*(hue-0.5)+0.056*b
+    let h=0.15+0.42*dome+0.125*chine+joint*(0.042+0.152*shade+tilt-0.08*bruise)+0.08*moss
+    relief_stone(color,h+0.097*grain-0.039*pit+0.022*e+0.018*crystal,0.91-0.39*chine+0.21*grain)
+}
+
+// Hand-set glazed ceramic. Recessed matte grout and a rolled lip produce
+// two distinct highlight widths when a light sweeps across the surface.
+fn relief_tile(u:f32,v:f32,key:u32)->ReliefTexel {
+    let wash=relief_noise(u,v,19,key^84)-0.5
+    let swell=relief_noise(u,v,38,key^453)-0.5
+    let grain=relief_noise(u,v,197,key^113)-0.5
+    let sand=relief_noise(u,v,587,key^723)-0.5
+    let x=fract(u+0.00081*wash+0.00041*swell)*6.0
+    let y=fract(v+0.00078*swell+0.00035*grain)*6.0
+    let i=x.to_u32()%6;let j=y.to_u32()%6
+    let px=fract(x)-0.5;let py=fract(y)-0.5
+    let k=relief_seed(i,j,key);let tint=relief_seed(i,j,key^43)
+    let rim=relief_round(0.5-absf(px),0.5-absf(py),0.043)-0.013
+    let mask=ease(-0.006,0.008,rim)
+    let lip=ease(-0.002,0.028,rim)
+    let seam=scale(vec(0.44,0.37,0.276),1.0+0.3*grain+0.44*sand)
+    let dye=mix(vec(0.014,0.092,0.113),vec(0.077,0.367,0.282),0.18+0.74*k)
+    let glaze=scale(dye,0.73+0.28*ease(0.01,0.08,rim)+0.3*wash+0.14*swell+0.065*grain)
+    let crown=(0.047-0.095*(sq(px)+sq(py)))+0.039*(tint-0.5)*px
+    let h=0.10+0.62*lip+mask*(crown+0.095*k+0.057*wash+0.025*swell)+0.009*grain
+    relief_stone(mix(seam,glaze,mask),h+(1.0-mask)*0.15*sand,mixf(0.91,0.19+0.066*tint+0.048*grain,mask))
+}
+
+// Formwork joints, casting holes, cement laitance, exposed aggregate and
+// a broken network of shallow shrinkage cracks. Everything repeats in UV.
+fn relief_concrete(u:f32,v:f32,key:u32)->ReliefTexel {
+    let cloud=relief_noise(u,v,5,key)-0.5
+    let fog=relief_noise(u,v,16,key^43)-0.5
+    let salt=relief_noise(u,v,58,key^59)-0.5
+    let grit=relief_noise(u,v,187,key^256)-0.5
+    let sand=relief_noise(u,v,447,key^29)-0.5
+    let dust=relief_noise(u,v,867,key^526)-0.5
+    let x=fract(u+0.0013*salt+0.00073*grit)*2.0
+    let y=fract(v+0.0009*grit+0.00071*sand)*2.0
+    let seam=lo(0.5-absf(fract(x)-0.5),0.5-absf(fract(y)-0.5))
+    let line=1.0-ease(0.0004,0.0049,seam)
+    let dx=absf(fract(x)-0.5)-0.33;let dy=absf(fract(y)-0.5)-0.33
+    let r=(sq(dx)+sq(dy)).sqrt()
+    let plug=1.0-ease(0.010,0.017,r)
+    let pin=ease(0.33,0.48,grit+0.25*sand)
+    let pore=ease(0.36,0.50,sand+0.21*dust)
+    let fault=absf(relief_noise(u+salt*0.012+grit*0.006,v+fog*0.02,4,key^391)-0.47)
+    let crack=(1.0-ease(0.0008,0.0063,fault))*ease(-0.18,0.13,fog+cloud+0.23*grit)
+    let bloom=0.23*cloud+0.15*fog+0.12*salt+0.15*grit+0.19*sand+0.17*dust
+    let panel=relief_seed(x.to_u32()%2,y.to_u32()%2,key^711)-0.5
+    let mineral=0.30*pin+0.30*pore+0.51*line+0.62*crack+0.28*plug
+    let paste=mix(vec(0.245,0.260,0.26),vec(0.37,0.33,0.278),sat(0.50+panel+0.7*fog))
+    let h=0.77+0.065*panel+0.11*bloom-0.18*pin-0.12*pore-0.43*line-0.28*crack-0.58*plug
+    relief_stone(scale(paste,1.0+bloom-mineral),h,0.71+0.18*mineral+0.18*bloom)
+}

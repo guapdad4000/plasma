@@ -1,0 +1,66 @@
+namespace plasma
+
+test "Ajian audit separates a stationary stance, a slide and a finger fold" {
+    let c=AjClip {seconds:1.0}
+    c.poses.push(AjPose {root:V {y:0.91}});c.poses.push(AjPose {root:V {y:0.91}})
+    let e=AjEdit {end:1.0}
+    let still=aj_study(c,e)?
+    assert still.plants==4 && still.flights==0 && still.stood>=20
+    assert still.slide.value<0.00001 && absf(still.load.value-1.0)<0.001
+    c.poses[1].root.x=0.075
+    c.poses[1].q[10]=aj_axis(V {z:1.0},134.0)
+    let changed=aj_study(c,e)?
+    assert absf(changed.slide.value-0.075)<0.00001
+    assert changed.fingers.joint==10 && changed.fingers.tick==60
+    assert absf(changed.fingers.value-134.0)<0.001
+    let raw=aj_report(changed,0)?
+    let doc=std.json.Doc.parse(raw)?
+    assert doc.root().is_object() && std.text.contains(raw,"\"watch\":true")
+    assert try {let _=aj_study(c,AjEdit {end:0.1})?;false} catch {std.Malformed {at}=>at==7300}
+}
+test "Ajian pressure can lie in a triangle, beyond the toes or on one heel" {
+    let sole=[vec(0.0,0.0,0.0),vec(1.0,0.0,0.0),vec(0.0,0.0,1.0),V {},V {},V {}]
+    assert aj_outside(vec(0.2,0.0,0.2),sole,7)==0.0
+    assert absf(aj_outside(vec(0.5,0.0,-0.2),sole,3)-0.2)<0.00001
+    assert absf(aj_outside(vec(0.3,1.0,0.4),sole,1)-0.5)<0.00001
+}
+test "Ajian join holds travel, rotates the second stage and orders overlapping cues" {
+    let a=AjClip {seconds:1.0};let b=AjClip {seconds:1.0}
+    a.poses.push(AjPose {root:V {y:0.91}});a.poses.push(AjPose {root:vec(0.0,0.91,1.0)})
+    b.poses.push(AjPose {root:vec(8.0,0.91,10.0)});b.poses.push(AjPose {root:vec(8.0,0.91,11.0)})
+    a.events.push(AjMark {name:"exit",t:1.0})
+    b.events.push(AjMark {name:"enter",t:0.05})
+    let prop=AjProp {name:"case",shape:"cup",info:"\"shape\":\"cup\",\"parameter\":0,"}
+    prop.samples.push(AjObject {at:vec(8.0,0.97,11.0)})
+    b.props.push(move prop)
+    let link=aj_anchor(a,b,aj_splice(["--blend","12","--turn","90"])?)?
+    assert link.first==48 && link.last==60 && link.count==109 && link.skip==0
+    let joined=aj_join(a,b,link)?
+    assert joined.events[0].name=="enter" && absf(joined.events[0].t-0.85)<0.00001
+    assert joined.events[1].name=="exit" && joined.events[1].t==1.0
+    assert length(sub(joined.poses[108].root,vec(0.9,0.91,0.9)))<0.00001
+    assert length(sub(joined.props[0].samples[108].at,vec(0.9,0.97,0.9)))<0.00001
+    assert joined.props[0].sizes[0].x==0.0 && joined.props[0].sizes[48].x==1.0
+    assert try {let _=aj_anchor(a,b,AjSplice {blend:61})?;false} catch {std.Malformed {at}=>at==7312}
+}
+test "Ajian step matching carries the heel correction beyond the blend" {
+    let c=AjClip {seconds:0.25}
+    c.poses.push(AjPose {root:V {y:0.91}});c.poses.push(AjPose {root:V {y:0.91}})
+    let link=aj_anchor(c,c,AjSplice {blend:8,match_step:true})?
+    assert link.count==23 && link.first==7 && link.skip==0
+    let pose=aj_join(c,c,link)?
+    assert length(sub(pose.poses[0].root,pose.poses[22].root))<0.00001
+    let a=aj_feet(aj_world(AjPose {root:V {y:0.91}}))
+    let b=aj_feet(aj_world(AjPose {root:vec(0.015,0.91,0.0)}))
+    assert absf(aj_step_offset(a,b,V {}).x+0.015)<0.00001
+}
+test "Ajian public calibration preview uses the GLB skin and preserves bone positions" {
+    let c=AjClip {seconds:1.0}
+    c.poses.push(AjPose {root:V {y:0.91}});c.poses.push(AjPose {root:V {y:0.91}})
+    let stage=aj_figure(c,"cover/SideWait",["--fps","30","--tilt","25"])?
+    assert stage.theta>90.0 && stage.rate==30 && stage.tilt==25.0
+    let m=aj_skin_figure(stage,aj_world(c.poses[0]))
+    assert m.points.len()==stage.rig.weights.len() && m.faces.len()>100
+    assert length(sub(m.points[0].p,stage.mesh.points[0].p))<0.00001
+    assert try {let _=aj_figure(c,"x",["--fps","27"])?;false} catch {std.Malformed {..}=>true,_=>?}
+}

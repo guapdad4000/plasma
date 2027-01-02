@@ -1,0 +1,115 @@
+namespace plasma
+
+// Bounded dense JSON reader. Use Doc's linear iterator for the large arrays,
+// not at(i) in the outer loop. All samples are checked before use.
+fn aj_float(x:std.json.DocNode)->f32 fails {std.Malformed} {
+    let .Some(v)=x.as_f64() else {fail std.Malformed {at:7110}}
+    aj_require(v.is_finite() && v>= -10000.0 && v<=10000.0,7111)?
+    v.to_f32()
+}
+fn aj_row(row:std.json.DocNode,mut values:[f32]) fails {std.Malformed} {
+    aj_require(row.is_array() && row.len()==values.len(),7112)?
+    let it=row.elems()
+    let k=0u64
+    while it.next(row) is .Some(x) {values[k]=aj_float(x)?;k+=1}
+}
+fn aj_v(a:[f32],i:u64)->V {vec(a[i],a[i+1],a[i+2])}
+fn aj_q(a:[f32],i:u64)->AjQ fails {std.Malformed} {
+    let q=AjQ {v:aj_v(a,i),w:a[i+3]}
+    aj_require(absf(aj_dot(q,q)-1.0)<0.05,7113)?
+    aj_unit(q)
+}
+fn aj_body(rows:std.json.DocNode)->Vec<AjPose> fails {std.Malformed} {
+    aj_require(rows.is_array() && rows.len()>=2 && rows.len()<=7201,7114)?
+    let poses:Vec<AjPose> = Vec.with_capacity(rows.len())
+    let it=rows.elems()
+    let a=[0.0f32;207]
+    while it.next(rows) is .Some(row) {
+        aj_row(row,mut a)?
+        let p=AjPose {root:aj_v(a,0)}
+        for i in 0u64..51 {
+            let q=aj_q(a,3+4*i)?
+            p.q[i]=if poses.len()==0 {q} else {aj_align(poses[poses.len()-1].q[i],q)}
+        }
+        poses.push(p)
+    }
+    move poses
+}
+fn aj_read_prop(name:str,x:std.json.DocNode)->AjProp fails {std.Malformed} {
+    let .Some(shape)=x.get("shape") else {fail std.Malformed {at:7115}}
+    let .Some(rows)=x.get("xyz_xyzw") else {fail std.Malformed {at:7116}}
+    let s=shape.as_str() ?? ""
+    aj_require(name.len()>=1 && name.len()<=256 && s.len()>=1 && s.len()<=96 &&
+        rows.is_array() && rows.len()>=1 && rows.len()<=7201,7117)?
+    // Keep authored assembly, pivot, dimensions, relief grid and parameters.
+    let info=std.bytes.Bytes.with_capacity(1024)
+    let fields=x.fields()
+    while fields.next(x) is .Some(f) {
+        if f.key_eq("xyz_xyzw") || f.key_eq("scale") || f.key_eq("plasmaGrip") {continue}
+        info.push_str(std.json.encode(f.key_str()))
+        info.push_str(":")
+        info.push_bytes(f.value.raw_bytes())
+        info.push_str(",")
+    }
+    let p=AjProp {name:name.clone(),shape:move s,info:std.bytes.Bytes.into_str(move info)?}
+    if x.get("plasmaGrip") is .Some(key) {p.wrist53=p.shape=="knife" && (key.as_str() ?? "")=="wrist53"}
+    let a=[0.0f32;7];let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        aj_row(row,mut a)?
+        let q=aj_q(a,3)?
+        if p.samples.len()>0 {q=aj_align(p.samples[p.samples.len()-1].q,q)}
+        p.samples.push(AjObject {at:aj_v(a,0),q})
+    }
+    if x.get("scale") is .Some(sizes) {
+        aj_require(sizes.is_array() && sizes.len()>0 && sizes.len()<=7201,7118)?
+        let v=[0.0f32;3];let si=sizes.elems()
+        while si.next(sizes) is .Some(row) {
+            aj_row(row,mut v)?
+            aj_require(v[0]>=0.0 && v[1]>=0.0 && v[2]>=0.0,7119)?
+            p.sizes.push(aj_v(v,0))
+        }
+    }
+    move p
+}
+fn aj_mark(x:std.json.DocNode,seconds:f32)->AjMark fails {std.Malformed} {
+    let m=AjMark {name:"",t:0.0}
+    if x.is_number() {m.t=aj_float(x)?}
+    else {
+        aj_require(x.is_array() && x.len()==2,7120)?
+        let .Some(key)=x.at(0) else {fail std.Malformed {at:7121}}
+        let .Some(time)=x.at(1) else {fail std.Malformed {at:7122}}
+        let .Some(name)=key.as_str() else {fail std.Malformed {at:7123}}
+        m.name=move name;m.t=aj_float(time)?
+    }
+    aj_require(m.t>=0.0 && m.t<=seconds+0.00001 && m.name.len()<=512,7124)?
+    move m
+}
+fn aj_json(bytes:[u8])->AjClip fails {std.Malformed} {
+    try {
+        let d=std.json.Doc.parse_bytes(bytes)?
+        let x=d.root()
+        let .Some(duration)=x.get("duration") else {fail std.Malformed {at:7125}}
+        let sec=aj_float(duration)?
+        aj_require(sec>0.0 && sec<=120.0,7126)?
+        let .Some(rows)=x.get("poses") else {fail std.Malformed {at:7127}}
+        let c=AjClip {seconds:sec,poses:aj_body(rows)?}
+        if x.get("props") is .Some(props) {
+            aj_require(props.is_object() && props.len()<=64,7128)?
+            let it=props.fields()
+            while it.next(props) is .Some(f) {
+                let name=f.key_str()
+                for prop in c.props {aj_require(prop.name!=name,7129)?}
+                c.props.push(aj_read_prop(name,f.value)?)
+            }
+        }
+        if x.get("kitchen") is .Some(kitchen) {aj_kitchen(mut c,kitchen)?}
+        if x.get("events") is .Some(events) {
+            // Thirty shipped takes use {} to mean an empty event collection.
+            if events.is_object() && events.len()==0 {return move c}
+            aj_require(events.is_array() && events.len()<=4096,7130)?
+            let it=events.elems()
+            while it.next(events) is .Some(ev) {c.events.push(aj_mark(ev,sec)?)}
+        }
+        return move c
+    } catch {std.json.Bad {at,..}=>{fail std.Malformed {at}},_=>?}
+}

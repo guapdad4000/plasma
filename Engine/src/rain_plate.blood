@@ -8,6 +8,7 @@ struct RainPlate {
     basis:Basis=Basis {},scale_m:f32=0.0,p:Pad4=Pad4 {},depth:Vec<f32> = [],ids:Vec<u32> = []
 }
 struct RainCamera {
+    surface:ReliefMap=ReliefMap {},walk:ReliefMap=ReliefMap {},quality:u32=RELIEF_HIGH,
     main:RainPlate=RainPlate {},reflection:RainPlate=RainPlate {},shadow:RainPlate=RainPlate {}
 }
 // Reuse the frame buffers at a fixed resolution. Reset coverage before

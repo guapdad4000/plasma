@@ -1,0 +1,112 @@
+namespace plasma
+
+// Static PNGs, 8 or 16 bits per component. Alpha is ignored. Keep the raw
+// scanline layout so the importer needs at most one decoded image at once.
+// P6 shares the same sample path with no filter byte and three channels.
+struct ReliefImage {
+    w:u64,h:u64,channels:u64,bytes:u64,filter:u64,pixels:Vec<u8>
+}
+fn relief_paeth(a:u8,b:u8,c:u8)->u8 {
+    let da=absf(b.to_f32()-c.to_f32())
+    let db=absf(a.to_f32()-c.to_f32())
+    let dc=absf(a.to_f32()+b.to_f32()-2.0*c.to_f32())
+    if da<=db && da<=dc {a} else if db<=dc {b} else {c}
+}
+fn relief_unfilter(mut raw:Vec<u8>,w:u64,h:u64,step:u64) fails {std.Malformed} {
+    let stride=1+w*step
+    relief_require(raw.len()==h*stride,7220)?
+    for y in 0u64..h {
+        let row=y*stride
+        let f=raw[row]
+        relief_require(f<=4,7221)?
+        if f==0 {continue}
+        for x in 0u64..(stride-1) {
+            let k=row+1+x
+            let left=if x>=step {raw[k-step]} else {0u8}
+            let up=if y>0 {raw[k-stride]} else {0u8}
+            let both=if y>0 && x>=step {raw[k-stride-step]} else {0u8}
+            let v=if f==1 {left} else if f==2 {up}
+                else if f==3 {((left.to_u32()+up.to_u32())/2).to_u8()}
+                else {relief_paeth(left,up,both)}
+            raw[k]=raw[k].wrapping_add(v)
+        }
+    }
+}
+fn relief_decode(d:[u8])->ReliefImage fails {std.Malformed} {
+    if d.len()>=2 && d[0]==80 && d[1]==54 {
+        let p=ppm_layout(d)?
+        relief_require(p.width<=4096 && p.height<=4096,7222)?
+        let pixels:Vec<u8> = Vec.with_capacity(d.len()-p.start)
+        for i in p.start..d.len() {pixels.push(d[i])}
+        return ReliefImage {w:p.width,h:p.height,channels:3,bytes:1,filter:0,pixels:move pixels}
+    }
+    relief_require(d.len()>=45 && std.bytes.load_u32_be(d,0)==0x89504e47 &&
+        std.bytes.load_u32_be(d,4)==0x0d0a1a0a && std.bytes.load_u32_be(d,8)==13 &&
+        std.bytes.load_u32_be(d,12)==0x49484452,7223)?
+    let w=std.bytes.load_u32_be(d,16).to_u64()
+    let h=std.bytes.load_u32_be(d,20).to_u64()
+    let kind=d[25]
+    let channels=if kind==0 {1u64} else if kind==2 {3u64} else if kind==4 {2u64}
+        else if kind==6 {4u64} else {0u64}
+    relief_require(w>=1 && w<=4096 && h>=1 && h<=4096 && (d[24]==8 || d[24]==16)
+        && channels>0 && d[26]==0 && d[27]==0 && d[28]==0,7224)?
+    let bytes=d[24].to_u64()/8
+    let z=std.bytes.Bytes.with_capacity(d.len())
+    let p=8u64;let end=false;let gap=false;let palette=false
+    while p+12<=d.len() {
+        let n=std.bytes.load_u32_be(d,p).to_u64()
+        let tag=std.bytes.load_u32_be(d,p+4)
+        let tail=p+8+n
+        relief_require(tail+4<=d.len() && std.hash.crc32(d[p+4..tail])==std.bytes.load_u32_be(d,tail),7225)?
+        if tag==0x49444154 {
+            relief_require(!gap,7226)?
+            z.push_bytes(d[p+8..tail])
+        } else if tag==0x49454e44 {
+            relief_require(n==0 && tail+4==d.len(),7227)?
+            end=true;break
+        } else if tag==0x504c5445 {
+            relief_require(!palette && channels>=3 && z.len()==0 && n>0 && n<=768 && n%3==0,7228)?
+            palette=true
+        } else if p!=8 {
+            // Allow ancillary metadata, reject animated images and unknown critical chunks.
+            relief_require((d[p+4]&32)!=0 && tag!=0x6163544c && tag!=0x6663544c && tag!=0x66644154,7229)?
+            if z.len()!=0 {gap=true}
+        }
+        p=tail+4
+    }
+    relief_require(end && z.len()>0,7230)?
+    let expected=(w*channels*bytes+1)*h
+    let raw=try {std.compress.deflate.inflate_zlib(z.view_of(),std.compress.deflate.Options {max_out:expected})?}
+        catch {_ => fail std.Malformed {at:7231}}
+    relief_unfilter(mut raw,w,h,channels*bytes)?
+    ReliefImage {w,h,channels,bytes,filter:1,pixels:move raw}
+}
+fn relief_component(pic:ReliefImage,i:u64,channel:u64)->f32 {
+    let c=if pic.channels<3 {0u64} else {channel}
+    let k=(i*pic.channels+c)*pic.bytes+(i/pic.w+1)*pic.filter
+    if pic.bytes==1 {pic.pixels[k].to_f32()/255.0}
+    else {(256.0*pic.pixels[k].to_f32()+pic.pixels[k+1].to_f32())/65535.0}
+}
+fn relief_linear(c:f32)->f32 {
+    if c<=0.04045 {c/12.92} else {((c+0.055)/1.055).pow(2.4)}
+}
+fn relief_pixels(path:str)->ReliefImage needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let file=std.sys.Fs.read_regular_bounded(path,140000000)?
+    relief_decode(file.view_of())?
+}
+fn relief_albedo(pic:ReliefImage)->ReliefLevel {
+    let tex:Vec<ReliefTexel> = Vec.with_capacity(pic.w*pic.h)
+    for i in 0u64..(pic.w*pic.h) {
+        let color=vec(relief_linear(relief_component(pic,i,0)),relief_linear(relief_component(pic,i,1)),
+                      relief_linear(relief_component(pic,i,2)))
+        tex.push(ReliefTexel {color})
+    }
+    ReliefLevel {w:pic.w,h:pic.h,tex:move tex}
+}
+fn relief_channel(mut level:ReliefLevel,pic:ReliefImage,rough:bool) fails {std.Malformed} {
+    relief_require(level.w==pic.w && level.h==pic.h,7232)?
+    for i in 0u64..(pic.w*pic.h) {
+        let value=relief_component(pic,i,0)
+        if rough {level.tex[i].rough=value} else {level.tex[i].height=value}
+    }
+}

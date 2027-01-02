@@ -1,0 +1,35 @@
+namespace plasma
+
+// Reproducible five-up contact print. The same sun and view are shared
+// across all five crops. Each tile releases its mip chain before the next.
+fn relief_panel(mut p:Pad4,id:u32,o:ReliefOptions,x:u64,y:u64,w:u64,h:u64)
+    needs {std.tasks.Tasks} fails {std.Malformed} {
+    let opt=o
+    opt.w=w;opt.h=h
+    let m=relief_preset(id,o.resolution.to_u64(),o.seed)?
+    let depth=(m.size.depth*1000.0).round().to_u32()
+    let study=relief_study(move m,opt)
+    let frame=integrate(study,RenderOptions {width:w,size:h,spp:o.spp,workers:12})?
+    relief_frame(mut p,frame,w,h,x,y,w,h)
+    let left=x.to_i32();let base=(y+h).to_i32()
+    for j in 0i32..100 {
+        let alpha=(207.0*sq(1.0-j.to_f32()/100.0)).to_u32()
+        rect4(mut p,left,base-1-j,w.to_i32(),1,0,0x070a0f,alpha)
+    }
+    let mat=relief_name(id)
+    label4(mut p,left+21,base-23,7,RELIEF_YELLOW,"0$id")
+    label4(mut p,left+50,base-22,5,RELIEF_PAPER,mat)
+    right4(mut p,(x+w).to_i32()-22,base-23,7,RELIEF_PAPER,"$depth mm")
+}
+fn relief_gallery(o:ReliefOptions)->std.bytes.Bytes needs {std.tasks.Tasks} fails {std.Malformed} {
+    relief_require(o.w>=800 && o.h>=440 && o.depth<0.0,7261)?
+    let p=pad4_init()?
+    p.w=o.w.to_i32();p.h=o.h.to_i32();p.pixels=Vec.filled(o.w*o.h,RELIEF_INK)
+    let a=(o.w-3)/2;let b=(o.w-6)/3;let top=(o.h-3)/2;let bottom=o.h-top-3
+    relief_panel(mut p,RELIEF_COBBLE,o,0,0,a,top)?
+    relief_panel(mut p,RELIEF_GRASS,o,a+3,0,o.w-a-3,top)?
+    relief_panel(mut p,RELIEF_TILE,o,0,top+3,b,bottom)?
+    relief_panel(mut p,RELIEF_CONCRETE,o,b+3,top+3,b,bottom)?
+    relief_panel(mut p,RELIEF_GRAVEL,o,2*b+6,top+3,o.w-2*b-6,bottom)?
+    rgb8(p.pixels)
+}

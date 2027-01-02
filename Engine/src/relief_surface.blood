@@ -1,0 +1,136 @@
+namespace plasma
+
+// Linear-light colour, perceptual roughness, linear height (white at the
+// undisplaced plane). A map owns its mip chain and is read-only during tracing.
+@derive(Copy)
+struct ReliefTexel {color:V=V {},height:f32=0.0,rough:f32=0.65}
+struct ReliefLevel {w:u64,h:u64,tex:Vec<ReliefTexel>}
+@derive(Copy)
+struct ReliefScale {width:f32=1.0,height:f32=1.0,depth:f32=0.02}
+struct ReliefMap {size:ReliefScale=ReliefScale {},levels:Vec<ReliefLevel> = []}
+
+const RELIEF_FLAT:u32=0
+const RELIEF_NORMAL:u32=1
+const RELIEF_HIGH:u32=2
+const RELIEF_MACRO:u32=3
+
+// Points are in tangent-plane metres. View and light point away from the
+// surface in unit tangent space. Z points out of the plane. Footprint is
+// the projected pixel width, in metres, before grazing-angle correction.
+@derive(Copy)
+struct ReliefQuery {
+    p:V,view:V,footprint:f32,phase:f32=0.5,quality:u32=RELIEF_HIGH
+}
+@derive(Copy)
+struct ReliefHit {
+    uv:V=V {},normal:V=V {z:1.0},color:V=V {},rough:f32=0.65,
+    down:f32=0.0,lod:f32=0.0,weight:f32=0.0,quality:u32=RELIEF_FLAT
+}
+
+fn relief_require(ok:bool,at:u64) fails {std.Malformed} {
+    if !ok {fail std.Malformed {at}}
+}
+
+fn relief_mix(a:ReliefTexel,b:ReliefTexel,f:f32)->ReliefTexel {
+    ReliefTexel {color:mix(a.color,b.color,f),height:mixf(a.height,b.height,f),rough:mixf(a.rough,b.rough,f)}
+}
+
+// Area filter even and odd dimensions alike. A 3x1 image must contribute
+// all three texels to the 1x1 level. Never duplicate a final row or column.
+fn relief_reduce(src:ReliefLevel)->ReliefLevel {
+    let w=if src.w>1 {src.w/2} else {1u64}
+    let h=if src.h>1 {src.h/2} else {1u64}
+    let tex:Vec<ReliefTexel> = Vec.with_capacity(w*h)
+    let inv=1.0/(src.w*src.h).to_f32()
+    for y in 0u64..h {
+        let v0=y*src.h;let v1=v0+src.h
+        for x in 0u64..w {
+            let u0=x*src.w;let u1=u0+src.w
+            let col=V {};let z=0.0f32;let rough=0.0f32
+            for j in (v0/h)..((v1+h-1)/h) {
+                let dy=(if (j+1)*h<v1 {(j+1)*h} else {v1})-(if j*h>v0 {j*h} else {v0})
+                for i in (u0/w)..((u1+w-1)/w) {
+                    let dx=(if (i+1)*w<u1 {(i+1)*w} else {u1})-(if i*w>u0 {i*w} else {u0})
+                    let weight=(dx*dy).to_f32()*inv
+                    let t=src.tex[j*src.w+i]
+                    col=add(col,scale(t.color,weight));z+=weight*t.height;rough+=weight*t.rough
+                }
+            }
+            tex.push(ReliefTexel {color:col,height:z,rough})
+        }
+    }
+    ReliefLevel {w,h,tex:move tex}
+}
+
+fn relief_build(move base:ReliefLevel,size:ReliefScale)->ReliefMap fails {std.Malformed} {
+    relief_require(base.w>=1 && base.h>=1 && base.w<=4096 && base.h<=4096 &&
+        base.tex.len()==base.w*base.h,7200)?
+    relief_require(size.width>=0.01 && size.width<=1000.0 && size.height>=0.01 && size.height<=1000.0 &&
+        size.depth>=0.0 && size.depth<=lo(size.width,size.height)*0.25,7201)?
+    for t in base.tex {
+        relief_require(t.height>=0.0 && t.height<=1.0 && t.rough>=0.0 && t.rough<=1.0 &&
+            valid_v(t.color) && t.color.x>=0.0 && t.color.y>=0.0 && t.color.z>=0.0 &&
+            t.color.x<=1.0 && t.color.y<=1.0 && t.color.z<=1.0,7202)?
+    }
+    let levels:Vec<ReliefLevel> = []
+    levels.push(move base)
+    let i=0u64
+    while levels[i].w>1 || levels[i].h>1 {
+        let next=relief_reduce(levels[i])
+        levels.push(move next);i+=1
+    }
+    ReliefMap {size,levels:move levels}
+}
+
+@derive(Copy)
+struct ReliefTap {a:u64,b:u64,c:u64,d:u64,x:f32,y:f32}
+
+// Repeat *before* selecting the left tap. Half-texel centres are important
+// for a continuous footprint across UV zero, including negative UV islands.
+fn relief_taps(m:ReliefLevel,uv:V)->ReliefTap {
+    let u=fract(uv.x)*m.w.to_f32()-0.5
+    let v=fract(uv.y)*m.h.to_f32()-0.5
+    let i=if u<0.0 {m.w-1} else {u.to_u64()}
+    let j=if v<0.0 {m.h-1} else {v.to_u64()}
+    let k=if i+1==m.w {0u64} else {i+1}
+    let r=j*m.w;let s=if j+1==m.h {0u64} else {r+m.w}
+    ReliefTap {a:r+i,b:r+k,c:s+i,d:s+k,x:fract(u),y:fract(v)}
+}
+
+fn relief_z(m:ReliefLevel,uv:V)->f32 {
+    let t=relief_taps(m,uv)
+    mixf(mixf(m.tex[t.a].height,m.tex[t.b].height,t.x),
+         mixf(m.tex[t.c].height,m.tex[t.d].height,t.x),t.y)
+}
+fn relief_bilinear(m:ReliefLevel,uv:V)->ReliefTexel {
+    let t=relief_taps(m,uv)
+    relief_mix(relief_mix(m.tex[t.a],m.tex[t.b],t.x),
+               relief_mix(m.tex[t.c],m.tex[t.d],t.x),t.y)
+}
+fn relief_height(m:ReliefMap,uv:V,lod:f32)->f32 {
+    let i=lod.to_u64()
+    let z=relief_z(m.levels[i],uv)
+    if i+1==m.levels.len() || lod==i.to_f32() {return z}
+    mixf(z,relief_z(m.levels[i+1],uv),fract(lod))
+}
+fn relief_texel(m:ReliefMap,uv:V,lod:f32)->ReliefTexel {
+    let i=lod.to_u64()
+    let t=relief_bilinear(m.levels[i],uv)
+    if i+1==m.levels.len() || lod==i.to_f32() {return t}
+    relief_mix(t,relief_bilinear(m.levels[i+1],uv),fract(lod))
+}
+
+fn relief_slope(level:ReliefLevel,size:ReliefScale,uv:V)->V {
+    let x=1.0/level.w.to_f32();let y=1.0/level.h.to_f32()
+    let dx=relief_z(level,V {x:uv.x-x,y:uv.y})-relief_z(level,V {x:uv.x+x,y:uv.y})
+    let dy=relief_z(level,V {x:uv.x,y:uv.y-y})-relief_z(level,V {x:uv.x,y:uv.y+y})
+    vec(0.5*dx*size.depth/(size.width*x),0.5*dy*size.depth/(size.height*y),1.0)
+}
+fn relief_normal(m:ReliefMap,uv:V,lod:f32)->V {
+    let i=lod.to_u64()
+    let slope=relief_slope(m.levels[i],m.size,uv)
+    if i+1<m.levels.len() && lod!=i.to_f32() {
+        slope=mix(slope,relief_slope(m.levels[i+1],m.size,uv),fract(lod))
+    }
+    unit(slope)
+}

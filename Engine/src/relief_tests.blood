@@ -1,0 +1,280 @@
+namespace plasma
+
+fn relief_test_strip(n:u64,wall:bool)->ReliefMap fails {std.Malformed} {
+    let strip:Vec<ReliefTexel> = []
+    for i in 0u64..n {
+        let u=(i.to_f32()+0.5)/n.to_f32()
+        let z=if wall {if u>0.38 && u<0.57 {1.0f32} else {0.0f32}} else {u}
+        strip.push(ReliefTexel {color:splat(u),height:z,rough:1.0-u})
+    }
+    relief_build(ReliefLevel {w:n,h:1,tex:move strip},ReliefScale {depth:0.20})?
+}
+test "Relief centres, signed repetition and area-correct odd mip levels" {
+    let m=relief_test_strip(7,false)?
+    assert m.levels.len()==3 && m.levels[1].w==3 && m.levels[2].w==1
+    assert absf(m.levels[2].tex[0].height-0.5)<0.00001
+    assert absf(relief_height(m,V {},0.0)-0.5)<0.00001
+    for lod in [0.0f32,0.3f32,1.9f32,2.0f32] {
+        let a=relief_texel(m,vec(-0.25,0.0,0.0),lod)
+        let b=relief_texel(m,vec(1.75,-1.0,0.0),lod)
+        assert absf(a.height-b.height)<0.00001 && absf(a.height+a.rough-1.0)<0.00001
+    }
+}
+test "Relief analytic ramp agrees with the refined camera crossing from both sides" {
+    let m=relief_test_strip(64,false)?
+    for dir in [-1.0f32,1.0f32] {
+        for phase in [0.0f32,0.5f32,1.0f32] {
+            let view=unit(vec(dir,0.0,1.0))
+            // down = 1 - (0.6 - 0.2*dir*down)
+            let h=relief_sample(m,ReliefQuery {p:V {x:0.6},view,footprint:0.001,phase})
+            let expected=0.4/(1.0-0.2*dir)
+            assert absf(h.down-expected)<0.00002 && absf(h.uv.x+h.down-1.0)<0.00002
+            assert absf(h.normal.x/h.normal.z+0.2)<0.00002 && absf(length(h.normal)-1.0)<0.00001
+        }
+    }
+}
+test "Relief first ridge blocks low light on one side and does not eclipse the sky" {
+    let m=relief_test_strip(128,true)?
+    let light=unit(vec(2.0,0.0,1.0))
+    let other=vec(-light.x,0.0,light.z)
+    for quality in [RELIEF_HIGH,RELIEF_MACRO] {
+        let h=relief_sample(m,ReliefQuery {p:V {x:0.25},view:V {z:1.0},footprint:0.0005,quality})
+        assert relief_visibility(m,h,light)<0.02 && relief_visibility(m,h,other)>0.99
+        assert relief_visibility(m,h,V {z:1.0})==1.0 && relief_visibility(m,h,V {z: -1.0})==0.0
+        let side=relief_sample(m,ReliefQuery {p:V {x:0.63},view:light,footprint:0.0005,quality})
+        assert side.uv.x>=0.54 && side.uv.x<=0.58
+    }
+}
+test "Relief paths turn off displacement on demand, at the horizon and in the distance" {
+    let m=relief_test_strip(64,false)?
+    let q=ReliefQuery {p:V {x:0.42},view:unit(vec(1.0,0.0,1.0)),footprint:0.001,quality:RELIEF_FLAT}
+    let flat=relief_sample(m,q)
+    q.quality=RELIEF_NORMAL
+    let bump=relief_sample(m,q)
+    q.quality=RELIEF_HIGH
+    let high=relief_sample(m,q)
+    assert flat.uv.x==bump.uv.x && flat.normal.z==1.0 && bump.normal.x<0.0 && high.uv.x<bump.uv.x
+    assert flat.weight==0.0 && bump.weight==0.0 && high.weight==1.0
+    q.footprint=2.0
+    let far=relief_sample(m,q)
+    assert far.weight==0.0 && far.lod==6.0 && far.normal.z==1.0 && absf(far.color.x-0.5)<0.00001
+    q.footprint=0.0;q.view=V {x:1.0}
+    let grazing=relief_sample(m,q)
+    assert grazing.weight==0.0 && valid_v(grazing.uv) && grazing.normal.z==1.0
+    q.view=unit(vec(-0.45,0.0,1.0));m.size.depth=0.0
+    let off=relief_sample(m,q)
+    assert off.normal.z==1.0 && off.weight==0.0 && off.uv.x==flat.uv.x
+}
+test "Relief rejects invalid scale, non-finite channel values and missing texels" {
+    let data:Vec<ReliefTexel> = []
+    assert try {let _=relief_build(ReliefLevel {w:1,h:1,tex:move data},ReliefScale {})?;false} catch {std.Malformed {..}=>true}
+    let m=relief_test_strip(4,false)?
+    for z in [-0.1f32,1.1f32,std.f32.from_bits(0x7fc00000)] {
+        let t=Vec.filled(4,ReliefTexel {height:z})
+        assert try {let _=relief_build(ReliefLevel {w:4,h:1,tex:move t},m.size)?;false} catch {std.Malformed {..}=>true}
+    }
+    let bad=ReliefQuery {p:V {x:std.f32.from_bits(0x7f800000)},view:V {z:1.0},footprint:0.0}
+    assert relief_sample(m,bad).weight==0.0
+    assert try {let _=relief_preset(0,128,0)?;false} catch {std.Malformed {..}=>true}
+    assert try {let _=relief_preset(1,8192,0)?;false} catch {std.Malformed {..}=>true}
+}
+test "Relief five sources are deterministic, seedable, non-uniform and distinct" {
+    let keys:Vec<u32> = []
+    for id in 1u32..6 {
+        let a=relief_preset(id,65,71263)?
+        let b=relief_preset(id,65,71263)?
+        let c=relief_preset(id,65,71264)?
+        let key=std.hash.crc32(relief_encode(a,RELIEF_HEIGHT_PNG)?.view_of())
+        assert !keys.contains(key)
+        keys.push(key)
+        assert key==std.hash.crc32(relief_encode(b,RELIEF_HEIGHT_PNG)?.view_of())
+        assert key!=std.hash.crc32(relief_encode(c,RELIEF_HEIGHT_PNG)?.view_of())
+        let minZ=1.0f32;let maxZ=0.0f32
+        for t in a.levels[0].tex {minZ=lo(minZ,t.height);maxZ=hi(maxZ,t.height)}
+        assert maxZ-minZ>0.12
+        let p=vec(0.13,-0.26,0.0)
+        let h=relief_sample(a,ReliefQuery {p,view:V {z:1.0},footprint:0.0001})
+        let repeat=add(p,vec(a.size.width,-a.size.height,0.0))
+        let k=relief_sample(a,ReliefQuery {p:repeat,view:V {z:1.0},footprint:0.0001})
+        assert absf(h.down-k.down)<0.0001 && length(sub(h.color,k.color))<0.0001
+    }
+}
+
+test "Relief PNG round trip preserves linear height, unlit colour and +V normal" {
+    let m=relief_test_strip(17,false)?
+    for k in 0u32..4 {
+        let png=relief_encode(m,k)?
+        let pic=relief_decode(png.view_of())?
+        assert pic.w==17 && pic.h==1
+        for i in 0u64..17 {
+            let v=relief_component(pic,i,0)
+            let t=m.levels[0].tex[i]
+            if k==RELIEF_ALBEDO_PNG {assert absf(relief_linear(v)-t.color.x)<0.0046}
+            if k==RELIEF_HEIGHT_PNG {assert pic.bytes==2 && absf(v-t.height)<0.000008}
+            if k==RELIEF_ROUGH_PNG {assert absf(v-t.rough)<0.002}
+            if k==RELIEF_NORMAL_PNG && i==8 {
+                assert v<0.41 && absf(relief_component(pic,i,1)-0.5)<0.002 && relief_component(pic,i,2)>0.98
+            }
+        }
+    }
+}
+test "Relief all PNG scanline filters including modulo wrap and Paeth ties" {
+    let b:Vec<u8> = [0,10,20,250, 1,30,10,221, 2,1,2,254, 3,0,0,0, 4,0,0,0]
+    relief_unfilter(mut b,3,5,1)?
+    let expected=[0u8,10,20,250, 1,30,40,5, 2,31,42,3, 3,15,28,15, 4,15,28,15]
+    assert rain_identical(b.view_of(),expected)
+    assert relief_paeth(3,3,3)==3
+    let bad:Vec<u8> = [5,1]
+    assert try {relief_unfilter(mut bad,1,1,1)?;false} catch {std.Malformed {..}=>true}
+}
+test "Relief image inputs reject broken CRC, truncation, animation and mismatched dimensions" {
+    let m=relief_test_strip(7,false)?
+    let png=relief_encode(m,RELIEF_HEIGHT_PNG)?
+    let d=png.view_of()
+    assert try {let _=relief_decode(d[0..d.len()-1])?;false} catch {std.Malformed {..}=>true}
+    let torn:Vec<u8> = []
+    for v in d {torn.push(v)}
+    torn[29]=torn[29]^1
+    assert try {let _=relief_decode(torn.view_of())?;false} catch {std.Malformed {..}=>true}
+    let apng=png_header(1,1,2)
+    let frame=png_frame([255u8,0,0],1,1,0,2,60)?
+    apng.push_bytes(frame.view_of())
+    assert try {let _=relief_decode(apng.view_of())?;false} catch {std.Malformed {..}=>true}
+    let pic=relief_decode(std.bytes.of_str("P6\n2 1\n255\nxyzabc"))?
+    assert pic.w==2 && absf(relief_component(pic,1,2)-99.0/255.0)<0.00001
+    let a=relief_albedo(pic)
+    assert try {relief_channel(mut a,relief_decode(d)?,false)?;false} catch {std.Malformed {..}=>true}
+}
+test "Relief materials specify metres, require both maps and allow local sibling names only" {
+    let base="PLASMA_RELIEF 1\ntile 0.9 1.4\ndepth 0.009\nalbedo green.png\nheight h.png\n"
+    let doc=relief_parse("$base# test\nroughness wear.png\n")?
+    assert doc.size.width==0.9 && doc.size.height==1.4 && doc.size.depth==0.009 && doc.roughness=="wear.png"
+    assert relief_parse(base)?.roughness==""
+    for bad in ["$base\nheight copy.png","$base\nroughness ../out.png","$base\ninvalid on",
+                "PLASMA_RELIEF 1\ntile 1 1\ndepth 0.3\nalbedo a\nheight h",
+                "PLASMA_RELIEF 1\ntile 1 1\ndepth 0.1\nalbedo a",""] {
+        assert try {let _=relief_parse(bad)?;false} catch {std.Malformed {..}=>true}
+    }
+}
+test "Relief commands reject typos, invalid controls and unused simulation options" {
+    let opt=relief_options(["--sun","39","30","--size","144","160","--wet","0.2","--quality","macro"])?
+    assert opt.w==144 && opt.h==160 && opt.wet==0.2 && opt.quality==RELIEF_MACRO
+    assert try {let _=relief_options(["--size","123"])?;false} catch {std.Malformed {..}=>true,std.Overflow {..}=>false}
+    assert try {let _=relief_options(["--quality","fine"])?;false} catch {std.Malformed {..}=>true,std.Overflow {..}=>false}
+    assert try {let _=relief_options(["--zoom","0"])?;false} catch {std.Malformed {..}=>true,std.Overflow {..}=>false}
+    assert try {let _=rain_request(["rainline","a.rain","audit","2","--relief","tile"],6)?;false} catch {std.Malformed {..}=>true,std.Overflow {..}=>false}
+    assert try {let _=rain_request(["rainline","a.rain","movie","320","1","1","--quality","high"],6)?;false} catch {std.Malformed {..}=>true,std.Overflow {..}=>false}
+    let r=rain_request(["rainline","a.rain","still","2","a.png","--walk","concrete","--relief","grass","--quality","flat"],6)?
+    assert r.quality==RELIEF_FLAT && r.surface=="grass" && r.walk=="concrete"
+}
+test "Relief Rainline changes the picture without changing the simulation or re-seek" {
+    let p=rain_parse("RAINLINE 1\nframes 16\npatch 48 64 0.06 -1.6 -1.92\ncurb 16\ndrops 50\n")?
+    let w=World4 {}
+    let r=rain_scene(p)?
+    rain_seek(mut r,p,6)?
+    let before=rain_snapshot(r,19)
+    let camera=RainCamera {surface:relief_preset(1,128,91)?,walk:relief_preset(4,128,91)?}
+    let a=rain_picture(mut camera,r,p,mut w,0,160,90)?
+    let same=rain_snapshot(r,19)
+    let b=rain_still(r,p,mut w,0,160,90)?
+    assert rain_identical(before.view_of(),same.view_of()) && !rain_identical(a.view_of(),b.view_of())
+    let restore=rain_restore(before.view_of(),p,19)?
+    rain_seek(mut r,p,12)?
+    let _=rain_picture(mut camera,r,p,mut w,0,160,90)?
+    let again=rain_picture(mut camera,restore,p,mut w,0,160,90)?
+    assert rain_identical(a.view_of(),again.view_of())
+}
+test "Relief Cinema keeps one map across frames and is identical with one or four workers" {
+    let w=World4 {center:V {z:0.42},pitch:26.0,yaw:8.0,zoom:1.0}
+    w.objects.push(stage_pin6())
+    prep4(mut w)
+    let opt=RenderOptions {size:32,spp:2,workers:1}
+    let m=relief_preset(3,128,47)?
+    provide {std.tasks.PoolTasks} {
+        let a=cinema_relief7(w,opt,56,0.0,0.0,mut m,RELIEF_HIGH,12)?
+        assert m.levels.len()==8 && a.finite
+        opt.workers=4
+        let b=cinema_relief7(w,opt,56,0.0,0.0,mut m,RELIEF_HIGH,12)?
+        let c=cinema7(w,opt,56,0.0,0.0)?
+        assert compare_ppm(a.data.view_of(),b.data.view_of())?.changed_pixels==0
+        assert compare_ppm(a.data.view_of(),c.data.view_of())?.changed_pixels>70
+    }
+}
+
+test "Relief viewer orbit, split, zoom, wet toggle, focus and reset keep the chosen viewport" {
+    let o=ReliefOptions {w:960,h:600}
+    let v=ReliefViewer {initial:o,o,first:1,selected:1,pad:Pad4 {}}
+    relief_key(mut v,99)
+    relief_event(mut v,Input {kind:2,x:432,y:283,button:1})
+    relief_event(mut v,Input {kind:1,x:240,y:288})
+    relief_event(mut v,Input {kind:3,button:1})
+    assert v.compare && v.split==0.25 && v.drag==0 && v.o.sun==o.sun
+    relief_event(mut v,Input {kind:2,x:719,y:332,button:3})
+    relief_event(mut v,Input {kind:1,x:731,y:412})
+    relief_event(mut v,Input {kind:3,button:3})
+    assert v.o.yaw!=o.yaw && v.o.pitch>o.pitch
+    relief_event(mut v,Input {kind:2,button:4})
+    relief_event(mut v,Input {kind:4,key:119})
+    relief_event(mut v,Input {kind:4,key:53})
+    relief_event(mut v,Input {kind:4,key:32})
+    assert v.o.zoom>1.0 && v.o.wet==1.0 && v.selected==5 && v.playing
+    relief_event(mut v,Input {kind:7})
+    assert !v.playing
+    relief_event(mut v,Input {kind:6,x:881,y:609})
+    relief_key(mut v,114)
+    assert v.o.w==881 && v.o.h==609 && v.o.yaw==o.yaw && v.selected==1 && !v.compare && v.o.wet==0.0
+}
+test "Relief viewer draws a navigable tray and the split keeps the shaded half byte identical" {
+    let o=ReliefOptions {w:800,h:600,spp:1,resolution:128}
+    let v=ReliefViewer {initial:o,o,first:1,selected:1,pad:pad4_init()?}
+    v.maps.push(ReliefMap {});v.thumbnails.push([])
+    for id in 1u32..6 {
+        let m=relief_preset(id,128,194)?
+        v.thumbnails.push(relief_chip(m))
+        v.maps.push(move m)
+    }
+    provide {std.tasks.PoolTasks} {
+        relief_draw(mut v,true)?
+        assert v.pad.pixels.len()==480000 && hit_pad4(v.pad,400,515)==13
+        relief_event(mut v,Input {kind:2,x:400,y:515,button:1})
+        assert v.selected==3
+        v.hidden=true
+        relief_draw(mut v,false)?
+        assert v.pad.tools.len()==0
+        let old:Vec<u32> = []
+        std.mem.swap(mut old,mut v.pad.pixels)
+        relief_key(mut v,99)
+        relief_draw(mut v,false)?
+        let diffs=0u64
+        for i in 0u64..old.len() {
+            if old[i]!=v.pad.pixels[i] {
+                assert i%800<360
+                diffs+=1
+            }
+        }
+        assert diffs>10000
+    }
+}
+test "Relief 16-bit RGBA uses the full big-endian range and ignores alpha" {
+    let image=ReliefImage {w:1,h:1,channels:4,bytes:2,filter:1,pixels:[0,128,1,255,255,0,0,0,0]}
+    assert absf(relief_component(image,0,0)-32769.0/65535.0)<0.000001
+    assert relief_component(image,0,1)==1.0 && relief_component(image,0,2)==0.0
+    let m=relief_albedo(image)
+    assert m.tex[0].color.x>0.213 && m.tex[0].color.x<0.215 && m.tex[0].color.y==1.0
+}
+test "Relief shadow, highlight and phase remain bounded for all five presets and edge angles" {
+    for id in 1u32..6 {
+        let m=relief_preset(id,85,0)?
+        for i in 0u32..96 {
+            let eye=relief_direction(37.6*i.to_f32(),(i%91).to_f32())
+            let light=relief_direction(130.9*i.to_f32(),(i%87).to_f32())
+            let phase=relief_phase(i,4294967295)
+            assert phase>=0.0 && phase<1.0
+            let q=ReliefQuery {p:vec(0.003*i.to_f32(),-0.024*i.to_f32(),0.0),view:eye,
+                               footprint:0.0004,phase,quality:RELIEF_MACRO}
+            let hit=relief_sample(m,q)
+            let shadow=relief_visibility(m,hit,light)
+            assert shadow>=0.0 && shadow<=1.0 && valid_v(hit.normal) && valid_v(relief_light(m,hit,eye,light,1.0))
+        }
+    }
+}

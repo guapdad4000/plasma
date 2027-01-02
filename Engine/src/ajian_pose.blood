@@ -1,0 +1,117 @@
+namespace plasma
+
+// One pose per source key. Keep the body and each prop on their own time grid.
+@derive(Copy)
+struct AjQ {v:V=V {},w:f32=1.0}
+struct AjPose {root:V=V {},q:[AjQ;51]=[AjQ {};51]}
+@derive(Copy)
+struct AjObject {at:V=V {},q:AjQ=AjQ {},size:V=V {x:1.0,y:1.0,z:1.0}}
+struct AjProp {wrist53:bool=false,name:str,shape:str,info:str,samples:Vec<AjObject> = [],sizes:Vec<V> = []}
+struct AjMark {name:str,t:f32}
+struct AjClip {seconds:f32=0.0,poses:Vec<AjPose> = [],props:Vec<AjProp> = [],events:Vec<AjMark> = []}
+@derive(Copy)
+struct AjEdit {
+    start:f32=0.0,end:f32=0.0,speed:f32=1.0,yaw:f32=0.0,
+    reverse:bool=false,in_place:bool=false,center:bool=false
+}
+struct AjWorld {point:[V;51]=[V {};51],basis:[Basis;51]=[Basis {};51]}
+
+fn aj_require(ok:bool,at:u64) fails {std.Malformed} {
+    if !ok {fail std.Malformed {at}}
+}
+fn aj_dot(a:AjQ,b:AjQ)->f32 {dot(a.v,b.v)+a.w*b.w}
+fn aj_scale(a:AjQ,k:f32)->AjQ {AjQ {v:scale(a.v,k),w:a.w*k}}
+fn aj_unit(a:AjQ)->AjQ {aj_scale(a,1.0/hi(1.0e-12,aj_dot(a,a).sqrt()))}
+fn aj_mul(a:AjQ,b:AjQ)->AjQ {
+    AjQ {v:add(add(scale(a.v,b.w),scale(b.v,a.w)),cross(a.v,b.v)),w:a.w*b.w-dot(a.v,b.v)}
+}
+fn aj_axis(axis_v:V,degrees:f32)->AjQ {
+    let a=rad(degrees)*0.5
+    AjQ {v:scale(axis_v,a.sin()),w:a.cos()}
+}
+fn aj_align(a:AjQ,b:AjQ)->AjQ {if aj_dot(a,b)<0.0 {aj_scale(b,-1.0)} else {b}}
+fn aj_slerp(a:AjQ,b:AjQ,t:f32)->AjQ {
+    let end=aj_align(a,b)
+    let c=aj_dot(a,end)
+    let u=1.0-t;let v=t
+    if c<0.9995 {
+        let theta=c.acos()
+        let d=theta.sin()
+        u=(theta*u).sin()/d;v=(theta*v).sin()/d
+    }
+    aj_unit(AjQ {v:add(scale(a.v,u),scale(end.v,v)),w:a.w*u+end.w*v})
+}
+fn aj_rotate(q:AjQ,d:V)->V {
+    let b=scale(cross(q.v,d),2.0)
+    add(d,add(scale(b,q.w),cross(q.v,b)))
+}
+fn aj_basis(q:AjQ)->Basis {
+    Basis {x:aj_rotate(q,V {x:1.0}),y:aj_rotate(q,V {y:1.0}),z:aj_rotate(q,V {z:1.0})}
+}
+fn aj_world(p:AjPose)->AjWorld {
+    let bind=aj_rest()
+    let w=AjWorld {}
+    w.point[0]=p.root;w.basis[0]=aj_basis(p.q[0])
+    for i in 1u64..51 {
+        let h=aj_parent(i)
+        w.point[i]=add(w.point[h],basis_mul(w.basis[h],sub(bind[i],bind[h])))
+        w.basis[i]=compose(w.basis[h],aj_basis(p.q[i]))
+    }
+    w
+}
+fn aj_bracket(n:u64,f:f32)->(u64,u64,f32) {
+    let x=sat(f)*(n-1).to_f32()
+    let i=x.floor().to_u64()
+    if i+1>=n {return (n-1,n-1,0.0)}
+    (i,i+1,x-i.to_f32())
+}
+fn aj_at(c:AjClip,f:f32)->AjPose {
+    let (i,j,t)=aj_bracket(c.poses.len(),f)
+    let a=c.poses[i];let b=c.poses[j]
+    if t==0.0 {return a}
+    let p=AjPose {root:mix(a.root,b.root,t)}
+    for k in 0u64..51 {p.q[k]=aj_slerp(a.q[k],b.q[k],t)}
+    p
+}
+fn aj_prop_at(p:AjProp,f:f32)->AjObject {
+    let (i,j,t)=aj_bracket(p.samples.len(),f)
+    let a=p.samples[i];let b=p.samples[j]
+    let o=AjObject {at:mix(a.at,b.at,t),q:aj_slerp(a.q,b.q,t)}
+    if p.sizes.len()>0 {
+        let (l,r,u)=aj_bracket(p.sizes.len(),f)
+        o.size=mix(p.sizes[l],p.sizes[r],u)
+    }
+    o
+}
+fn aj_finish(c:AjClip,mut e:AjEdit) fails {std.Malformed} {
+    if e.end==0.0 {e.end=c.seconds}
+    aj_require(e.start>=0.0 && e.end<=c.seconds+0.00001 && e.end>e.start &&
+        e.speed>=0.10 && e.speed<=8.0 && (e.end-e.start)/e.speed<=120.0,7101)?
+}
+fn aj_seconds(e:AjEdit)->f32 {(e.end-e.start)/e.speed}
+fn aj_ticks(e:AjEdit)->u64 {1+(hi(1.0,aj_seconds(e)*60.0+0.5)).floor().to_u64()}
+fn aj_fraction(c:AjClip,e:AjEdit,tick:u64)->f32 {
+    // Nearest 60 Hz duration, inclusive endpoints. No accumulating time step.
+    let f=sat(tick.to_f32()/(aj_ticks(e)-1).to_f32())
+    mixf(e.start,e.end,if e.reverse {1.0-f} else {f})/c.seconds
+}
+fn aj_shift(c:AjClip,e:AjEdit,root:V)->V {
+    if !e.center && !e.in_place {return V {}}
+    let at=if e.in_place {root} else {aj_at(c,aj_fraction(c,e,0)).root}
+    vec(at.x,0.0,at.z)
+}
+fn aj_sample(c:AjClip,e:AjEdit,tick:u64)->AjPose {
+    let p=aj_at(c,aj_fraction(c,e,tick))
+    p.root=turn(sub(p.root,aj_shift(c,e,p.root)),rad(e.yaw))
+    p.q[0]=aj_mul(aj_axis(V {y:1.0},e.yaw),p.q[0])
+    p
+}
+fn aj_object(c:AjClip,e:AjEdit,k:u64,tick:u64)->AjObject {
+    let f=aj_fraction(c,e,tick)
+    let o=aj_prop_at(c.props[k],f)
+    let (i,j,t)=aj_bracket(c.poses.len(),f)
+    let root=mix(c.poses[i].root,c.poses[j].root,t)
+    o.at=turn(sub(o.at,aj_shift(c,e,root)),rad(e.yaw))
+    o.q=aj_mul(aj_axis(V {y:1.0},e.yaw),o.q)
+    o
+}

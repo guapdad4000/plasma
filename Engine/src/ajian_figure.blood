@@ -1,0 +1,139 @@
+namespace plasma
+
+// The calibration stage is also available in the public engine, with no
+// character files or display server. Draw the exact mesh used by motion glb.
+struct AjStage {
+    mesh:Mesh,rig:Rig4,objects:Vec<AjMesh> = [],
+    flat:bool=true,theta:f32=35.0,tilt:f32=14.0,rate:u64=60,edit:AjEdit=AjEdit {}
+}
+fn aj_face_set(id:str)->bool {
+    std.text.starts_with(id,"climb/") || std.text.starts_with(id,"cover/") ||
+    std.text.starts_with(id,"pursuit/") || id=="entry/QuietCorner14" ||
+    id=="entry/SlowEntry14" || id=="chain/ChainLightwell"
+}
+fn aj_figure(c:AjClip,id:str,flags:[str])->AjStage fails {std.Malformed,std.Overflow} {
+    let (mesh,rig)=aj_mannequin()
+    let stage=AjStage {mesh:move mesh,rig:move rig}
+    if aj_face_set(id) {stage.theta=131.0;stage.tilt=19.0}
+    let rest:Vec<str> = []
+    let i=0u64
+    while i<flags.len() {
+        let f=flags[i];i+=1
+        if f!="--angle" && f!="--tilt" && f!="--fps" {rest.push(f.clone());continue}
+        aj_require(i<flags.len(),7291)?
+        if f=="--angle" {stage.theta=within(flags[i],-360.0,360.0)?}
+        else if f=="--tilt" {stage.tilt=within(flags[i],3.0,80.0)?}
+        else {
+            stage.rate=whole(flags[i],15,60)?
+            aj_require(stage.rate==15 || stage.rate==30 || stage.rate==60,7292)?
+        }
+        i+=1
+    }
+    stage.edit=aj_edit(rest.view_of())?
+    aj_finish(c,mut stage.edit)?
+    // Only replace the decorative ground plane on flat sets. Stairs down
+    // and relief keep their actual surfaces on both sides of zero.
+    for p in c.poses {
+        let w=aj_world(p)
+        if lo(w.point[46].y,w.point[50].y)< -0.050 {stage.flat=false;break}
+    }
+    let count=0u64
+    for p in c.props {
+        let m=aj_geometry(p)?
+        count+=m.faces.len()
+        aj_require(count<=100000,7293)?
+        stage.objects.push(move m)
+    }
+    move stage
+}
+fn aj_skin_figure(stage:AjStage,w:AjWorld)->Mesh {
+    let m=mesh_new()
+    let rest=aj_rest()
+    m.points.reserve(stage.mesh.points.len())
+    for i in 0u64..stage.mesh.points.len() {
+        let j=stage.rig.weights[i].ids[0].to_u64()
+        let a=stage.mesh.points[i]
+        let delta=sub(glb_yup(a.p),rest[j])
+        a.p=aj_bind_space(add(w.point[j],basis_mul(w.basis[j],delta)))
+        a.n=aj_bind_space(basis_mul(w.basis[j],glb_yup(a.n)))
+        m.points.push(a)
+    }
+    m.faces.reserve(stage.mesh.faces.len())
+    for f in stage.mesh.faces {m.faces.push(f)}
+    move m
+}
+fn aj_figure_lens(stage:AjStage,c:AjClip,w:AjWorld,i:u64)->View4 {
+    let e=stage.edit
+    let n=aj_ticks(e)
+    let follow=V {};let total=0.0f32
+    for s in 0u64..11 {
+        let k=lo((n-1).to_f32(),hi(0.0,i.to_f32()+s.to_f32()*3.0-15.0)).to_u64()
+        let weight=6.0-absf(s.to_f32()-5.0)
+        follow=add(follow,scale(aj_sample(c,e,k).root,weight))
+        total+=weight
+    }
+    let p=over(follow,total)
+    let low=lo(w.point[46].y,w.point[50].y)
+    let mid=p.y-0.052
+    // Keep the head in frame during a fast step. Retain heel-to-ground
+    // space in crouches, when following only the pelvis would dip too far.
+    p.y=hi(w.point[4].y-0.806,hi(mid,lo(low+0.61,mid+0.18)))
+    View4 {width:1280,height:800,center:aj_bind_space(p),zoom:1.06,yaw:stage.theta,pitch:stage.tilt}
+}
+fn aj_figure_props(mut m:Mesh,stage:AjStage,c:AjClip,i:u64) {
+    for k in 0u64..stage.objects.len() {
+        let o=aj_object(c,stage.edit,k,i)
+        if o.size.x<0.0001 || o.size.y<0.0001 || o.size.z<0.0001 {continue}
+        let r=aj_basis(o.q)
+        let trim=stage.flat && c.props[k].name=="environment" && c.props[k].shape=="assembly" &&
+            absf(o.at.y)<0.001 && o.q.v.x==0.0 && o.q.v.z==0.0
+        for q in stage.objects[k].faces {
+            if trim && hi(hi(q.a.y,q.b.y),hi(q.c.y,q.d.y))<=0.002 {continue}
+            let start=m.points.len().to_u32()
+            let neutral=sat((lo(q.rgb.x,lo(q.rgb.y,q.rgb.z))-0.55)*4.0)
+            let rgb=mul(mul(q.rgb,q.rgb),mix(splat(0.76),vec(0.31,0.39,0.43),neutral))
+            for pos in [q.a,q.b,q.c,q.d] {
+                let v=add(o.at,basis_mul(r,mul(pos,o.size)))
+                m.points.push(Vertex {p:aj_bind_space(v),local:rgb})
+            }
+            quad(mut m,start,start+1,start+2,start+3,SOLID)
+        }
+    }
+}
+fn aj_picture(stage:AjStage,c:AjClip,i:u64)->std.bytes.Bytes {
+    let w=aj_world(aj_sample(c,stage.edit,i))
+    let cam=aj_figure_lens(stage,c,w,i)
+    let m=aj_skin_figure(stage,w)
+    aj_figure_props(mut m,stage,c,i)
+    let count=cam.width*cam.height
+    let pix=Vec.filled(count,0u32)
+    let z=Vec.filled(count,-1.0e10f32)
+    let ids=Vec.filled(count,0u32)
+    raster4(mut pix,mut z,mut ids,cam,m,Paint4 {id:1,look:6})
+    aj_plate(cam,w,pix.view_of(),ids.view_of())
+}
+fn aj_figure_cmd(c:AjClip,args:[str]) needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,std.sys.IoError,std.Overflow} {
+    let n=args.len()
+    let still=args[1]=="figure"
+    let k=if still {5u64} else {3u64}
+    aj_require(n>=k,7294)?
+    let stage=aj_figure(c,args[2],args[k..n])?
+    let count=aj_ticks(stage.edit)
+    if still {
+        let i=whole(args[3],0,count-1)?
+        aj_new(args[4],".png")?
+        let rgb=aj_picture(stage,c,i)
+        let png=png_header(640,400,1)
+        let frame=png_frame(rgb.view_of(),640,400,0,1,60)?
+        png.push_bytes(frame.view_of())
+        aj_publish(args[4],png.view_of())?
+    } else {
+        let step=60/stage.rate
+        let i=0u64
+        while i<count {
+            let rgb=aj_picture(stage,c,i)
+            std.sys.Stdio.write_out_or_broken_pipe(rgb.view_of())?
+            i+=step
+        }
+    }
+}

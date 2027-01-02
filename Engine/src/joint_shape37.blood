@@ -1,0 +1,51 @@
+namespace plasma
+
+// A bend transports sections. It does not push faces apart. Overlap on the
+// compressed side is intentional. All distances use the caller's bind units.
+// Both input directions point toward the proximal end, so a straight joint
+// has dot(up,down)==1. The hinge hint is used only at an ambiguous half turn.
+@derive(Copy)
+struct JointSection37 {center:V,dir:V,proximal:f32}
+
+fn joint_turn37(v:V,axis:V,angle:f32)->V {
+    let c=angle.cos()
+    add(add(scale(v,c),scale(cross(axis,v),angle.sin())),scale(axis,dot(axis,v)*(1.0-c)))
+}
+fn joint_rotation37(src:V,dst:V,hint:V,t:f32)->(V,f32) {
+    let normal=cross(src,dst)
+    let k=length(normal)
+    let c=dot(src,dst)
+    if k<0.00001 && c>0.0 {return (V {x:1.0},0.0)}
+    let axis=if k>=0.00001 {over(normal,k)} else {unit(sub(hint,scale(src,dot(src,hint))))}
+    if dot(axis,axis)<0.5 {
+        axis=if absf(src.x)<0.8 {unit(cross(src,V {x:1.0}))} else {unit(cross(src,V {y:1.0}))}
+    }
+    (axis,k.atan2(c)*sat(t))
+}
+fn joint_aim37(v:V,src:V,dst:V,hint:V,t:f32)->V {
+    let (axis,angle)=joint_rotation37(src,dst,hint,t)
+    joint_turn37(v,axis,angle)
+}
+// Keep the centre line close to the anatomical hinge. A broad rotation
+// transition distributes the outside stretch, but rounding the centre over
+// that same span cuts straight through the inside of the joint.
+fn joint_path37(pivot:V,up:V,down:V,s:f32,span:f32,rounding:f32)->(V,f32) {
+    let h=hi(0.000001,span)
+    let corner=lo(h,hi(0.000001,rounding))
+    let a=absf(s)
+    let bend=if a<corner {0.5*(corner+s*s/corner)} else {a}
+    let center=add(pivot,add(scale(up,0.5*(s+bend)),scale(down,0.5*(s-bend))))
+    (center,ease(-h,h,s))
+}
+fn joint_section37(pivot:V,up:V,down:V,hint:V,s:f32,span:f32,rounding:f32)->JointSection37 {
+    let (center,proximal)=joint_path37(pivot,up,down,s,span,rounding)
+    let dir=joint_aim37(down,down,up,hint,proximal)
+    JointSection37 {center,dir,proximal}
+}
+
+// Rigid blends cannot represent shear, reflection or authored scale.
+fn joint_rigid37(r:Basis)->bool {
+    absf(dot(r.x,r.x)-1.0)<=0.0005 && absf(dot(r.y,r.y)-1.0)<=0.0005 &&
+    absf(dot(r.z,r.z)-1.0)<=0.0005 && absf(dot(r.x,r.y))<=0.0005 &&
+    absf(dot(r.y,r.z))<=0.0005 && absf(dot(r.x,r.z))<=0.0005 && dot(cross(r.x,r.y),r.z)>=0.999
+}

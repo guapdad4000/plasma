@@ -1,0 +1,114 @@
+namespace plasma
+
+// A portable, actor-independent exposure sheet. Real scenes can supply their
+// camera bases and the root, hand or head anchors directly to plate34.
+struct Sakuga34 {frames:u64=0,track:Vec<Impact34> = []}
+fn sakuga_cue34(a:[str])->Impact34 fails {std.Malformed,std.Overflow} {
+    if a.len()==5 && a[0]=="kick" {
+        return kick34(whole(a[1],0,36000)?,within(a[2],-360.0,360.0)?,within(a[3],0.0,1.0)?,whole(a[4],3,60)?)
+    }
+    if (a.len()!=12 && a.len()!=13) || a[0]!="hit" {fail std.Malformed {at:3421}}
+    let contact=whole(a[1],0,36000)?
+    let delay=whole(a[2],1,60)?
+    let c=Impact34 {tick:contact+delay,ink_delay:delay,point:vec(within(a[3],0.0,1.0)?,within(a[4],0.0,1.0)?,0.0),
+        degrees:within(a[5],-360.0,360.0)?,recoil:within(a[9],0.0,1.0)?,settle:whole(a[10],3,60)?,
+        seed:whole(a[11],0,4294967295)?.to_u32()}
+    if a[6]=="force" {c.art=FORCE34}
+    else if a[6]=="fan" {c.form=FAN34}
+    else if a[6]=="orbit" {c.form=ORBIT34}
+    else if a[6]=="lance" {c.form=LANCE34}
+    else if a[6]!="burst" {fail std.Malformed {at:3422}}
+    if a[7]=="solar" {c.palette=SOLAR34}
+    else if a[7]=="carbon" {c.palette=CARBON34}
+    else if a[7]=="iris" {c.palette=IRIS34}
+    else if a[7]!="ice" {fail std.Malformed {at:3423}}
+    if a[8]=="weight" {c.holds=weight34()}
+    else if a[8]=="jab" {c.holds=jab34()}
+    else if a[8]=="crack" {c.holds=crack34()}
+    else if a[8]=="detonate" {c.holds=detonate34()}
+    else {fail std.Malformed {at:3424}}
+    if a.len()==13 {
+        if a[12]!="reduced" {fail std.Malformed {at:3425}}
+        c.reduced=true
+    }
+    c
+}
+fn sakuga_sheet34(text:str)->Sakuga34 fails {std.Malformed,std.Overflow} {
+    let s=Sakuga34 {}
+    let header=false
+    let end=0u64
+    for line in std.text.lines(text) {
+        let row=std.text.trim(line)
+        if row=="" || std.text.starts_with(row,"#") {continue}
+        if !header {
+            if row!="PLASMA_SAKUGA 1" {fail std.Malformed {at:3420}}
+            header=true;continue
+        }
+        let a=std.text.split_whitespace(row)
+        if s.frames==0 && a.len()==2 && a[0]=="frames" {
+            s.frames=whole(a[1],1,36000)?;continue
+        }
+        if s.frames==0 || s.track.len()>=256 {fail std.Malformed {at:3426}}
+        let c=sakuga_cue34(a)?
+        // A reduced or camera-free hit still needs an unobscured contact.
+        if c.tick-c.ink_delay<end || c.tick>=s.frames {fail std.Malformed {at:3427}}
+        end=c.tick+duration34(c)
+        s.track.push(c)
+    }
+    if s.frames==0 {fail std.Malformed {at:3428}}
+    validate34(s.track.view_of(),s.frames)?
+    move s
+}
+fn sakuga_plan34(s:Sakuga34) needs {std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    let b=std.bytes.Bytes.with_capacity(2048)
+    let frames=s.frames
+    b.push_str("{\"fps\":60,\"frames\":$frames,\"cues\":[")
+    let count=0u64
+    for c in s.track {
+        if count>0 {b.push_str(",")}
+        count+=1
+        let start=c.tick
+        let contact=start-c.ink_delay
+        let end=start+duration34(c)
+        let recoil=if c.reduced {0.0f32} else {c.recoil}
+        let settle=if recoil>0.0 {contact+c.settle} else {contact}
+        b.push_str("{\"contact\":$contact,\"recoil\":$recoil,\"settled\":$settle,\"end_exclusive\":$end,\"drawings\":[")
+        for f in start..end {
+            let tick=print_tick34(s.track.view_of(),f)
+            if tick!=f {continue}
+            let d=exposure34(c,f).drawing
+            let n=c.holds[d]
+            if f>start {b.push_str(",")}
+            b.push_str("{\"tick\":$f,\"drawing\":$d,\"hold\":$n}")
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}\n")
+    std.sys.Stdio.write_out(b.to_str()?)?
+}
+fn sakuga_help34() needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("  plasma sakuga plan SHEET.p34\n  plasma sakuga proof SHEET.p34 OUT.png FIRST [COUNT [WIDTH]]  (60 Hz, may flash)\n")?
+}
+fn sakuga34(args:[str]) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if args.len()==1 || (args.len()==2 && args[1]=="--help") {sakuga_help34()?;return}
+    if args.len()<3 || args.len()>7 {fail std.Malformed {at:3429}}
+    let s=sakuga_sheet34(read4(args[2],65536)?)?
+    if args[1]=="plan" && args.len()==3 {sakuga_plan34(s)?;return}
+    if args[1]!="proof" || args.len()<5 || !std.text.ends_with(args[3],".png") {fail std.Malformed {at:3429}}
+    let start=whole(args[4],0,s.frames-1)?
+    let count=if args.len()>5 {whole(args[5],1,240)?} else {1u64}
+    let w=if args.len()>6 {whole(args[6],160,1920)?} else {640u64}
+    let h=w*9/16
+    if start+count>s.frames || w%16!=0 || count*w*h>48000000 {fail std.Malformed {at:3430}}
+    if std.sys.Fs.exists(args[3])? {fail std.Malformed {at:3431}}
+    let data=png_header(w,h,count)
+    let rgb=Vec.filled(3*w*h,0u8)
+    let last=s.frames
+    for i in 0u64..count {
+        let tick=print_tick34(s.track.view_of(),start+i)
+        if tick!=last {sakuga_picture34(s.track.view_of(),tick,w,h,mut rgb)?;last=tick}
+        let frame=png_frame(rgb.view_of(),w,h,i,count,60)?
+        data.push_bytes(frame.view_of())
+    }
+    aj_publish(args[3],data.view_of())?
+}

@@ -1,0 +1,38 @@
+namespace plasma
+
+// Blend speeds instead of blending positions at a change of pace. Near the
+// floor, correct the horizontal distance by the heel or ball that stays down.
+// Carry the accumulated offset forward so the end of the overlap cannot pop.
+fn aj_step_offset(prev:[V],now:[V],estimate:V)->V {
+    let drift=V {};let weight=0.0f32
+    for j in [0u64,1u64,3u64,4u64] {
+        let gap=hi(absf(prev[j].y-0.002),absf(now[j].y-0.002))
+        let w=1.0-ease(0.004,0.014,gap)
+        let shift=aj_flat(sub(prev[j],now[j]))
+        if length(shift)>0.055 {continue}
+        drift=add(drift,scale(shift,w))
+        weight+=w
+    }
+    if weight<0.00001 {return estimate}
+    mix(estimate,over(drift,weight),sat(weight))
+}
+fn aj_step_carry(mut out:AjClip,a:AjClip,b:AjClip,link:AjAnchor,start:u64)->V {
+    let ea=AjEdit {end:a.seconds};let eb=AjEdit {end:b.seconds,yaw:link.yaw}
+    let last_a=aj_sample(a,ea,link.first).root;let last_b=aj_sample(b,eb,link.skip).root
+    let prev=aj_feet(aj_world(out.poses[link.first-start]))
+    let old=last_a;let carry=V {}
+    for i in (link.first+1)..(link.last+1) {
+        let new_a=aj_sample(a,ea,i).root
+        let new_b=aj_sample(b,eb,link.skip+i-link.first).root
+        let w=ease(link.first.to_f32(),link.last.to_f32(),i.to_f32()-0.5)
+        let step=mix(sub(new_a,last_a),sub(new_b,last_b),w)
+        let now=aj_feet(aj_world(out.poses[i-start]))
+        let current=out.poses[i-start].root
+        let estimate=aj_flat(sub(step,sub(current,old)))
+        carry=add(carry,aj_step_offset(prev,now,estimate))
+        out.poses[i-start].root=add(current,carry)
+        old=current;prev=now;last_a=new_a;last_b=new_b
+    }
+    for i in (link.last+1)..(start+out.poses.len()) {out.poses[i-start].root=add(out.poses[i-start].root,carry)}
+    carry
+}

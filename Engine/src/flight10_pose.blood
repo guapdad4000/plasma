@@ -4,6 +4,7 @@ namespace plasma
 // tie dynamics, and collider evaluation in pure Blood.
 
 struct Patch10 {
+    hinge37:u64=0,
     src_id:u32,
     base:u64,
     cols:u64,
@@ -153,6 +154,7 @@ fn build_level10(s:Flight9,full:bool) -> Level10 {
         }
         let p=Patch10 {
             src_id:pid.to_u32(),base,cols,rows,count,
+            hinge37:courier_patch37(pid,sp,s.patches.len()),
             flags:sp.flags,kind:sp.kind,group:sp.group,
             xyz_rank:sp.xyz.rank,xyz_keys:sp.xyz.keys,xyz_w,
             rgb_rank:sp.rgb.rank,rgb_keys:sp.rgb.keys,rgb_w,pad
@@ -505,7 +507,7 @@ priv fn expand_block10(p:Patch10,first:u64,mut dst:[PoseV10],keys:[V],weights:[f
             let gi=first+off0+k
             let raw=vec(bx[k],by[k],bz[k])
             if is_tie {raw=add(raw,tie_off[(gi-p.base)/37])}
-            let pt=place_at10(q,time_sec,g,raw)
+            let pt=if p.hinge37>0 {raw} else {place_at10(q,time_sec,g,raw)}
             let col=if rr>0 {vec(cr[k],cg[k],cb[k])} else {rest_c[gi]}
             let l=mix(seated[gi],aloft[gi],lift)
             if g>=3 {l=mix(l,vec(0.9,0.97,0.88),0.55*lift)}
@@ -561,6 +563,20 @@ fn evaluate_pose10(sc:LiveScene10,lv:Level10,cloth:Cloth10,prefs:Settings9,
             j=end
         }
     })
+    // Resolve the four complete garment strips before projection and normal
+    // generation. Both LODs keep their original sample indices and counts.
+    if active[3] && lv.patches.len()==986 {
+        for id in [946u64,948u64,964u64,971u64] {
+            let patch=lv.patches[id]
+            if patch.hinge37==0 {continue}
+            let grid=[V {};1426]
+            for i in 0u64..patch.count {grid[i]=buf.verts[patch.base+i].p}
+            courier_bend37(mut grid[0..patch.count],patch.hinge37)
+            for i in 0u64..patch.count {
+                buf.verts[patch.base+i].p=place_at10(q,time_sec,3,grid[i])
+            }
+        }
+    }
     // Pass 2: Parallel surface normals on active groups.
     let n_chunk=4096u64
     let verts_view=buf.verts.view_of()

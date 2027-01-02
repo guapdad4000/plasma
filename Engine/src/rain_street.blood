@@ -31,7 +31,7 @@ fn rain_grid_color(grate:RainGrate,q:V,base:u32)->u32 {
     0x050a10
 }
 fn rain_road_rgb(r:Rainline,reflected:RainPlate,shadow:RainPlate,q:V,soil:RainSoil,
-                 t:RainTile,l:RainLayer,u:f32,v:f32)->u32 {
+                 t:RainTile,l:RainLayer,u:f32,v:f32,finish:RainFinish)->u32 {
     let cfg=r.ground.road.cfg
     let grain=rain_value(q.x*172.0,q.z*172.0)
     let coarse=rain_value(q.x*46.0,q.z*46.0)
@@ -42,7 +42,13 @@ fn rain_road_rgb(r:Rainline,reflected:RainPlate,shadow:RainPlate,q:V,soil:RainSo
     let ice=sat(l.snow*470.0)*(1.0-0.68*l.compact)
     let paint=absf(absf(q.x-cfg.line)-0.112)<(0.046+0.009*(grain-0.5)) && l.material!=RAIN_WALK && l.material!=RAIN_CURB
     let col=mix4(0x0b1020,0x455269,rain_alpha(0.75*gravel))
-    if paint && cfg.material==RAIN_ROAD && grain>0.055 {
+    let level=(1.0-pool)*(1.0-ice)
+    if finish.active {
+        col=finish.rgb
+        if paint && cfg.material==RAIN_ROAD && grain>0.055 {
+            col=mix4(col,mix4(0xcc691c,0xffdb64,rain_alpha(grain)),rain_alpha(0.44+0.49*finish.facing))
+        }
+    } else if paint && cfg.material==RAIN_ROAD && grain>0.055 {
         col=mix4(0xcc691c,0xffdb64,rain_alpha(grain))
     } else if soil.id==RAIN_WALK || soil.id==RAIN_CURB {
         let seam=fract(q.z*1.5)<0.011 || fract((q.x-cfg.right-cfg.kerb)*1.5)<0.011
@@ -53,6 +59,7 @@ fn rain_road_rgb(r:Rainline,reflected:RainPlate,shadow:RainPlate,q:V,soil:RainSo
     col=rain_grid_color(r.weather.bed.grate,q,col)
     let ripple=lo(1.0,absf(t.wave)*6.0+t.foam)
     let side=(gravel-0.5)*(0.46-0.33*pool+0.45*ripple)+t.wave*0.64
+    if finish.active {side=side*(0.48+0.52*finish.rough)+0.38*finish.dx*level}
     let axis=q.x+0.18*q.z+side
     let sky=0x121927u32
     let cold=1.0/(1.0+sq((axis-cfg.right+0.61)*1.48))
@@ -68,11 +75,17 @@ fn rain_road_rgb(r:Rainline,reflected:RainPlate,shadow:RainPlate,q:V,soil:RainSo
     let spread=(0.013+0.064*(1.0-pool)+ripple*0.104)*reflected.scale_m
     let x=u+(grain-0.5)*spread*0.42
     let y=reflected.cam.height.to_f32()-v+(gravel-0.5)*spread
+    if finish.active {
+        x+=reflected.scale_m*0.095*finish.dx*level
+        y+=reflected.scale_m*0.14*finish.dy*level
+    }
     if x>=0.0 && x<reflected.cam.width.to_f32() && y>=0.0 && y<reflected.cam.height.to_f32() {
         let j=y.to_u64()*reflected.cam.width+x.to_u64()
         if reflected.depth[j]> -1.0e10 {sky=reflected.p.pixels[j]}
     }
-    col=mix4(col,sky,rain_alpha(wet*(0.38+0.34*pool+0.12*grain)))
+    let reflection=wet*(0.38+0.34*pool+0.12*grain)
+    if finish.active {reflection*=1.0+level*(0.45-0.68*finish.rough+0.23*(1.0-finish.facing))}
+    col=mix4(col,sky,rain_alpha(reflection))
     col=mix4(col,0xdfeefb,rain_alpha(ice*(0.62+0.27*grain)))
     col=mix4(col,0x061121,rain_alpha(0.84*l.rubber+0.71*l.tread+0.64*l.compact+0.84*t.gap+0.43*t.wear+t.stain))
     col=mix4(col,0xa0f7ff,rain_alpha((ripple*0.8+0.42*t.foam)*wet*grain))
@@ -89,9 +102,24 @@ fn rain_road_rgb(r:Rainline,reflected:RainPlate,shadow:RainPlate,q:V,soil:RainSo
     col=mix4(col,0x050814,rain_alpha(0.65*shade))
     mix4(col,0xd9faee,rain_alpha(0.28*wet*p5(grain)*sq(coarse)*(1.0-shade)))
 }
-fn rain_floor(mut g:RainPlate,r:Rainline,reflected:RainPlate,shadow:RainPlate) {
+// Use the same Z-up tangent frame as Cinema. Relief changes the appearance
+// of exposed road and sidewalk only. Keep the curb, drain and collision
+// surfaces in their authored positions, including in reflected passes.
+@derive(Copy)
+struct RainFinish {active:bool=false,rgb:u32=0,dx:f32=0.0,dy:f32=0.0,rough:f32=0.0,facing:f32=1.0}
+fn rain_relief_finish(m:ReliefMap,query:ReliefQuery,sun:V,b:Basis)->RainFinish {
+    let h=relief_sample(m,query)
+    let lit=relief_light(m,h,query.view,sun,0.0)
+    let slope=rain_to_y(vec(h.normal.x,h.normal.y,0.0))
+    RainFinish {active:true,rgb:raster_rgb(mul(lit,vec(0.39,0.46,0.58))),
+        dx:dot(b.x,slope),dy:dot(b.y,slope),rough:h.rough,facing:sat(dot(query.view,h.normal))}
+}
+fn rain_floor(mut g:RainPlate,r:Rainline,reflected:RainPlate,shadow:RainPlate,
+              surface:ReliefMap,walk:ReliefMap,quality:u32) {
     let s=r.ground.road;let c=s.cfg
     let b=g.basis;let inv=1.0/g.scale_m
+    let view=rain_to_z(b.z);let sun=rain_to_z(shadow.basis.z)
+    let street=surface.levels.len()!=0;let pavement=walk.levels.len()!=0
     for y in 0u64..g.cam.height {
         let v=y.to_f32()+0.5
         let row=add(g.center,scale(b.y,(g.offset.y-v)*inv))
@@ -117,7 +145,14 @@ fn rain_floor(mut g:RainPlate,r:Rainline,reflected:RainPlate,shadow:RainPlate) {
             let z=d+(h-0.0015)/b.z.y
             if g.depth[i]>=z {continue}
             q.y=h;g.depth[i]=z
-            g.p.pixels[i]=rain_road_rgb(r,reflected,shadow,q,soil,t,l,u,v)
+            let finish=RainFinish {}
+            let sidewalk=soil.id==RAIN_WALK
+            if soil.id!=RAIN_CURB && (if sidewalk {pavement} else {street}) {
+                let query=ReliefQuery {p:rain_to_z(q),view,footprint:inv,quality,
+                    phase:relief_phase(i.to_u32(),r.ground.tick.to_u32())}
+                finish=if sidewalk {rain_relief_finish(walk,query,sun,b)} else {rain_relief_finish(surface,query,sun,b)}
+            }
+            g.p.pixels[i]=rain_road_rgb(r,reflected,shadow,q,soil,t,l,u,v,finish)
         }
     }
 }
@@ -182,7 +217,7 @@ fn rain_picture(mut camera:RainCamera,r:Rainline,plan:RainPlan,mut world:World4,
     rain_solids(mut camera.main,r,plan,world,index)
     rain_solids(mut camera.reflection,r,plan,world,index)
     rain_solids(mut camera.shadow,r,plan,world,index)
-    rain_floor(mut camera.main,r,camera.reflection,camera.shadow)
+    rain_floor(mut camera.main,r,camera.reflection,camera.shadow,camera.surface,camera.walk,camera.quality)
     rain_tracers(mut camera.main,r)
     if r.weather.car.present && world.objects.len()>0 && r.weather.car.axle>r.weather.car.r+0.05 &&
         r.weather.car.gauge>r.weather.car.tire+0.11 {rain_lamps(mut camera.main,r.weather.car)}

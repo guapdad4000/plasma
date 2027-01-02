@@ -768,6 +768,7 @@ priv fn fd_load_guapagatchi(flight_path: str) -> GuapagatchiCache
         let start = g_mesh.points.len().to_u32()
         let buf = Vec.filled(p.count, Vertex {})
         expand9(s, frame, p, p.base, mut buf.items.slice_mut(0, p.count))
+        courier_snapshot37(s,p,mut buf[0..p.count])
         let cols = p.cols
         let rows = p.count / cols
         let wrap = (p.flags & 1) != 0

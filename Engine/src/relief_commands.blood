@@ -1,0 +1,99 @@
+namespace plasma
+
+@derive(Copy)
+struct ReliefOptions {
+    w:u64=960,h:u64=540,spp:u32=2,quality:u32=RELIEF_HIGH,
+    yaw:f32=23.0,pitch:f32=31.0,sun:f32=-54.0,elevation:f32=21.0,
+    wet:f32=0.0,zoom:f32=1.0,tick:u32=0,resolution:u32=1024,seed:u32=71263,
+    depth:f32= -1.0
+}
+fn relief_quality(s:str)->u32 fails {std.Malformed} {
+    if s=="flat" {return RELIEF_FLAT}
+    if s=="normal" {return RELIEF_NORMAL}
+    if s=="high" {return RELIEF_HIGH}
+    if s=="macro" {return RELIEF_MACRO}
+    fail std.Malformed {at:7210}
+}
+fn relief_options(args:[str])->ReliefOptions fails {std.Malformed,std.Overflow} {
+    let o=ReliefOptions {}
+    let i=0u64
+    while i<args.len() {
+        relief_require(i+1<args.len(),7211)?
+        let name=args[i];let v=args[i+1];i+=2
+        if name=="--size" && i<args.len() {
+            o.w=whole(v,16,4096)?;o.h=whole(args[i],16,4096)?;i+=1
+        } else if name=="--quality" {o.quality=relief_quality(v)?}
+        else if name=="--spp" {o.spp=whole(v,1,64)?.to_u32()}
+        else if name=="--sun" && i<args.len() {
+            o.sun=within(v,-360.0,360.0)?;o.elevation=within(args[i],0.0,90.0)?;i+=1
+        } else if name=="--view" && i<args.len() {
+            o.yaw=within(v,-360.0,360.0)?;o.pitch=within(args[i],1.0,89.99)?;i+=1
+        } else if name=="--wet" {o.wet=within(v,0.0,1.0)?}
+        else if name=="--zoom" {o.zoom=within(v,0.10,8.0)?}
+        else if name=="--tick" {o.tick=whole(v,0,4294967295)?.to_u32()}
+        else if name=="--resolution" {o.resolution=whole(v,64,2048)?.to_u32()}
+        else if name=="--seed" {o.seed=whole(v,0,4294967295)?.to_u32()}
+        else if name=="--depth" {o.depth=within(v,0.0,1000.0)?}
+        else {fail std.Malformed {at:7212}}
+    }
+    move o
+}
+fn relief_load(name:str,o:ReliefOptions)->ReliefMap needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    let id=relief_id(name)
+    let m=if id==0 {relief_read(name)?} else {relief_preset(id,o.resolution.to_u64(),o.seed)?}
+    if o.depth>=0.0 {
+        relief_require(o.depth<=0.25*lo(m.size.width,m.size.height),7213)?
+        m.size.depth=o.depth
+    }
+    move m
+}
+
+fn relief_bind(name:str)->ReliefMap needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if name=="" {return ReliefMap {}}
+    relief_load(name,ReliefOptions {})?
+}
+fn relief_help() needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("  plasma texture gallery OUT.png [--size W H]               (all five, minimum 800 x 440)\n  plasma texture MATERIAL live [options]                    (drag light, right-drag view, scroll zoom)\n    1-5 select, 0 imported, C compare, Q quality, W wet, Space sweep, H hide, R reset\n  plasma texture MATERIAL still OUT.png [--quality flat|normal|high|macro]\n  plasma texture MATERIAL maps PREFIX [--resolution N] [--seed N] [--depth METRES]\n    MATERIAL = cobble | grass | tile | concrete | gravel | FILE.relief\n    --view YAW PITCH  --sun AZIMUTH ELEVATION  --size W H  --spp N  --tick N\n    --depth METRES  --zoom FACTOR  --wet 0..1  --resolution N  --seed N\n  cinema / cinema60: append --relief MATERIAL [--quality flat|normal|high|macro]\n")?
+}
+fn relief_command(args:[str]) needs {std.sys.Env,std.sys.Net,std.sys.Unix,std.sys.Poll,std.sys.Stdio,
+                                   std.sys.Fs,std.sys.Clock,std.tasks.Tasks}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if args.len()==1 || (args.len()==2 && args[1]=="--help") {relief_help()?;return}
+    if args.len()>=3 && args[1]=="gallery" {
+        relief_require(std.text.ends_with(args[2],".png") && !std.sys.Fs.exists(args[2])?,7262)?
+        let o=relief_options(args[3..args.len()])?
+        let pixels=relief_gallery(o)?
+        rain_png(pixels.view_of(),o.w,o.h,args[2])?
+        return
+    }
+    if args.len()>=3 && args[2]=="live" {
+        relief_live(args[1],relief_options(args[3..args.len()])?)?
+        return
+    }
+    relief_require(args.len()>=4,7214)?
+    let o=relief_options(args[4..args.len()])?
+    let path=args[3]
+    if args[2]=="maps" {
+        let index=4u64
+        while index<args.len() {
+            relief_require(args[index]=="--seed" || args[index]=="--resolution" || args[index]=="--depth",7216)?
+            index+=2
+        }
+        let m=relief_load(args[1],o)?
+        relief_export(m,path)?
+        std.sys.Stdio.write_out("Saved $path.relief and 4 PNGs\n")?
+        return
+    }
+    relief_require(args[2]=="still" && std.text.ends_with(path,".png") && !std.sys.Fs.exists(path)?,7215)?
+    let start=std.sys.Clock.now()
+    let m=relief_load(args[1],o)?
+    let levels=m.levels.len()
+    let study=relief_study(move m,o)
+    let ready=std.sys.Clock.now()
+    let opt=RenderOptions {width:o.w,size:o.h,spp:o.spp,workers:12}
+    let image=integrate_ppm(study,opt)?
+    let elapsed=std.sys.Clock.now()-ready
+    encoded_png7(image,path)?
+    let count=image.samples;let prep=ready-start
+    std.sys.Stdio.write_out("levels=$levels samples=$count build_ns=$prep shade_and_pack_ns=$elapsed\n")?
+}

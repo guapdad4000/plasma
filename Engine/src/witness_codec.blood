@@ -1,0 +1,83 @@
+namespace plasma
+
+// Little endian bit fields. Frequency codes advance, entropy streams unwind.
+fn wit_bits(d:[u8],at:u64,n:u64)->u64 {
+    let x=0u64
+    for i in 0u64..n {
+        let p=at+i
+        if p/8<d.len() {x|=((d[p/8].to_u64()>>(p%8))&1)<<i}
+    }
+    x
+}
+@derive(Copy)
+struct WitCode {base:u64,extra:u64,k:u64,next:u64}
+fn wit_table(d:[u8],mut bit:u64,kind:u64,count:u64,states:u64)->Vec<WitCode> fails {std.Malformed} {
+    let table:Vec<WitCode> = []
+    for sym in 0u64..count {
+        let q=wit_bits(d,bit,14)
+        let freq=0u64
+        if (q&1)==0 {freq=(q>>1)&1;bit+=2}
+        else if (q&3)==1 {freq=2+((q>>2)&1);bit+=3}
+        else if (q&7)==3 {freq=4+((q>>3)&3);bit+=5}
+        else if (q&15)==7 {freq=8+((q>>4)&15);bit+=8}
+        else {freq=24+(q>>4);bit+=14}
+        rain_demand(bit<=d.len()*8 && table.len()+freq<=states,6060)?
+        let base=sym;let extra=0u64
+        if kind==2 {extra=sym/4;base=((4+sym%4)<<extra)-4}
+        else if kind==0 && sym>=16 {base=[16u64,20,28,60][sym-16];extra=[2u64,3,5,8][sym-16]}
+        else if kind==1 && sym>=16 {base=[16u64,24,56,312][sym-16];extra=[3u64,5,8,11][sym-16]}
+        for j in 0u64..freq {
+            let v=freq+j;let k=0u64
+            while v<states {v*=2;k+=1}
+            table.push(WitCode {base,extra,k,next:v-states})
+        }
+    }
+    rain_demand(table.len()==states,6061)?
+    move table
+}
+fn wit_pop(d:[u8],mut bit:u64,codes:[WitCode],mut state:u64)->u64 fails {std.Malformed} {
+    rain_demand(state<codes.len(),6062)?
+    let c=codes[state]
+    rain_demand(bit>=c.k+c.extra,6063)?
+    bit-=c.k;state=c.next+wit_bits(d,bit,c.k)
+    bit-=c.extra;c.base+wit_bits(d,bit,c.extra)
+}
+fn wit_copy(mut out:Vec<u8>,limit:u64,distance:u64,n:u64) fails {std.Malformed} {
+    rain_demand(out.len()+n<=limit && (n==0 || (distance>0 && distance<=out.len())),6064)?
+    for i in 0u64..n {let x=out[out.len()-distance];out.push(x)}
+}
+fn wit_fse(d:[u8],mut out:Vec<u8>,limit:u64)->u64 fails {std.Malformed} {
+    rain_demand(d.len()>=32,6065)?
+    let header=wit_bits(d,192,32)
+    let literals=wit_bits(d,64,20);let matches=wit_bits(d,104,20)
+    let join=header+wit_bits(d,84,20);let end=join+wit_bits(d,168,20)
+    rain_demand(header>=32 && join>header && end>join && end<=d.len() && literals<=40000 && matches<=10000,6066)?
+    let bit=256u64
+    let l=wit_table(d[0..header],mut bit,0,20,64)?
+    let m=wit_table(d[0..header],mut bit,1,20,64)?
+    let dist=wit_table(d[0..header],mut bit,2,64,256)?
+    let lit=wit_table(d[0..header],mut bit,3,256,1024)?
+    let lane=[0u64;4]
+    for j in 0u64..4 {lane[j]=wit_bits(d,128+10*j,10)}
+    bit=(join-header)*8+wit_bits(d,124,3)-7
+    let buf:Vec<u8> = Vec.with_capacity(literals)
+    for j in 0u64..literals {
+        let s=lane[j%4]
+        let value=wit_pop(d[header..join],mut bit,lit.view_of(),mut s)?
+        lane[j%4]=s;buf.push(value.to_u8())
+    }
+    bit=(end-join)*8+wit_bits(d,188,3)-7
+    let a=wit_bits(d,224,10);let b=wit_bits(d,234,10);let c=wit_bits(d,244,10)
+    let p=0u64;let distance=0u64
+    for j in 0u64..matches {
+        let n=wit_pop(d[join..end],mut bit,l.view_of(),mut a)?
+        let count=wit_pop(d[join..end],mut bit,m.view_of(),mut b)?
+        let delta=wit_pop(d[join..end],mut bit,dist.view_of(),mut c)?
+        if delta>0 {distance=delta}
+        rain_demand(p+n<=buf.len() && out.len()+n<=limit,6067)?
+        for i in p..p+n {out.push(buf[i])}
+        p+=n
+        wit_copy(mut out,limit,distance,count)?
+    }
+    end
+}

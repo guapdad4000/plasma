@@ -1,0 +1,315 @@
+namespace plasma
+
+fn lens34()->[V;16] {
+    let k=[V {};16]
+    k[0]=vec(0.0,0.0,2.0)
+    k[2]=vec(1.0,0.0,0.0)
+    k[3]=vec(0.0,1.0,0.0)
+    k[4]=vec(0.0,0.0,1.0)
+    k[5]=vec(1.0,0.01,1.0)
+    k[10]=vec(0.4,0.3,0.0)
+    k[11]=vec(0.0,1.5,0.0)
+    k[15]=vec(-0.4,0.2,0.0)
+    k
+}
+test "34 integer clock has exact boundaries including the final frame" {
+    let c=Impact34 {tick:4,holds:detonate34()}
+    assert issue34(c,10,4)==0
+    assert !exposure34(c,3).active
+    for d in 0u64..6 {
+        let a=exposure34(c,4+d)
+        assert a.active && a.drawing==d && a.shoulder==0.0
+    }
+    assert !exposure34(c,10).active
+}
+test "34 unequal holds skip empty drawings and repeat the same ink" {
+    let c=Impact34 {tick:0,holds:[1,0,3,1,0,2]}
+    let seq:[u64;7]=[0,2,2,2,3,5,5]
+    for j in 0u64..7 {assert exposure34(c,j).drawing==seq[j]}
+    assert duration34(c)==7
+    let a=plate34([c],1,lens34(),1.8)?
+    let b=plate34([c],3,lens34(),1.8)?
+    for i in 0u64..185 {assert dot(sub(a.data[i],b.data[i]),sub(a.data[i],b.data[i]))==0.0}
+}
+test "34 shoulders cannot leak into nearby cues" {
+    let c=Impact34 {tick:5,lead:3,tail:2,holds:jab34()}
+    assert issue34(c,8,2)==0
+    assert issue34(c,8,3)==3404
+    assert issue34(c,7,0)==3403
+    assert !exposure34(c,1).active
+    assert exposure34(c,2).shoulder>exposure34(c,4).shoulder
+    assert exposure34(c,4).shoulder == -1.0
+    assert exposure34(c,5).drawing==2 && exposure34(c,5).shoulder==0.0
+    assert exposure34(c,6).shoulder>exposure34(c,7).shoulder
+    assert !exposure34(c,8).active
+}
+test "34 validation rejects bad sheets before painting" {
+    assert issue34(Impact34 {tick:0,lead:1},7,0)==3401
+    assert issue34(Impact34 {tick:3,holds:[61;6]},6,0)==3402
+    assert issue34(Impact34 {tick:0,holds:[0;6]},6,0)==3403
+    assert issue34(Impact34 {tick:0,palette:6},14,0)==3405
+    assert issue34(Impact34 {tick:0,anchor:8},14,0)==3405
+    assert issue34(Impact34 {tick:0,degrees:1.0e7},14,0)==3406
+    assert issue34(Impact34 {tick:0,strength:1.2},14,0)==3407
+    assert issue34(Impact34 {tick:0,mask:VOLUME34},14,0)==3408
+    assert issue34(Impact34 {tick:0,point:vec(-0.1,0.2,0.0)},14,0)==3408
+}
+test "34 world projection uses vertical tangent and final aspect with animated offsets" {
+    let k=lens34()
+    let c=Impact34 {tick:0,anchor:RIGHT34,point:V {}}
+    let pos=center34(c,k,2.0)
+    assert absf(pos.x-0.55)<0.00001 && absf(pos.y-0.575)<0.00001 && absf(pos.z-2.0)<0.0001
+    c.anchor=HEAD34
+    assert absf(center34(c,k,2.0).y-0.875)<0.00001
+    c.anchor=LEFT34
+    assert absf(center34(c,k,2.0).x-0.45)<0.00001
+    c.anchor=ROOT34
+    k[1]=vec(0.4,0.0,0.0)
+    assert absf(center34(c,k,1.0).x-0.4)<0.00001
+}
+test "34 invisible anchors and disabled cues emit neutral packets" {
+    let c=Impact34 {tick:0,anchor:WORLD34,point:vec(0.0,0.0,-2.0)}
+    assert plate34([c],2,lens34(),1.5)?.data[0].x==0.0
+    c.point=vec(100.0,0.0,1.0)
+    assert plate34([c],2,lens34(),1.5)?.data[0].x==0.0
+    c.point=vec(0.0,0.0,4.0)
+    assert plate34([c],14,lens34(),1.5)?.data[0].x==0.0
+    c.strength=0.0
+    assert plate34([c],2,lens34(),1.5)?.data[0].x==0.0
+}
+test "34 two contacts stay at twelve ticks on random access and forward playback" {
+    let t=[Impact34 {tick:11,holds:detonate34()},Impact34 {tick:49,holds:detonate34(),palette:SOLAR34,seed:123}]
+    validate34(t,60)?
+    let active=0u64
+    let a=plate34(t,53,lens34(),1.6)?
+    for j in 0u64..60 {
+        let p=plate34(t,j,lens34(),1.6)?
+        if p.data[0].x>0.0 {active+=1}
+    }
+    let b=plate34(t,53,lens34(),1.6)?
+    let d=plate34(t,15,lens34(),1.6)?
+    for j in 0u64..185 {assert length(sub(a.data[j],b.data[j]))==0.0}
+    assert active==12 && a.data[0].z!=d.data[0].z && a.data[8].x>d.data[8].x
+}
+test "34 brush form changes direction independent of the seed or palette" {
+    let c=Impact34 {tick:0,holds:detonate34()}
+    let a=plate34([c],3,lens34(),1.6)?
+    c.form=FAN34
+    let b=plate34([c],3,lens34(),1.6)?
+    assert length(sub(a.data[12],b.data[12]))>0.12
+    assert a.data[0].z==b.data[0].z && a.data[8].x==b.data[8].x
+    c.form=ORBIT34
+    let k=plate34([c],3,lens34(),1.6)?
+    assert k.data[13].z>b.data[13].z
+    c.form=LANCE34
+    let h=plate34([c],3,lens34(),1.6)?
+    for j in 0u64..14 {assert h.data[12+j*2].x>0.68}
+}
+test "34 48 pen commands fit the uniform packet with no brush collisions" {
+    let p=Plate34 {}
+    nibs34(mut p,Impact34 {tick:2,density:2.0},2)
+    for i in 0u64..48 {pen34(mut p,0.0,0.0,0.0,1.0,0.009,0.0,LIGHT34)?}
+    assert p.used==48 && p.data[183].z==4.0 && p.data[184].y==2.0
+}
+test "34 view with a moving origin follows the hand across the frame" {
+    let k=lens34()
+    let c=Impact34 {tick:4,holds:detonate34(),anchor:LEFT34,point:V {},mask:VOLUME34}
+    let a=plate34([c],4,k,2.0)?
+    k[15].x+=0.4
+    let b=plate34([c],5,k,2.0)?
+    assert absf(b.data[1].x-a.data[1].x-0.05)<0.0001 && a.data[2].x!=b.data[2].x
+    k[15].x=200.0
+    assert plate34([c],6,k,2.0)?.data[0].x==0.0
+}
+test "34 pen stores ordered tapered strokes rings and filled cuts" {
+    let p=Plate34 {}
+    pen34(mut p,0.0,0.0,1.0,0.0,0.1,0.0,LIGHT34)?
+    oval34(mut p,0.0,0.0,0.2,0.1,90.0,0.01,MID34)?
+    cut34(mut p,0.0,0.0,0.0,0.5,0.2,0.0,INK34)?
+    assert p.used==3 && p.data[40].z==0.0 && p.data[43].z==1.0 && p.data[46].z==2.0
+    assert absf(p.data[44].z-PI/2.0)<0.0001
+}
+test "34 lower flash preserves the exposure sheet and ink while limiting opacity" {
+    let c=Impact34 {tick:1,holds:crack34(),palette:CARBON34}
+    let p=plate34([c],2,lens34(),1.0)?
+    c.reduced=true
+    let q=plate34([c],2,lens34(),1.0)?
+    assert p.data[0].x>q.data[0].x && p.data[0].y==q.data[0].y && q.data[10].x<p.data[10].x
+    assert p.data[13].z==q.data[13].z && duration34(c)==3
+}
+
+test "34 weight exposes six distinct drawings on fourteen ticks" {
+    let c=Impact34 {tick:4,lead:1,tail:2}
+    let ticks:[u64;14]=[4,4,6,6,8,8,8,11,11,11,14,14,16,16]
+    let drawings:[u64;14]=[0,0,1,1,2,2,2,3,3,3,4,4,5,5]
+    assert duration34(c)==14 && duration34(Impact34 {tick:0,holds:weight34()})==14
+    assert issue34(c,19,0)==3403 && issue34(c,20,0)==0
+    for j in 0u64..14 {
+        assert exposure34(c,4+j).drawing==drawings[j]
+        assert print_tick34([c],j+4)==ticks[j]
+        assert print_tick34([c],ticks[j])==ticks[j]
+    }
+    assert print_tick34([c],3)==3 && print_tick34([c],18)==18
+    c.lock_plate=false
+    assert print_tick34([c],9)==9
+    c.lock_plate=true
+    c.strength=0.0
+    assert print_tick34([c],9)==9
+}
+test "34 sparse seeks inside a second cue keep latency and clock" {
+    let t=[Impact34 {tick:1},Impact34 {tick:18,holds:[0,0,3,0,2,0]}]
+    validate34(t,23)?
+    assert print_tick34(t,0)==0 && print_tick34(t,2)==1
+    assert print_tick34(t,16)==16 && print_tick34(t,20)==18
+    assert print_tick34(t,22)==21 && print_tick34(t,23)==23
+}
+
+test "39 dye follows the palette independently of the stroke form and flash control" {
+    for form in 0u64..4 {
+        for hue in 0u64..4 {
+            let c=Impact34 {tick:6,form:form,palette:hue}
+            let q=plate34([c],10,lens34(),1.78)?
+            assert q.data[184].x==form.to_f32() && q.data[184].z==hue.to_f32()
+            c.reduced=true
+            let soft=plate34([c],10,lens34(),1.78)?
+            assert soft.data[184].z==hue.to_f32()+8.0
+            assert soft.data[0].x==0.4 && soft.data[10].x<q.data[10].x
+        }
+    }
+}
+
+test "34 recoil waits for clean contact and then counters the first kick" {
+    let hit=Impact34 {tick:544,recoil:0.85,ink_delay:4,settle:18,degrees:90.0}
+    validate34([hit],960)?
+    for f in [20u64,539,540,558,559] {
+        assert length(recoil_vector34([hit],f))==0.0
+    }
+    let a=recoil_vector34([hit],541)
+    assert absf(a.x)<0.000001 && absf(a.y-0.85)<0.000001
+    let b=recoil_vector34([hit],543)
+    assert b.y<0.0 && absf(b.y)<a.y
+    let k=lens34()
+    recoil34([hit],541,mut k)
+    let pos=center34(Impact34 {tick:544,anchor:ROOT34,point:V {}},k,1.6)
+    assert absf(pos.x-0.5)<0.00001 && absf(pos.y-0.5306)<0.0001
+    let base=lens34()
+    for mode in 0u64..3 {
+        let c=hit
+        if mode==0 {c.recoil=0.0}
+        if mode==1 {c.strength=0.0}
+        if mode==2 {c.reduced=true}
+        for f in 539u64..560 {
+            let lens=base
+            recoil34([c],f,mut lens)
+            for i in 0u64..16 {assert length(sub(base[i],lens[i]))==0.0}
+        }
+    }
+    hit.strength=0.5
+    assert absf(recoil_vector34([hit],541).y-0.425)<0.000001
+}
+
+test "34 recoil samples held exposures in any order and projects from the same lens" {
+    let hit=Impact34 {tick:12,recoil:0.9,degrees:-62.0,anchor:RIGHT34,point:V {}}
+    let hand=lens34()
+    let starts:[u64;14]=[12,12,14,14,16,16,16,19,19,19,22,22,24,24]
+    for f in [25u64,15,12,13,22,24,18,14,21,20,23,17,16,19] {
+        let reference=hand
+        let seek=hand
+        recoil34([hit],starts[f-12],mut reference)
+        recoil34([hit],f,mut seek)
+        for j in 0u64..16 {assert length(sub(reference[j],seek[j]))==0.0}
+        let projected=center34(hit,reference,1.78)
+        let p=plate34([hit],f,seek,1.78)?
+        assert p.data[1].x==projected.x && p.data[1].y==projected.y
+    }
+    assert length(recoil_vector34([hit],26))==0.0
+    hit.lock_plate=false
+    assert length(sub(recoil_vector34([hit],12),recoil_vector34([hit],13)))>0.01
+}
+
+test "34 camera-only contacts overlap with cancellation and bounded peaks" {
+    let a=kick34(10,0.0,0.8,3)
+    let b=kick34(10,180.0,0.8,3)
+    let c=kick34(11,90.0,0.45,3)
+    let t=[a,b,c]
+    validate34(t,14)?
+    assert length(recoil_vector34(t,11))<0.00001
+    assert absf(recoil_vector34(t,12).y-0.45)<0.00001
+    assert absf(length(recoil_vector34([a,a],11))-1.0)<0.00001
+    assert recoil_vector34([a],12).x<0.0
+    assert length(recoil_vector34([a],13))==0.0
+    for f in 0u64..14 {
+        assert print_tick34(t,f)==f
+        assert !exposure34(a,f).active
+        assert plate34(t,f,lens34(),1.78)?.data[0].x==0.0
+    }
+}
+
+test "34 recoil preserves orthonormal optics and all non-rotation channels" {
+    for s in [-1.0f32,1.0f32] {
+        let base=lens34()
+        base[2]=vec(0.8*s,0.6*s,0.0)
+        base[3]=vec(-0.6,0.8,0.0)
+        base[5].x=0.52
+        base[9].z=2.0
+        for f in 0u64..21 {
+            let k=base
+            recoil34([kick34(1,-67.0,1.0,18)],f,mut k)
+            for i in 0u64..16 {
+                if i<2 || i>4 {assert length(sub(base[i],k[i]))==0.0}
+                else {assert absf(length(k[i])-1.0)<0.00001}
+            }
+            assert absf(dot(k[2],k[3]))<0.00001 && absf(dot(k[4],k[2]))<0.00001 && absf(dot(k[4],k[3]))<0.00001
+            assert absf(dot(cross(k[2],k[3]),k[4])-s)<0.00001
+        }
+    }
+}
+
+test "34 recoil validation checks the physical clock before subtraction" {
+    assert issue34(Impact34 {tick:2,recoil:0.5},60,0)==3401
+    assert issue34(Impact34 {tick:4,recoil:0.5,lead:4},60,0)==3401
+    assert issue34(Impact34 {tick:4,recoil:0.5,ink_delay:0},60,0)==3401
+    assert issue34(Impact34 {tick:20,recoil:0.5},60,17)==3404
+    assert issue34(Impact34 {tick:20,recoil:0.5},60,16)==0
+    assert issue34(kick34(0,0.0,1.0,3),3,0)==0
+    assert issue34(kick34(2,0.0,1.0,3),4,0)==3403
+    assert issue34(kick34(0,0.0,1.0,2),60,0)==3407
+    assert issue34(kick34(0,0.0,1.0,61),99,0)==3407
+    assert issue34(kick34(3,0.0,1.01,3),60,0)==3407
+    assert issue34(kick34(3,0.0,-0.01,3),60,0)==3407
+    assert issue34(kick34(3,0.0,std.f32.from_bits(0x7fc00000),3),60,0)==3406
+    assert issue34(kick34(3,0.0,0.0,3),60,0)==0
+}
+
+test "34 force wave fits the pen, rotates and clears the contact" {
+    for d in 0u64..6 {
+        let a=Plate34 {};let b=Plate34 {}
+        story34(mut a,Impact34 {tick:4,art:FORCE34},d)?
+        story34(mut b,Impact34 {tick:4,art:FORCE34,degrees:90.0},d)?
+        let expected:[u64;6]=[43,43,43,42,42,16]
+        assert a.used==expected[d] && b.used==a.used
+        for k in 0u64..a.used {
+            let i=40+k*3
+            assert absf(a.data[i].x-b.data[i].y)<0.00001
+            assert absf(a.data[i].y+b.data[i].x)<0.00001
+            if d==5 {assert sq(a.data[i].x)+sq(a.data[i].y)>0.22}
+        }
+    }
+}
+test "34 force wave retains identity across seeks and reduced brightness" {
+    let hit=Impact34 {tick:12,art:FORCE34,seed:197,degrees:104.0,sweep:-26.0,recoil:0.85}
+    validate34([hit],32)?
+    let soft=hit
+    soft.reduced=true
+    for f in [24u64,22,14,12,19,16] {
+        let p=plate34([hit],f,lens34(),1.78)?
+        let q=plate34([hit],f+1,lens34(),1.78)?
+        let s=plate34([soft],f,lens34(),1.78)?
+        assert p.used>0 && p.used==s.used && p.used==q.used
+        assert s.data[0].x<p.data[0].x
+        for i in 0u64..185 {
+            assert length(sub(p.data[i],q.data[i]))==0.0
+            if i>=40 && i<184 {assert length(sub(p.data[i],s.data[i]))==0.0}
+        }
+    }
+}

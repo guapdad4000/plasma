@@ -1,0 +1,152 @@
+namespace plasma
+
+struct AjEntry {id:str,en:str,zh:str,ja:str,feature:str,frames:u64,duration:f32,json_sha:str,bvh_sha:str}
+fn aj_library()->str needs {std.sys.Env,std.sys.Fs} fails {std.sys.IoError} {
+    if std.sys.Env.var_non_empty("PLASMA_MOTION_LIBRARY") is .Some(path) {return path}
+    for dir in ["Engine/Motion/Ajian","Motion/Ajian","Ajian"] {
+        if std.sys.Fs.exists("$dir/catalog.tsv")? {return dir.clone()}
+    }
+    "Engine/Motion/Ajian"
+}
+fn aj_index(root:str)->Vec<AjEntry> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    let data=std.sys.Fs.read_regular_bounded("$root/catalog.tsv",262144)?
+    aj_require(std.enc.hex_32(std.crypto.sha256(data.view_of()))==AJ_CATALOG,7170)?
+    let entries:Vec<AjEntry> = []
+    for line in std.text.lines(data.to_str()?) {
+        if line=="" {continue}
+        let f=std.text.split(line,"\t")
+        aj_require(f.len()==9,7171)?
+        let id=std.text.split(f[0],"/")
+        aj_require(id.len()==2 && valid_leaf(id[0]) && valid_leaf(id[1]),7172)?
+        entries.push(AjEntry {id:f[0].clone(),en:f[1].clone(),zh:f[2].clone(),ja:f[3].clone(),
+            feature:f[4].clone(),frames:whole(f[5],2,7201)?,duration:within(f[6],0.001,120.0)?,
+            json_sha:f[7].clone(),bvh_sha:f[8].clone()})
+    }
+    aj_require(entries.len()==223,7173)?
+    move entries
+}
+fn aj_list(root:str,query:str) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    let entries=aj_index(root)?
+    let term=std.text.ascii_lower_str(query)
+    for m in entries {
+        let id=m.id;let title=m.en;let zh=m.zh;let ja=m.ja;let s=m.duration;let pick=m.feature
+        if (term=="featured" && pick!="") || std.text.contains(std.text.ascii_lower_str("$id $title $zh $ja"),term) {
+            std.sys.Stdio.write_out("$id\t$title\t$s s\t$zh\t$ja\n")?
+        }
+    }
+}
+fn aj_signed(path:str,sha:str)->std.bytes.Bytes needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let d=std.sys.Fs.read_regular_bounded(path,16777216)?
+    aj_require(std.enc.hex_32(std.crypto.sha256(d.view_of()))==sha,7174)?
+    move d
+}
+fn aj_entry(root:str,m:AjEntry)->AjClip needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let id=m.id
+    let d=aj_signed("$root/JSON/$id.json",m.json_sha)?
+    let c=aj_json(d.view_of())?
+    aj_require(c.poses.len()==m.frames && absf(c.seconds-m.duration)<0.0001,7175)?
+    move c
+}
+fn aj_open(root:str,id:str)->AjClip needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if std.text.ends_with(id,".json") {
+        let data=std.sys.Fs.read_regular_bounded(id,33554432)?
+        return aj_json(data.view_of())?
+    }
+    if std.text.ends_with(id,".bvh") {return aj_bvh(read4(id,16777216)?)?}
+    let entries=aj_index(root)?
+    for m in entries {if m.id==id {return aj_entry(root,m)?}}
+    std.sys.Stdio.write_err_bytes(b"Unknown clip. Use plasma motion list for exact IDs, or give a .json or .bvh file.\n")?
+    fail std.Malformed {at:7176}
+}
+fn aj_check(root:str,pairs:str) needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    let entries=aj_index(root)?
+    let frames=0u64;let props=0u64;let events=0u64;let ticks=0u64;let verified=0u64
+    let surfaces=0u64
+    for m in entries {
+        let id=m.id
+        let c=aj_entry(root,m)?
+        let e=AjEdit {}
+        aj_finish(c,mut e)?
+        frames+=c.poses.len();props+=c.props.len();events+=c.events.len();ticks+=aj_ticks(e)
+        for prop in c.props {
+            let mesh=aj_geometry(prop)?
+            aj_require(mesh.faces.len()>0,7244)?
+            surfaces+=mesh.faces.len()
+        }
+        if pairs!="" {
+            let d=aj_signed("$pairs/$id.bvh",m.bvh_sha)?
+            let b=aj_bvh(d.to_str()?)?
+            aj_compare(c,b)?
+            verified+=1
+        }
+    }
+    let count=entries.len()
+    std.sys.Stdio.write_out("{\"clips\":$count,\"source_poses\":$frames,\"samples_60hz\":$ticks,\"joints\":51,\"props\":$props,\"events\":$events,\"quads\":$surfaces,\"bvh_pairs\":$verified}\n")?
+}
+fn aj_edit(args:[str])->AjEdit fails {std.Malformed} {
+    let e=AjEdit {};let i=0u64
+    while i<args.len() {
+        let flag=args[i];i+=1
+        if flag=="--reverse" {e.reverse=true;continue}
+        if flag=="--in-place" {e.in_place=true;continue}
+        if flag=="--center" {e.center=true;continue}
+        aj_require(i<args.len(),7177)?
+        let v=args[i];i+=1
+        if flag=="--from" {e.start=within(v,0.0,120.0)?}
+        else if flag=="--to" {e.end=within(v,0.0001,120.0)?}
+        else if flag=="--speed" {e.speed=within(v,0.1,8.0)?}
+        else if flag=="--yaw" {e.yaw=within(v,-360.0,360.0)?}
+        else {fail std.Malformed {at:7178}}
+    }
+    e
+}
+fn aj_help() needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("  plasma motion list [featured|SEARCH] | check [BVH_DIRECTORY] | inspect ID | audit ID\n  plasma motion sample ID TICK | export ID NEW.json | glb ID NEW.glb | bvh ID NEW.bvh\n  plasma motion figure ID TICK NEW.png | figure-rgb ID   (640x400 RGB24)\n  --angle DEGREES --tilt DEGREES --fps 15|30|60\n  plasma motion join ID_A ID_B NEW.json [--blend TICKS] [--match-step] [--turn DEG] [--lift M]\n  plasma motion remix ID NEW.json [--arc DEG] [--gesture ID --part upper|head|arms|left-arm|right-arm]\n  --at TICK --span TICKS --blend TICKS --strength 0..1\n  ID accepts an Ajian library ID, dense .json or portable .bvh. Ticks run at 60 Hz.\n  Edits: --from SEC --to SEC --speed FACTOR --reverse --center --in-place --yaw DEGREES\n")?
+}
+fn aj_command(args:[str]) needs {std.sys.Fs,std.sys.Env,std.sys.Stdio}
+    fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    let n=args.len()
+    if n<2 || args[1]=="--help" {aj_help()?;return}
+    let root=aj_library()?
+    let op=args[1]
+    if op=="list" && n<=3 {aj_list(root,if n==3 {args[2].clone()} else {""})?;return}
+    if op=="check" && n<=3 {aj_check(root,if n==3 {args[2].clone()} else {""})?;return}
+    aj_require(n>=3,7179)?
+    let c=aj_open(root,args[2])?
+    if op=="figure" || op=="figure-rgb" {aj_figure_cmd(c,args)?;return}
+    if op=="remix" {aj_remix_cmd(root,mut c,args)?;return}
+    if op=="join" {aj_join_cmd(root,c,args)?;return}
+    if op=="audit" || op=="inspect" {
+        let e=aj_edit(args[3..n])?
+        aj_finish(c,mut e)?
+        if op=="audit" {
+            let study=aj_study(c,e)?
+            std.sys.Stdio.write_out(aj_report(study,c.props.len())?)?
+        } else {aj_describe(c,e)?}
+        return
+    }
+    if (op=="sample" || op=="export" || op=="glb" || op=="bvh") && n>=4 {
+        let e=aj_edit(args[4..n])?
+        aj_finish(c,mut e)?
+        if op=="sample" {aj_pose_report(c,e,whole(args[3],0,aj_ticks(e)-1)?)?;return}
+        if op=="bvh" {
+            aj_new(args[3],".bvh")?
+            let data=aj_write_bvh(c,e)?
+            aj_publish(args[3],data.view_of())?
+            return
+        }
+        if op=="glb" {
+            aj_new(args[3],".glb")?
+            let data=aj_glb(c,e)?
+            aj_publish(args[3],data.view_of())?
+            return
+        }
+        aj_new(args[3],".json")?
+        let b=aj_export(c,e)?
+        aj_publish(args[3],b.view_of())?
+        return
+    }
+    fail std.Malformed {at:7180}
+}

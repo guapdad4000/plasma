@@ -1,0 +1,52 @@
+namespace plasma
+
+// Four coverage samples per pixel. The floor marks sit in the world plane
+// so speed and direction stay visible while the lens follows the performer.
+fn aj_ink(q:u32)->V {
+    vec(((q>>16)&255).to_f32(),((q>>8)&255).to_f32(),(q&255).to_f32())
+}
+fn aj_footshade(dx:f32,dy:f32,h:f32)->f32 {
+    let a=dx*0.013;let b=dy*0.051
+    let d=a*a+b*b
+    if d>8.0 {return 0.0}
+    (0.065+0.55*(1.0-ease(0.0,0.31,absf(h))))/sq(1.0+d)
+}
+fn aj_plate(cam:View4,w:AjWorld,pix:[u32],id:[u32])->std.bytes.Bytes {
+    let rgb=std.bytes.Bytes.with_capacity(640*400*3)
+    let b=raster_axes(cam);let s=raster_scale(cam)
+    let left=mix(w.point[45],w.point[46],0.5);let right=mix(w.point[49],w.point[50],0.5)
+    let l=screen4(cam,aj_bind_space(vec(left.x,0.0,left.z)))
+    let r=screen4(cam,aj_bind_space(vec(right.x,0.0,right.z)))
+    let step=scale(b.x,2.0/s)
+    for j in 0u64..400 {
+        let y=j.to_f32()*2.0+1.0
+        let row=cam.width*2*j
+        let dy=(400.0-y)/s
+        let depth=(-cam.center.z-dy*b.y.z)/b.z.z
+        let from=add(cam.center,add(scale(b.y,dy),scale(b.z,depth)))
+        let color=mix(vec(18.0,24.0,30.0),vec(56.0,77.0,83.0),ease(0.0,790.0,y))
+        let fade=ease(432.0,681.0,y)*(1.0-ease(710.0,915.0,y))
+        for x in 0u64..640 {
+            let a=row+2*x
+            let mid=x.to_f32()-319.5
+            let on=id[a]+id[a+1]+id[a+cam.width]+id[a+cam.width+1]
+            let paper=V {}
+            if on!=4 {
+                let p=add(from,scale(step,mid))
+                let ax=absf((p.x*2.0+0.5).floor()-p.x*2.0)
+                let ay=absf((p.y*2.0+0.5).floor()-p.y*2.0)
+                let line=(1.0-ease(0.002,0.016,lo(ax,ay)))*0.36+(1.0-ease(0.01,0.037,hi(ax,ay)))
+                let vignette=1.0-0.24*sq(mid/320.0)
+                let dx=x.to_f32()*2.0+1.0
+                let shadow=hi(aj_footshade(dx-l.x,y-l.y,left.y-0.05),aj_footshade(dx-r.x,y-r.y,right.y-0.05))
+                paper=scale(add(color,scale(vec(68.0,85.0,72.0),fade*line)),vignette*(1.0-shadow))
+            }
+            let sum=scale(paper,(4-on).to_f32())
+            if on!=0 {
+                sum=add(sum,add(add(aj_ink(pix[a]),aj_ink(pix[a+1])),add(aj_ink(pix[a+cam.width]),aj_ink(pix[a+cam.width+1]))))
+            }
+            for channel in [sum.x,sum.y,sum.z] {rgb.push_byte((lo(255.0,0.25*channel)+0.5).to_u8())}
+        }
+    }
+    move rgb
+}

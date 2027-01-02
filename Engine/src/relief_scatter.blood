@@ -1,0 +1,134 @@
+namespace plasma
+
+// Deposit small features into one repeating height field. The same blade
+// or stone contributes on both sides of an edge, including the four corners.
+fn relief_wrap(i:i32,n:i32)->u64 {
+    if i<0 {(i+n).to_u64()} else if i>=n {(i-n).to_u64()} else {i.to_u64()}
+}
+fn relief_bed(n:u64,kind:u32,seed:u32)->ReliefLevel {
+    let data:Vec<ReliefTexel> = Vec.with_capacity(n*n)
+    for j in 0u64..n {
+        let v=(j.to_f32()+0.5)/n.to_f32()
+        for i in 0u64..n {
+            let u=(i.to_f32()+0.5)/n.to_f32()
+            if kind==RELIEF_COBBLE {data.push(relief_cobble(u,v,seed))}
+            else if kind==RELIEF_TILE {data.push(relief_tile(u,v,seed))}
+            else if kind==RELIEF_CONCRETE {data.push(relief_concrete(u,v,seed))}
+            else {
+                let coarse=relief_noise(u,v,21,seed)
+                let grain=relief_noise(u,v,423,seed^379)
+                let soil=if kind==RELIEF_GRASS {vec(0.059,0.065,0.015)} else {vec(0.085,0.078,0.061)}
+                data.push(relief_stone(scale(soil,0.45+1.28*grain),0.035+0.094*coarse+0.061*grain,0.97))
+            }
+        }
+    }
+    ReliefLevel {w:n,h:n,tex:move data}
+}
+
+fn relief_pebbles(mut bed:ReliefLevel,seed:u32) {
+    let stream=Stream {state:seed}
+    let n=bed.w.to_f32()
+    // A bed of fines, loose gravel and a sparse covering of river stones.
+    for i in 0u64..17200 {
+        let u=stream.next();let v=stream.next()
+        let x=u*n;let y=v*n
+        let size=if i<13200 {mixf(0.002,0.008,stream.next())}
+            else if i<16700 {mixf(0.007,0.016,stream.next())}
+            else {mixf(0.015,0.027,stream.next())}
+        let a=size*n;let b=a*stream.between(0.47,0.98)
+        let theta=TAU*stream.next();let co=theta.cos();let si=theta.sin()
+        let skew=stream.between(-0.24,0.24)
+        let tilt=stream.between(-0.26,0.26)
+        let shade=stream.next()
+        let hue=stream.next()
+        let top=lo(0.99,0.135+23.6*size+0.22*stream.next())
+        let base=if hue<0.17 {vec(0.42,0.245,0.131)}
+            else if hue<0.40 {vec(0.16,0.184,0.217)}
+            else if hue<0.52 {vec(0.62,0.55,0.421)}
+            else {vec(0.255,0.24,0.213)}
+        let color=scale(base,0.37+0.95*shade)
+        let chipped=stream.next()
+        let rough=0.41+0.42*stream.next()
+        let extent=1.3*a+1.0
+        for j in (y-extent).floor().to_i32()..(y+extent).ceil().to_i32() {
+            let row=relief_wrap(j,bed.h.to_i32())*bed.w
+            for k in (x-extent).floor().to_i32()..(x+extent).ceil().to_i32() {
+                let dx=k.to_f32()+0.5-x;let dy=j.to_f32()+0.5-y
+                let p=(dx*co+dy*si)/a;let q=(dy*co-dx*si)/b
+                let r2=sq(p+skew*q*q)+sq(q+tilt*p*p)
+                if r2>=1.06 {continue}
+                let at=row+relief_wrap(k,bed.w.to_i32())
+                let grain=relief_seed(at.to_u32(),i.to_u32(),seed)-0.5
+                let profile=hi(0.0,1.0-r2+0.065*grain).sqrt()
+                let cut=lo(1.0-0.62*absf(p+0.38*q+tilt)-0.24*q,0.91-0.67*absf(q-0.33*p+skew)+0.35*p)
+                let facet=hi(0.0,cut+0.12)
+                let h=top*mixf(profile,lo(profile*1.4,facet),0.86*ease(0.09,0.90,chipped))+0.021*grain
+                if h<=bed.tex[at].height {continue}
+                let vein=1.0-ease(0.0,0.065,absf(q-p*tilt-0.43+grain*0.074))
+                let albedo=scale(color,0.72+0.24*profile+0.29*grain+0.50*vein*chipped+0.18*p*tilt)
+                bed.tex[at]=relief_stone(albedo,h,rough)
+            }
+        }
+    }
+}
+
+fn relief_blade(mut bed:ReliefLevel,x:f32,y:f32,angle:f32,span:f32,radius:f32,bend:f32,top:f32,color:V) {
+    let co=angle.cos();let si=angle.sin()
+    let steps=hi(2.0,span*1.35).ceil().to_u64()
+    for i in 0u64..steps+1 {
+        let t=i.to_f32()/steps.to_f32()
+        let bow=bend*span*t*t
+        let u=x+co*t*span-si*bow;let v=y+si*t*span+co*bow
+        let r=hi(0.36,radius*(1.0-0.83*t*t))
+        let height=0.13+(top-0.13)*t*(1.76-0.76*t)
+        let blade=scale(color,0.30+0.86*t)
+        for j in (v-r).floor().to_i32()..(v+r).ceil().to_i32() {
+            let row=relief_wrap(j,bed.h.to_i32())*bed.w
+            for k in (u-r).floor().to_i32()..(u+r).ceil().to_i32() {
+                let dist=(sq(k.to_f32()+0.5-u)+sq(j.to_f32()+0.5-v)).sqrt()
+                let alpha=sat(r+0.45-dist)
+                if alpha<=0.0 {continue}
+                let at=row+relief_wrap(k,bed.w.to_i32())
+                let ridge=1.0-sat(dist/r)
+                let z=height*(0.95+0.05*ridge)
+                let old=bed.tex[at]
+                if z<=old.height {continue}
+                let fresh=relief_stone(scale(blade,0.82+0.27*ridge),z,0.71-0.14*t)
+                bed.tex[at]=relief_mix(old,fresh,alpha)
+            }
+        }
+    }
+}
+
+fn relief_grass(mut bed:ReliefLevel,seed:u32) {
+    let stream=Stream {state:seed}
+    let n=bed.w.to_f32()
+    for i in 0u64..6900 {
+        let u=stream.next();let v=stream.next()
+        let field=relief_noise(u,v,6,seed^71)
+        let gust=relief_noise(u,v,9,seed^371)
+        let angle=TAU*gust+stream.between(-0.67,0.67)
+        let length=stream.between(0.032,0.082)*n*(0.74+0.48*field)
+        let tall=stream.between(0.50,0.98)*(0.73+0.26*field)
+        let damp=relief_noise(u,v,4,seed^91)
+        let lush=mix(vec(0.012,0.068,0.019),vec(0.203,0.434,0.048),sat(0.64*field+stream.next()*0.72-0.20*damp))
+        lush=mix(lush,vec(0.022,0.214,0.058),0.51*damp)
+        let hay=if stream.next()<0.086*(1.0-damp) {vec(0.41,0.29,0.082)} else {lush}
+        for j in 0u64..6 {
+            let spread=stream.between(-1.12,1.12)
+            let span=length*stream.between(0.38,1.0)
+            let width=stream.between(0.0011,0.0026)*n
+            let curve=stream.between(-0.48,0.48)
+            let top=tall*stream.between(0.59,1.0)
+            let dye=scale(hay,stream.between(0.44,1.37))
+            relief_blade(mut bed,u*n,v*n,angle+spread,span,width,curve,top,dye)
+        }
+    }
+}
+fn relief_preset(id:u32,n:u64,seed:u32)->ReliefMap fails {std.Malformed} {
+    relief_require(id>=RELIEF_COBBLE && id<=RELIEF_GRAVEL && n>=64 && n<=2048,7203)?
+    let base=relief_bed(n,id,seed)
+    if id==RELIEF_GRASS {relief_grass(mut base,seed)}
+    if id==RELIEF_GRAVEL {relief_pebbles(mut base,seed)}
+    relief_build(move base,relief_dimensions(id))?
+}

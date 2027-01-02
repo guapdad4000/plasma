@@ -1,0 +1,172 @@
+namespace plasma
+// Three vectors per ink command. Geometry units are image heights from impact.
+// 0 tapered line   1 ellipse ring or disc   2 filled triangle.
+// Draw in painter order. This pen remains available on every exposure.
+fn mark34(mut p:Plate34,a:V,b:V,t:V) fails {std.Malformed} {
+    if p.used>=48 {fail std.Malformed {at:3410}}
+    if !finite34(a) || !finite34(b) || !finite34(t) || t.z<0.0 || t.z>5.0 {fail std.Malformed {at:3411}}
+    let n=40+p.used*3
+    p.data[n]=a;p.data[n+1]=b;p.data[n+2]=t
+    p.used+=1
+}
+fn pen34(mut p:Plate34,x:f32,y:f32,x1:f32,y1:f32,w:f32,tip:f32,tone:u64) fails {std.Malformed} {
+    if w<0.0 || tip<0.0 || sq(x1-x)+sq(y1-y)<0.000000001 {fail std.Malformed {at:3412}}
+    mark34(mut p,vec(x,y,0.0),vec(x1,y1,w),vec(tip,0.0,tone.to_f32()))?
+}
+fn oval34(mut p:Plate34,x:f32,y:f32,rx:f32,ry:f32,deg:f32,w:f32,tone:u64) fails {std.Malformed} {
+    if rx<=0.0 || ry<=0.0 || w<=0.0 {fail std.Malformed {at:3413}}
+    mark34(mut p,vec(x,y,1.0),vec(rx,ry,rad(deg)),vec(w,0.0,tone.to_f32()))?
+}
+fn cut34(mut p:Plate34,x:f32,y:f32,bx:f32,by:f32,cx:f32,cy:f32,tone:u64) fails {std.Malformed} {
+    if absf((bx-x)*(cy-y)-(by-y)*(cx-x))<0.00000001 {fail std.Malformed {at:3414}}
+    mark34(mut p,vec(x,y,2.0),vec(bx,by,0.0),vec(cx,cy,tone.to_f32()))?
+}
+// Distinct radial paths change their geometry as the wave overtakes the pen.
+// Keep the vector field deterministic when seeking or rendering temporal taps.
+fn nibs34(mut p:Plate34,c:Impact34,drawing:u64) {
+    let n=drawing.to_f32()
+    let axis0=rad(c.degrees+c.sweep*n/5.0)
+    let rng=Stream {state:hash32(c.seed ^ 0x298b37ae)}
+    let force:[f32;6]=[0.22,0.86,1.0,0.51,0.64,0.18]
+    let shell:[f32;6]=[0.043,0.157,0.325,0.26,0.457,0.602]
+    let center:[f32;6]=[0.024,0.078,0.161,0.037,0.18,0.102]
+    let density:[f32;6]=[0.33,1.28,0.71,0.64,0.70,0.34]
+    p.data[4]=vec(axis0,force[drawing],shell[drawing])
+    p.data[11]=vec(center[drawing],density[drawing]*c.density,0.0)
+    p.data[184]=vec(c.form.to_f32(),c.density,0.0)
+    for j in 0u64..14 {
+        let a=TAU*(j.to_f32()+rng.between(-0.32,0.32))/14.0
+        // Bend paths back towards the axis, leaving space across the knuckles.
+        let angle=axis0+a-(2.0*a).sin()*0.23+0.021*n
+        if c.form==FAN34 {angle=axis0+2.6*(a/TAU-0.46)+0.056*(a*3.0).sin()*n}
+        if c.form==LANCE34 {angle=axis0+0.195*(a-PI)+0.14*(a*2.0).sin()}
+        if c.form==ORBIT34 {angle=axis0+a+0.108*n}
+        let start=rng.between(0.04,0.23)+shell[drawing]*rng.between(0.08,0.57)
+        let stop=start+rng.between(0.19,0.82)*mixf(0.68,1.37,a.cos()*0.5+0.5)
+        let width=rng.between(0.009,0.055)*density[drawing]*c.density
+        let curve=rng.between(-0.087,0.087)+0.016*(n-2.5)
+        if c.form==ORBIT34 {curve+=0.147}
+        if c.form==LANCE34 {curve*=0.19}
+        p.data[12+2*j]=vec(angle.cos(),angle.sin(),start)
+        p.data[13+2*j]=vec(stop,width,curve)
+    }
+}
+fn validate34(track:[Impact34],total:u64) fails {std.Malformed} {
+    let prev=0u64
+    for c in track {
+        let issue=issue34(c,total,prev)
+        if issue!=0 {fail std.Malformed {at:issue}}
+        prev=c.tick+duration34(c)+c.tail
+        // Check each used drawing before beginning even a partial export.
+        for d in 0u64..6 {
+            if c.holds[d]>0 {
+                let p=Plate34 {}
+                pigment34(mut p,c.palette)
+                story34(mut p,c,d)?
+            }
+        }
+    }
+}
+fn plate34(track:[Impact34],f:u64,key:[V],aspect:f32)->Plate34 fails {std.Malformed} {
+    let p=Plate34 {}
+    for c in track {
+        if f<c.tick-c.lead {break}
+        let t=exposure34(c,f)
+        if !t.active {continue}
+        if t.weight==0.0 {return p}
+        let q=center34(c,key,aspect)
+        if q.z<=0.0 {return p}
+        let seed=u01(hash32(c.seed))*31.0
+        let gain=if c.reduced {0.4} else {1.0}
+        p.data[0]=vec(gain*t.weight,t.drawing.to_f32(),seed+t.drawing.to_f32())
+        p.data[1]=vec(q.x,q.y,c.size)
+        p.data[2]=anchor34(c,key)
+        p.data[3]=vec(c.radius,c.floor_y,c.mask.to_f32())
+        pigment34(mut p,c.palette)
+        if t.shoulder!=0.0 {p.data[11].z=t.shoulder;return p}
+        nibs34(mut p,c,t.drawing)
+        story34(mut p,c,t.drawing)?
+        // Arc Light. The last word packs the palette, optional window ink
+        // and reduced flash. Keep the 185-vector packet and all 48 marks.
+        let skyline=if p.data[184].z==1.0 {4.0f32} else {0.0f32}
+        let soft=if c.reduced {8.0f32} else {0.0f32}
+        p.data[184].z=c.palette.to_f32()+skyline+soft
+        p.data[11].z=2.0+p.used.to_f32()
+        if c.reduced {p.data[10]=scale(p.data[10],0.72)}
+        return p
+    }
+    p
+}
+
+// The seed chooses each chip once. No dependence on playback order.
+const FORCE34:u64=13
+fn forceInk34(mut p:Plate34,c:Impact34,d:u64) fails {std.Malformed} {
+    let t=d.to_f32()
+    let a=rad(c.degrees+c.sweep*t/5.0)
+    let x=a.cos();let y=a.sin()
+    let r:[f32;6]=[0.069,0.155,0.242,0.323,0.438,0.577]
+    let w:[f32;6]=[0.007,0.011,0.012,0.017,0.008,0.003]
+    let l:[f32;6]=[0.081,0.15,0.29,0.192,0.141,0.044]
+    let radius=r[d]
+    let weight=w[d]
+    // Loaded V, then a pinched shuttle with a dark leading edge.
+    if d<2 {
+        for i in 0u64..2 {
+            let h=if i==0 {-1.0f32} else {1.0f32}
+            let gap=h*(0.048+0.079*t)
+            let u=-x*radius*1.94-y*gap;let v=-y*radius*1.94+x*gap
+            cut34(mut p,u,v,x*radius,y*radius,-y*gap*0.51,x*gap*0.51,INK34)?
+            pen34(mut p,x*radius*0.71,y*radius*0.71,u,v,weight*0.61,0.0,LIGHT34)?
+            pen34(mut p,-y*gap*0.62,x*gap*0.62,u*1.24,v*1.24,weight*0.39,0.0,MID34)?
+        }
+        pen34(mut p,-x*radius*1.66,-y*radius*1.66,x*radius*1.45,y*radius*1.45,weight,0.0,PAPER34)?
+    }
+    // One transverse accent. Its tips outpace the core.
+    if d==2 {
+        for i in 0u64..2 {
+            let h=if i==0 {-1.0f32} else {1.0f32}
+            let reach=if i==0 {1.16f32} else {0.97f32}
+            let u=x*0.08-y*h*reach;let v=y*0.08+x*h*reach
+            cut34(mut p,x*0.082,y*0.082,u,v,-x*0.038,-y*0.038,INK34)?
+            pen34(mut p,x*0.008,y*0.008,u,v,0.024,0.0,PAPER34)?
+            pen34(mut p,x*0.115-y*h*0.19,y*0.115+x*h*0.19,u*0.69,v*0.69,0.005,0.0,LIGHT34)?
+        }
+        pen34(mut p,-x*0.47,-y*0.47,x*0.66,y*0.66,0.013,0.0,PAPER34)?
+    }
+    // The bow peels into four interrupted lobes. Cancel the inner rim
+    // before the last exposure.
+    let count=if d<3 {12u64} else {16u64}
+    for i in 0u64..count {
+        if d>=3 && i%4==3 {continue}
+        if d==5 && i%2==0 {continue}
+        let step=if d<3 {0.204f32} else {TAU/16.0}
+        let alpha=if d<3 {-1.224+step*i.to_f32()} else {step*i.to_f32()+t*0.181}
+        let beta=alpha+step
+        let r0=radius*(1.0+0.077*(4.0*alpha).cos()+0.152*(2.0*alpha+0.39).sin()+0.082*(alpha-t*0.47).cos())
+        let r1=radius*(1.0+0.077*(4.0*beta).cos()+0.152*(2.0*beta+0.39).sin()+0.082*(beta-t*0.47).cos())
+        let u=r0*(a+alpha).cos();let v=r0*(a+alpha).sin()
+        let j=r1*(a+beta).cos();let k=r1*(a+beta).sin()
+        let tip=if d>=3 && i%4==2 {0.0f32} else {weight*0.86}
+        pen34(mut p,u,v,j,k,weight,tip,if d==5 {MID34} else {INK34})?
+        if d<5 {
+            let edge=1.11+0.16*(alpha*2.7+t).sin()
+            pen34(mut p,u*edge,v*edge,j*1.04,k*1.04,weight*0.44,0.0,if d==2 {PAPER34} else {TINT34})?
+        }
+    }
+    // The light face stays on one side of each flying chip. Shards shed
+    // their white line on the return and leave the actor's center open.
+    let rng=Stream {state:hash32(c.seed ^ 0x79d00691)}
+    for i in 0u64..6 {
+        let side=if i%2==0 {-1.0f32} else {1.0f32}
+        let angle=a+side*(0.46+0.52*(i/2).to_f32()+rng.between(-0.17,0.17)+0.063*t)
+        let u=angle.cos();let v=angle.sin()
+        let inner=radius*rng.between(1.06,1.46)
+        let thick=weight*rng.between(1.87,4.26)*side
+        let outer=inner+l[d]*rng.between(0.44,1.49)
+        let bx=u*outer-v*thick*1.37;let by=v*outer+u*thick*1.37
+        let cx=u*outer+v*thick;let cy=v*outer-u*thick
+        cut34(mut p,u*inner,v*inner,bx,by,cx,cy,INK34)?
+        cut34(mut p,u*inner,v*inner,bx,by,u*outer-v*thick*0.72,v*outer+u*thick*0.72,if d==2 {LIGHT34} else {TINT34})?
+        if d>=3 && d<5 {pen34(mut p,bx,by,cx+u*0.155,cy+v*0.155,0.004,0.0,PAPER34)?}
+    }
+}

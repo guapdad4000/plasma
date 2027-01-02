@@ -1,0 +1,129 @@
+namespace plasma
+
+// Native glTF delivery. Use the existing Plasma Rig4 skin and animation
+// writers. Pose rotations are already local XYZW in the target glTF axes.
+fn aj_glb_time(mut g:GlbFile,e:AjEdit)->u64 {
+    let count=aj_ticks(e);let seconds=aj_seconds(e)
+    let start=g.bin.len()
+    for i in 0u64..count {
+        rain_put_f32(mut g.bin,seconds*(i.to_f32()/(count-1).to_f32()))
+    }
+    let view=glb_view(mut g,start,"")
+    glb_attr(mut g,view,count,"SCALAR",5126,0,",\"min\":[0],\"max\":[$seconds]")
+}
+fn aj_glb_q(mut b:std.bytes.Bytes,q:AjQ) {
+    glb_vec(mut b,q.v);rain_put_f32(mut b,q.w)
+}
+fn aj_glb_pose(mut g:GlbFile,c:AjClip,e:AjEdit,time:u64) {
+    let n=aj_ticks(e)
+    let poses:Vec<AjPose> = Vec.with_capacity(n)
+    let start=g.bin.len()
+    for i in 0u64..n {
+        let p=aj_sample(c,e,i)
+        glb_vec(mut g.bin,p.root)
+        poses.push(move p)
+    }
+    rig4_glb_track(mut g,start,time,0,"translation","VEC3",n)
+    for j in 0u64..51 {
+        let off=g.bin.len()
+        let previous=AjQ {}
+        for i in 0u64..n {
+            previous=aj_align(previous,poses[i].q[j])
+            aj_glb_q(mut g.bin,previous)
+        }
+        rig4_glb_track(mut g,off,time,j,"rotation","VEC4",n)
+    }
+}
+fn aj_glb_mesh(mut g:GlbFile,m:AjMesh,material:u64)->str fails {std.Malformed} {
+    let start=g.bin.len()
+    let bounds=box_empty()
+    for q in m.faces {
+        for tri in 0u64..2 {
+            let a=q.a;let b=if tri==0 {q.b} else {q.c}
+            let d=if tri==0 {q.c} else {q.d}
+            let nor=cross(sub(b,a),sub(d,a))
+            if length(nor)<0.000000001 {continue}
+            let rgb=vmax(V {},vmin(splat(1.0),q.rgb))
+            for p in [a,b,d] {
+                bounds=box_point(bounds,p)
+                glb_vec(mut g.bin,p);glb_vec(mut g.bin,unit(nor));glb_vec(mut g.bin,rgb)
+            }
+        }
+    }
+    let count=(g.bin.len()-start)/36
+    aj_require(count>0,7271)?
+    let view=glb_view(mut g,start,",\"target\":34962,\"byteStride\":36")
+    let minpos=glb_xyz(bounds.lo);let maxpos=glb_xyz(bounds.hi)
+    let p=glb_attr(mut g,view,count,"VEC3",5126,0,",\"min\":$minpos,\"max\":$maxpos")
+    let n=glb_attr(mut g,view,count,"VEC3",5126,12,"")
+    let col=glb_attr(mut g,view,count,"VEC3",5126,24,"")
+    "{\"primitives\":[{\"material\":$material,\"attributes\":{\"POSITION\":$p,\"NORMAL\":$n,\"COLOR_0\":$col}}]}"
+}
+fn aj_glb_objects(mut g:GlbFile,c:AjClip,e:AjEdit,time:u64)->(str,str) fails {std.Malformed} {
+    let roots="0,51"
+    let body=g.primitives.items
+    let meshes="{\"name\":\"Plasma Calibration\",\"primitives\":[$body]}"
+    if c.props.len()==0 {return (move roots,move meshes)}
+    let mat=glb_item(mut g.materials,"{\"name\":\"Stage\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.63}}")
+    let count=aj_ticks(e)
+    let total=0u64
+    for k in 0u64..c.props.len() {
+        let p=c.props[k]
+        let m=aj_geometry(p)?
+        total+=m.faces.len()
+        aj_require(total<=100000,7272)?
+        let mesh=k+1
+        let name=std.json.encode(p.name)
+        let node=glb_item(mut g.nodes,"{\"name\":$name,\"mesh\":$mesh}")
+        std.text.push(mut roots,",$node")
+        std.text.push(mut meshes,",")
+        std.text.push(mut meshes,aj_glb_mesh(mut g,m,mat)?)
+        let start=g.bin.len()
+        let objects:Vec<AjObject> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let o=aj_object(c,e,k,i)
+            glb_vec(mut g.bin,o.at);objects.push(o)
+        }
+        rig4_glb_track(mut g,start,time,node,"translation","VEC3",count)
+        let rotations=g.bin.len()
+        let prev=AjQ {}
+        for o in objects {prev=aj_align(prev,o.q);aj_glb_q(mut g.bin,prev)}
+        rig4_glb_track(mut g,rotations,time,node,"rotation","VEC4",count)
+        if p.sizes.len()>0 {
+            let scales=g.bin.len()
+            for o in objects {glb_vec(mut g.bin,o.size)}
+            rig4_glb_track(mut g,scales,time,node,"scale","VEC3",count)
+        }
+    }
+    (move roots,move meshes)
+}
+fn aj_glb(c:AjClip,e:AjEdit)->std.bytes.Bytes fails {std.Malformed} {
+    let g=GlbFile {bin:std.bytes.Bytes.with_capacity(1048576)}
+    let (mesh,rig)=aj_mannequin()
+    rig4_glb_group(mut g,mesh,rig,MAT_SATIN,true,splat(1.0),Look6 {})?
+    let skin=rig4_glb_skin(mut g,rig)?
+    let _=glb_item(mut g.nodes,"{\"name\":\"Plasma Calibration\",\"mesh\":0,\"skin\":0}")
+    let time=aj_glb_time(mut g,e)
+    aj_glb_pose(mut g,c,e,time)
+    let (roots,meshes)=aj_glb_objects(mut g,c,e,time)?
+    let events=std.bytes.Bytes.with_capacity(1024)
+    aj_emit_events(mut events,c,e)
+    let marks=events.to_str()?
+    let n=g.bin.len()
+    let nodes=g.nodes.items;let samplers=g.samplers.items;let channels=g.channels.items
+    let materials=g.materials.items;let ext=extensions_glb6(materials)
+    let accessors=g.accessors.items;let views=g.views.items
+    let json="{\"asset\":{\"version\":\"2.0\",\"generator\":\"Plasma / Blood\",\"copyright\":\"Portable joint schema: Ajian Motion contributors (MIT)\"},\"scene\":0,\"scenes\":[{\"nodes\":[$roots]}],"
+    std.text.push(mut json,ext)
+    std.text.push(mut json,"\"nodes\":[$nodes],\"skins\":[$skin],\"meshes\":[$meshes],")
+    std.text.push(mut json,"\"animations\":[{\"name\":\"Motion\",\"channels\":[$channels],\"samplers\":[$samplers],\"extras\":{\"events\":$marks}}],")
+    std.text.push(mut json,"\"materials\":[$materials],\"accessors\":[$accessors],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":$n}]}")
+    while json.len()%4!=0 {std.text.push(mut json," ")}
+    let size=28+json.len()+n
+    let out=std.bytes.Bytes.with_capacity(size)
+    for v in [0x46546c67u32,2u32,size.to_u32(),json.len().to_u32(),0x4e4f534au32] {out.push_u32_le(v)}
+    out.push_str(json)
+    out.push_u32_le(n.to_u32());out.push_u32_le(0x004e4942)
+    out.push_bytes(g.bin.view_of())
+    move out
+}

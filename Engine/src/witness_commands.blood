@@ -1,0 +1,117 @@
+namespace plasma
+
+fn wit_help() needs {std.sys.Stdio} fails {std.sys.IoError} {
+    std.sys.Stdio.write_out("  plasma witness catalog ROOT... | inspect ROOT | sample ROOT TICK | bake ROOT INPUT HEIGHT OUTPUT\n  plasma witness render ROOT TICK WIDTH HEIGHT ACTOR PNG [FACE_START_TICK [FACE_ROOT]]\n  plasma witness face ROOT TICK | rig-check ACTOR\n  plasma witness contact ROOT TICK X Y Z | sound ROOT TICK X Y Z MONO.pcm OUT.wav\n")?
+}
+fn wit_bake(path:[WitnessCam],input:str,h:u64,out:str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let d=std.sys.Fs.read_regular_bounded(input,134217728)?
+    rain_demand(d.len()>0 && d.len()%1380==0 && path.len()>0,6030)?
+    let b=std.bytes.Bytes.with_capacity(d.len())
+    for i in 0u64..d.len()/1380 {
+        let c=wit_at(path,path[0].t+i.to_f64()/60.0)?
+        let j=i*1380
+        for k in 0u64..345 {rain_demand(std.f32.from_bits(std.bytes.load_u32_le(d.view_of(),j+k*4)).is_finite(),6034)?}
+        b.push_bytes(d.view_of()[j..j+12])
+        for v in [c.eye,c.r,c.u,scale(c.back,-1.0)] {put_vector(mut b,v)}
+        rain_put_f32(mut b,h.to_f32()/(2.0*c.fy))
+        b.push_bytes(d.view_of()[j+64..j+1380])
+    }
+    rain_write(out,b.view_of())?
+}
+fn wit_command(args:[str]) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if args.len()<3 {wit_help()?;return}
+    let root=args[2];let op=args[1]
+    if op=="rig-check" {
+        let raw=std.sys.Fs.read_regular_bounded(root,268435456)?
+        pearl_audit(raw.view_of())?;return
+    }
+    if op=="catalog" {
+        for i in 2u64..args.len() {
+            let path=args[i]
+            std.sys.Stdio.write_out("$path " )?
+            wit_command(["witness","inspect",path.clone()])?
+        }
+        return
+    }
+    let t=wit_read(root)?
+    if op=="render" && args.len()==10 {
+        let other=wit_read(args[9])?
+        rain_demand(other.faces.len()>0,6102)?
+        t.faces=other.faces.clone();t.channels=other.channels
+    }
+    let np=t.poses.len();let nf=t.faces.len();let nv=t.times.len()
+    let room=if t.shared || np==0 || !std.sys.Fs.exists("$root/take/path.csv")? {"scan/room.obj"} else {"take/room.obj"}
+    let mesh=if std.sys.Fs.exists("$root/take/room.obj")? {"$root/take/room.obj"} else {"$root/$room"}
+    let have=std.sys.Fs.exists(mesh)?
+    let phone=std.sys.Fs.exists("$root/lux.bin")?
+    let depth=std.sys.Fs.exists("$root/take/room_depth.csv")? || std.sys.Fs.exists("$root/scan/room_depth.csv")?
+    let prop=std.sys.Fs.exists(wit_prop(root)?)?
+    if op=="inspect" {
+        let channels=t.channels;let drops=t.drops;let sim=t.sim;let warn=t.warn
+        std.sys.Stdio.write_out("poses=$np video_times=$nv face_keys=$nf channels=$channels drops=$drops simulated=$sim health_warning=$warn room=$have depth_index=$depth prop=$prop phone_meter=$phone\n")?
+        return
+    }
+    rain_demand(args.len()>=4,6031)?
+    if op=="face" {
+        rain_demand(nf>0,6103)?
+        let time=t.faces[0].t+whole(args[3],0,10000000)?.to_f64()/60.0
+        wit_print52(wit_channels(t.faces.view_of(),time))?
+        return
+    }
+    if op!="sample" && op!="contact" {rain_demand(!std.sys.Fs.exists(args[if op=="render" && args.len()>=9 {7u64} else {args.len()-1}])?,6032)?}
+    if op=="bake" && args.len()==6 {wit_bake(t.poses.view_of(),args[3],whole(args[4],1,16384)?,args[5])?;return}
+    let tick=whole(args[3],0,10000000)?
+    let sec=tick.to_f64()/60.0
+    let start=if np>0 {t.poses[0].t} else if nv>0 {t.times[0]} else if nf>0 {t.faces[0].t} else {0.0}
+    let c=if np>0 {wit_at(t.poses.view_of(),start+sec)?} else {WitnessCam {eye:V {y:1.53,z:0.82},tracked:false}}
+    let box=V {}
+    if phone {
+        c.lux=wit_phone(root,"lux",sec)?.x*10.0
+        if std.sys.Fs.exists("$root/box.bin")? {box=wit_phone(root,"box",sec)?}
+    }
+    let ft=if op=="render" && args.len()>=9 && nf>0 {t.faces[0].t+sec-whole(args[8],0,10000000)?.to_f64()/60.0} else {start+sec}
+    let rig=wit_channels(t.faces.view_of(),ft)
+    let f=wit_legacy(rig)
+    let frame=0u64
+    for i in 0u64..nv {if t.times[i]<=start+sec {frame=i} else {if i==0 || t.times[i]-start-sec<start+sec-t.times[frame] {frame=i};break}}
+    if nv>0 && op=="render" && std.sys.Fs.exists("$root/plates/$frame.rgb")? {
+        let dt=t.times[frame]-start-sec
+        rain_demand(dt>= -0.051 && dt<=0.051,6036)?
+    }
+    if np==0 && nv>0 {c=t.lenses[frame].clone()}
+    if !phone && std.sys.Fs.exists("$root/scan/lighting.csv")? {
+        let rows=read4("$root/scan/lighting.csv",16777216)?
+        let best=0.126
+        for line in std.text.lines(rows) {
+            if line=="" {continue}
+            let row=std.text.split(line,",")
+            if row[0]=="t_host" {continue}
+            rain_demand(row.len()==8,6035)?
+            let delta=wit_num(row[0])?-start-sec
+            let diff=if delta<0.0 {-delta} else {delta}
+            if diff<best && row[1]!="" && row[2]!="" {
+                best=diff;c.lux=within(row[1],0.0,1000000.0)?;c.kelvin=within(row[2],0.0,100000.0)?
+            }
+        }
+    }
+    if op=="sample" {
+        let x=c.eye.x;let y=c.eye.y;let z=c.eye.z;let fx=c.fx;let fy=c.fy;let cx=c.cx;let cy=c.cy
+        let a=f.x;let b=f.y;let j=f.z;let l=c.lux;let k=c.kelvin;let u=box.x;let v=box.y;let size=box.z;let tracked=c.tracked
+        std.sys.Stdio.write_out("tick=$tick tracked=$tracked eye=$x,$y,$z intrinsics=$fx,$fy,$cx,$cy light=$l kelvin=$k smile=$a blink=$b jaw=$j box=$u,$v,$size nearest_index=$frame\n")?
+    } else if op=="sound" && args.len()==9 {wit_audio(args[7],args[8],c,wit_xyz(args,4)?)?}
+    else if op=="contact" && args.len()==7 {wit_floor(mesh,tick,wit_xyz(args,4)?)?}
+    else if op=="render" && (args.len()>=8 && args.len()<=10) {
+        let w=whole(args[4],16,4096)?;let h=whole(args[5],16,4096)?
+        if !c.tracked && (c.fx<=1.0 || c.fy<=1.0) {c.fx=h.to_f32()*1.7;c.fy=c.fx;c.cx=w.to_f32()*0.5;c.cy=h.to_f32()*0.5}
+        if std.sys.Fs.exists("$root/sensor.csv")? {
+            let dims=read4("$root/sensor.csv",128)?
+            let pair=std.text.split(std.text.trim(dims),",")
+            rain_demand(pair.len()==2,6037)?
+            let sw=whole(pair[0],1,16384)?;let sh=whole(pair[1],1,16384)?
+            rain_demand(sw*h==sh*w,6038)?
+            let ratio=w.to_f32()/sw.to_f32()
+            c.fx*=ratio;c.fy*=ratio;c.cx*=ratio;c.cy*=ratio
+        }
+        wit_render(root,mesh,tick,if nv>0 {frame} else {tick},w,h,args[6],args[7],c,rig,start+sec)?
+    } else {fail std.Malformed {at:6033}}
+}

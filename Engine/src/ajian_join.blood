@@ -1,0 +1,125 @@
+namespace plasma
+
+// Join two complete 60 Hz takes. Match the pelvis at the centre of their
+// overlap, transform every object with the same rigid motion, and crossfade
+// the local rotations. Optional phase search is explicit because it can trim both ends at the join.
+@derive(Copy)
+struct AjSplice {blend:u64=12,turn:f32=0.0,lift:f32=0.0,match_step:bool=false}
+@derive(Copy)
+struct AjAnchor {match_step:bool=false,first:u64,skip:u64,last:u64,count:u64,yaw:f32,shift:V}
+fn aj_splice(flags:[str])->AjSplice fails {std.Malformed,std.Overflow} {
+    let s=AjSplice {}
+    let k=0u64
+    while k<flags.len() {
+        let f=flags[k];k+=1
+        if f=="--match-step" {s.match_step=true;continue}
+        aj_require(k<flags.len(),7310)?
+        if f=="--blend" {s.blend=whole(flags[k],1,240)?}
+        else if f=="--turn" {s.turn=within(flags[k],-180.0,180.0)?}
+        else if f=="--lift" {s.lift=within(flags[k],-24.0,24.0)?}
+        else {fail std.Malformed {at:7311}}
+        k+=1
+    }
+    s
+}
+fn aj_stride_error(a:AjPose,b:AjPose)->f32 {
+    let penalty=sq(a.root.y-b.root.y)
+    for j in [43u64,44u64,45u64,47u64,48u64,49u64,6u64,7u64,25u64,26u64] {
+        let d=aj_dot(a.q[j],b.q[j])
+        penalty+=(1.0-d*d)*if j<43 {0.26f32} else {1.0f32}
+    }
+    penalty
+}
+fn aj_heading(q:AjQ)->f32 {
+    let f=aj_rotate(q,V {z:1.0})
+    if f.x*f.x+f.z*f.z<0.0001 {return 0.0}
+    f.x.atan2(f.z)*(180.0/PI)
+}
+fn aj_anchor(a:AjClip,b:AjClip,s:AjSplice)->AjAnchor fails {std.Malformed} {
+    let ea=AjEdit {end:a.seconds};let eb=AjEdit {end:b.seconds}
+    let last=aj_ticks(ea)-1
+    aj_require(s.blend>0 && s.blend<=last && s.blend<aj_ticks(eb),7312)?
+    let link=if s.match_step {aj_match(a,b,s)?} else {aj_candidate(a,b,s,last,0)}
+    let count=link.count
+    let props=a.props.len()+b.props.len()
+    aj_require(count<=7201 && props<=64 && count*(210+10*props)<2300000 && a.events.len()+b.events.len()<=4096,7313)?
+    link
+}
+fn aj_candidate(a:AjClip,b:AjClip,s:AjSplice,last:u64,skip:u64)->AjAnchor {
+    let ea=AjEdit {end:a.seconds};let eb=AjEdit {end:b.seconds}
+    let first=last-s.blend
+    let count=first+aj_ticks(eb)-skip
+    let p=aj_sample(a,ea,first+s.blend/2)
+    let q=aj_sample(b,eb,skip+s.blend/2)
+    let yaw=aj_heading(p.q[0])-aj_heading(q.q[0])+s.turn
+    let shift=sub(p.root,turn(q.root,rad(yaw)))
+    shift.y=s.lift
+    AjAnchor {first,skip,last,count,yaw,shift,match_step:s.match_step}
+}
+fn aj_spliced_pose(a:AjClip,b:AjClip,link:AjAnchor,i:u64)->AjPose {
+    let ea=AjEdit {end:a.seconds}
+    if i<=link.first {return aj_sample(a,ea,i)}
+    let eb=AjEdit {end:b.seconds,yaw:link.yaw}
+    let p=aj_sample(b,eb,link.skip+i-link.first)
+    p.root=add(p.root,link.shift)
+    if i>=link.last {return move p}
+    let lead=aj_sample(a,ea,i)
+    let w=ease(link.first.to_f32(),link.last.to_f32(),i.to_f32())
+    p.root=mix(lead.root,p.root,w)
+    for j in 0u64..51 {p.q[j]=aj_slerp(lead.q[j],p.q[j],w)}
+    move p
+}
+fn aj_join_tracks(mut out:AjClip,c:AjClip,link:AjAnchor,tail:bool) fails {std.Malformed} {
+    let e=AjEdit {end:c.seconds,yaw:if tail {link.yaw} else {0.0f32}}
+    let start=if tail {link.first} else {0u64}
+    let trim=if tail {link.skip} else {0u64}
+    let end=if tail {link.count-1} else {link.last}
+    let prefix=if tail {"B"} else {"A"}
+    for k in 0u64..c.props.len() {
+        let prop=c.props[k]
+        let key=prop.name
+        let name="$prefix.$key"
+        aj_require(name.len()<=256,7314)?
+        let result=AjProp {wrist53:prop.wrist53,name:move name,shape:prop.shape.clone(),info:prop.info.clone()}
+        for i in 0u64..link.count {
+            let j=if i<start {0u64} else if i>end {end-start} else {i-start}
+            let obj=aj_object(c,e,k,j+trim)
+            if tail {obj.at=add(obj.at,link.shift)}
+            result.samples.push(obj)
+            result.sizes.push(if i<start || i>end {V {}} else {obj.size})
+        }
+        out.props.push(move result)
+    }
+    for mark in c.events {
+        let pos=mark.t/c.seconds*(aj_ticks(e)-1).to_f32()
+        if pos+0.0001<trim.to_f32() || pos>(trim+end-start).to_f32()+0.0001 {continue}
+        let t=lo(out.seconds,(start.to_f32()+hi(0.0,pos-trim.to_f32()))/60.0)
+        out.events.push(AjMark {name:mark.name.clone(),t})
+    }
+}
+fn aj_join(a:AjClip,b:AjClip,link:AjAnchor)->AjClip fails {std.Malformed} {
+    let result=AjClip {seconds:(link.count-1).to_f32()/60.0,poses:Vec.with_capacity(link.count)}
+    for i in 0u64..link.count {result.poses.push(aj_spliced_pose(a,b,link,i))}
+    let adjusted=link
+    if link.match_step {adjusted.shift=add(link.shift,aj_step_carry(mut result,a,b,link,0))}
+    aj_join_tracks(mut result,a,link,false)?
+    aj_join_tracks(mut result,b,adjusted,true)?
+    result.events.sort_unstable_by({x,y=>
+        if x.t<y.t {std.Ordering.Less} else if x.t>y.t {std.Ordering.Greater} else {std.Ordering.Equal}
+    })
+    move result
+}
+fn aj_join_cmd(root:str,a:AjClip,args:[str]) needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    let n=args.len()
+    aj_require(n>=5,7315)?
+    aj_new(args[4],".json")?
+    let b=aj_open(root,args[3])?
+    let spec=aj_splice(args[5..n])?
+    let link=aj_anchor(a,b,spec)?
+    let result=aj_join(a,b,link)?
+    let bytes=aj_export(result,AjEdit {end:result.seconds})?
+    aj_publish(args[4],bytes.view_of())?
+    let start=link.first;let stop=link.last;let trim=link.skip;let frames=link.count
+    let cut=aj_ticks(AjEdit {end:a.seconds})-1-link.last
+    std.sys.Stdio.write_out("{\"samples_60hz\":$frames,\"blend_start\":$start,\"blend_end\":$stop,\"trimmed_tail\":$cut,\"trimmed_head\":$trim}\n")?
+}

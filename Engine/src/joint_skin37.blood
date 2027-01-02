@@ -1,0 +1,82 @@
+namespace plasma
+
+// Adjacent rigid influences only. Keep the old packed path for authored scale,
+// shear, mirrored bases, disconnected branches, and all legacy documents.
+@derive(Copy)
+struct JointDual37 {r:AjQ=AjQ {},d:AjQ=AjQ {w:0.0},valid:bool=false}
+fn joint_dual37(j:Joint)->JointDual37 {
+    if !joint_rigid37(j.rotation) || !valid_v(j.pos) || !valid_v(j.origin) {return JointDual37 {}}
+    // The stable largest-diagonal extractor returns Y-up. Convert back to
+    // actor Z-up before combining the translation with the quaternion.
+    let q=try {rig4_quaternion(Basis {},j.rotation,[0.0f32,0.0,0.0,1.0])?}
+        catch {std.Malformed {..}=>{return JointDual37 {}}}
+    let r=AjQ {v:vec(q[0],-q[2],q[1]),w:q[3]}
+    let t=sub(j.pos,basis_mul(j.rotation,j.origin))
+    JointDual37 {r,d:aj_scale(aj_mul(AjQ {v:t,w:0.0},r),0.5),valid:true}
+}
+fn joint_palette37(pose:[Joint])->[JointDual37;128] {
+    let dq=[JointDual37 {};128]
+    for i in 0u64..pose.len() {dq[i]=joint_dual37(pose[i])}
+    dq
+}
+// 0 invalid, 1 single, 2 one contiguous chain, 3 a branch or gap.
+// Inputs need not be sorted by bone or weight. A mixed shoulder or web
+// can legitimately bridge two branches. Never remove such weights here.
+fn joint_weights37(b:Bind,bones:[Joint])->u64 {
+    let count=0u64
+    let total=0.0f32
+    for i in 0u64..4 {
+        let w=b.weights[i]
+        if !w.is_finite() || w<0.0 {return 0}
+        if w==0.0 {continue}
+        if count!=i || b.ids[i].to_u64()>=bones.len() {return 0}
+        for k in 0u64..i {if b.ids[i]==b.ids[k] {return 0}}
+        total+=w;count+=1
+    }
+    if absf(total-1.0)>0.0001 {return 0}
+    if count==1 {return 1}
+    let links=0u64
+    for i in 0u64..count {
+        let children=0u64
+        for k in 0u64..count {
+            if bones[b.ids[k].to_u64()].parent==b.ids[i].to_u32() {children+=1}
+        }
+        if children>1 {return 3}
+        links+=children
+    }
+    if links+1==count {2u64} else {3u64}
+}
+priv fn joint_sum37(a:AjQ,b:AjQ,f:f32)->AjQ {
+    AjQ {v:add(a.v,scale(b.v,f)),w:a.w+f*b.w}
+}
+// Sign-correct the dual half too. Unit normalization preserves distances
+// across the mixed section. Only the vector part of d * conjugate(r) is
+// needed, so a dual component parallel to r drops out of the translation.
+fn joint_blend37(mut dst:Vertex,src:Vertex,b:Bind,dq:[JointDual37])->bool {
+    let major=0u64
+    for k in 1u64..4 {if b.weights[k]>b.weights[major] {major=k}}
+    let refq=dq[b.ids[major].to_u64()].r
+    let r=AjQ {w:0.0};let d=AjQ {w:0.0}
+    for k in 0u64..4 {
+        let w=b.weights[k]
+        if w==0.0 {break}
+        let t=dq[b.ids[k].to_u64()]
+        if !t.valid {return false}
+        let f=if aj_dot(refq,t.r)<0.0 {-w} else {w}
+        r=joint_sum37(r,t.r,f);d=joint_sum37(d,t.d,f)
+    }
+    let n=aj_dot(r,r)
+    if n<0.000001 {return false}
+    let inv=1.0/n.sqrt()
+    r=aj_scale(r,inv)
+    let offset=aj_mul(aj_scale(d,2.0*inv),AjQ {v:neg(r.v),w:r.w})
+    dst.p=add(aj_rotate(r,src.p),offset.v)
+    dst.n=unit(aj_rotate(r,src.n))
+    true
+}
+fn joint_skin37(mut dst:Vertex,src:Vertex,b:Bind,bones:[Joint],dq:[JointDual37],columns:[PackedJoint7]) {
+    let mode=joint_weights37(b,bones)
+    if mode==0 {dst.p=src.p;dst.n=src.n;return}
+    if mode==2 && joint_blend37(mut dst,src,b,dq) {return}
+    skin_point8(mut dst,src,b,columns)
+}

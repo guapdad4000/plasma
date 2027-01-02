@@ -1,6 +1,10 @@
 # Plasma 1.0 — Compact Agent Spec
 
-Plasma 1.0 is a 4.8 MB native 3D engine written 100% in Blood (zero C++, zero GLSL, zero Python runtime). It combines a real-time 60+ fps software rasterizer, an offline linear HDR CPU path tracer, 19/59-joint character rigging, 120 Hz AVX2 XPBD cloth physics, and trained neural volumetric clouds in one binary.
+Read [AGENTS.md](AGENTS.md) and [JOINT-SHAPE.md](JOINT-SHAPE.md) before touching a rig, mesh, skin, garment or bind. Preserve the outside of a bend, allow overlap in the inner crease and keep automatic face avoidance off. Check both sides, including fingers, toes, grips, plants and the return to rest. Run `Engine/bin/plasma joints audit FILE.p4`. Inspect the posed mesh and its layers. Keep the original and use a new path for `joints support`.
+
+MCP clients can read `plasma://joint-shape`. `plasma_inspect` reports the skinning mode and weight counts for each actor. To upgrade a copy use `plasma_scene` with `action: "support"`, `scenePath` and a fresh `outputPath`. See [Sakuga](SAKUGA.md), [surfaces](Engine/Relief/README.md), [motion](Engine/Motion/README.md) and [Witness](Engine/Witness/README.md).
+
+Plasma 1.0 is a native 3D engine written 100% in Blood (zero C++, zero GLSL, zero Python runtime). It combines a real-time 60+ fps software rasterizer, an offline linear HDR CPU path tracer, 19/59-joint character rigging, 120 Hz AVX2 XPBD cloth physics, and trained neural volumetric clouds in one binary.
 
 ## 1. Setup (CLI or MCP)
 
@@ -29,9 +33,9 @@ Set `PLASMA_BIN` if your binary is not at `Engine/bin/plasma`, or pass `--plasma
 |---|---|---|
 | `plasma_catalog` | `plasma catalog` + `Examples/` | Discover all 23 presets, valid flags, export formats, and example `.p4` scenes. |
 | `plasma_render` | `still`, `snapshot`, `trace`, `cinema` | Render a preset or `.p4` scene (file path OR inline `sceneSource`) to PNG. Returns the PNG inline as an MCP image block (plus JSON: size, ms, pixel `diff`). |
-| `plasma_inspect` | `audit` (+ optional `bench5`) | Get exact JSON geometry/visibility diagnostics (actors, triangles, vertices, joints, 16-sample visibility) and optional steady-state FPS. |
+| `plasma_inspect` | `audit`, `joints audit` (+ optional `bench5`) | Get exact JSON geometry/visibility diagnostics (actors, triangles, vertices, joints, 16-sample visibility) and optional steady-state FPS. |
 | `plasma_export` | `bake`, `skin`, `skin60`, `bones`, `mesh`, `rig`, `points` | Export `.obj`, rigged animated `.glb`, `.rig4` skeleton, or `.ply` point cloud. |
-| `plasma_scene` | `new`, `cast`, `fit`, `validate` | Scaffold a `.p4` scene, populate up to 96 actors (`full`/`stage`/`crowd`), fit an `.obj` mesh, or validate a `.plasma` batch. |
+| `plasma_scene` | `new`, `cast`, `fit`, `support`, `validate` | Scaffold a `.p4` scene, populate up to 96 actors (`full`/`stage`/`crowd`), fit an `.obj` mesh, or validate a `.plasma` batch. |
 
 ## 3. Core CLI Commands
 

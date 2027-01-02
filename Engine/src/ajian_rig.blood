@@ -1,0 +1,66 @@
+namespace plasma
+
+// Ajian Motion 6.5, portable rig.json, MIT. See Motion/Ajian/NOTICE.md.
+// Compact pose columns, *not* sparse node numbers. Each bind basis is identity.
+// Metres in the source coordinate space (+Y up, +Z forward).
+const AJ_NAMES:str="hips spine chest neck head leftShoulder leftUpperArm leftLowerArm leftHand leftIndexProximal leftIndexIntermediate leftIndexDistal leftMiddleProximal leftMiddleIntermediate leftMiddleDistal leftRingProximal leftRingIntermediate leftRingDistal leftLittleProximal leftLittleIntermediate leftLittleDistal leftThumbMetacarpal leftThumbProximal leftThumbDistal rightShoulder rightUpperArm rightLowerArm rightHand rightIndexProximal rightIndexIntermediate rightIndexDistal rightMiddleProximal rightMiddleIntermediate rightMiddleDistal rightRingProximal rightRingIntermediate rightRingDistal rightLittleProximal rightLittleIntermediate rightLittleDistal rightThumbMetacarpal rightThumbProximal rightThumbDistal leftUpperLeg leftLowerLeg leftFoot leftToes rightUpperLeg rightLowerLeg rightFoot rightToes"
+const AJ_CATALOG:str="004f743d17b86df5c5cd59a3471644ceb99291b520be62d7c11e554ce086f72f"
+fn aj_parent(i:u64)->u64 {
+    let parents=[0u8,0u8,1u8,2u8,3u8,2u8,5u8,6u8,7u8,8u8,9u8,10u8,8u8,12u8,13u8,8u8,15u8,16u8,8u8,18u8,19u8,8u8,21u8,22u8,2u8,24u8,25u8,26u8,27u8,28u8,29u8,27u8,31u8,32u8,27u8,34u8,35u8,27u8,37u8,38u8,27u8,40u8,41u8,0u8,43u8,44u8,45u8,0u8,47u8,48u8,49u8]
+    parents[i].to_u64()
+}
+fn aj_rest()->[V;51] {
+    [
+        vec(0.0,0.91,0.0), // hips
+        vec(0.0,1.065,0.008), // spine
+        vec(0.0,1.195,0.017), // chest
+        vec(0.0,1.343,0.017), // neck
+        vec(0.0,1.448,0.017), // head
+        vec(-0.024,1.31,0.017), // leftShoulder
+        vec(-0.116,1.281,0.017), // leftUpperArm
+        vec(-0.224,1.074,0.017), // leftLowerArm
+        vec(-0.354,0.919,0.019), // leftHand
+        vec(-0.398,0.868,0.048), // leftIndexProximal
+        vec(-0.423,0.836,0.05), // leftIndexIntermediate
+        vec(-0.438,0.818,0.052), // leftIndexDistal
+        vec(-0.398,0.868,0.031), // leftMiddleProximal
+        vec(-0.423,0.836,0.033), // leftMiddleIntermediate
+        vec(-0.438,0.818,0.035), // leftMiddleDistal
+        vec(-0.398,0.868,0.014), // leftRingProximal
+        vec(-0.423,0.836,0.016), // leftRingIntermediate
+        vec(-0.438,0.818,0.018), // leftRingDistal
+        vec(-0.398,0.868,-0.003), // leftLittleProximal
+        vec(-0.423,0.836,-0.001), // leftLittleIntermediate
+        vec(-0.438,0.818,0.001), // leftLittleDistal
+        vec(-0.356,0.887,0.049), // leftThumbMetacarpal
+        vec(-0.373,0.861,0.068), // leftThumbProximal
+        vec(-0.385,0.843,0.079), // leftThumbDistal
+        vec(0.024,1.31,0.017), // rightShoulder
+        vec(0.116,1.281,0.017), // rightUpperArm
+        vec(0.224,1.074,0.017), // rightLowerArm
+        vec(0.354,0.919,0.019), // rightHand
+        vec(0.398,0.868,0.048), // rightIndexProximal
+        vec(0.423,0.836,0.05), // rightIndexIntermediate
+        vec(0.438,0.818,0.052), // rightIndexDistal
+        vec(0.398,0.868,0.031), // rightMiddleProximal
+        vec(0.423,0.836,0.033), // rightMiddleIntermediate
+        vec(0.438,0.818,0.035), // rightMiddleDistal
+        vec(0.398,0.868,0.014), // rightRingProximal
+        vec(0.423,0.836,0.016), // rightRingIntermediate
+        vec(0.438,0.818,0.018), // rightRingDistal
+        vec(0.398,0.868,-0.003), // rightLittleProximal
+        vec(0.423,0.836,-0.001), // rightLittleIntermediate
+        vec(0.438,0.818,0.001), // rightLittleDistal
+        vec(0.356,0.887,0.049), // rightThumbMetacarpal
+        vec(0.373,0.861,0.068), // rightThumbProximal
+        vec(0.385,0.843,0.079), // rightThumbDistal
+        vec(-0.078,0.91,0.01), // leftUpperLeg
+        vec(-0.085,0.495,0.038), // leftLowerLeg
+        vec(-0.09,0.075,0.0), // leftFoot
+        vec(-0.096,0.025,0.104), // leftToes
+        vec(0.078,0.91,0.01), // rightUpperLeg
+        vec(0.085,0.495,0.038), // rightLowerLeg
+        vec(0.09,0.075,0.0), // rightFoot
+        vec(0.096,0.025,0.104) // rightToes
+    ]
+}

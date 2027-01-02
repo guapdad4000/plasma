@@ -10,6 +10,38 @@
 
 ---
 
+## Rigs, motion and surfaces
+
+![Four bend angles through Plasma's linear and dual quaternion skinning paths](docs/media/joint-shape.png)
+
+[Joint shape](JOINT-SHAPE.md) is the starting point for new rigs and meshes. The editor and CLI preserve rigid chains through bends and twists. Existing projects keep their original skinning. Audit an older scene and write an upgraded copy to a fresh path.
+
+```sh
+./scripts/build
+P=./Engine/bin/plasma
+OUT=$(mktemp -d)
+"$P" joints proof "$OUT/sections.png"
+"$P" joints audit Examples/Mannequin.p4
+"$P" joints support Examples/Mannequin.p4 "$OUT/bend.p4"
+"$P" sakuga plan Examples/Force.p34
+"$P" motion inspect flight/RailDash
+"$P" witness inspect Engine/Witness/Face52.witness
+"$P" texture gallery "$OUT/surfaces.png" --size 1280 720 --quality macro --spp 4 --zoom 1.6
+```
+
+| Workflow | In the engine |
+| --- | --- |
+| [Sakuga](SAKUGA.md) | Author contact, camera recoil and held drawings on a 60 Hz clock. Seek a tick or render an animated proof. The example contains flashes. |
+| [Motion](Engine/Motion/README.md) | Inspect or retime 223 bundled tracks. Review contacts and props, layer a gesture, export JSON, BVH or GLB. |
+| [Witness](Engine/Witness/README.md) | Check a take, align face and camera timing and test [52 facial channels](Engine/Witness/FACE52.md) using synthetic data. |
+| [Relief](Engine/Relief/README.md) | Render cobble, grass, tile, concrete or gravel in Cinema and Rainline. Export the height and material maps. |
+| [NeuralClouds](NeuralClouds/README.md) | Build the standalone CPU renderer with eight seeded CloudLab families. |
+| [MCP](mcp/README.md) | Read the rig guide, inspect weights and upgrade a fresh scene copy. |
+
+![Native cobble, grass, tile, concrete and gravel gallery](docs/media/relief-gallery.png)
+
+See [BUILD.md](BUILD.md) for the Linux toolchain and verification. `scripts/check-upgrades` exercises the public fixtures without an actor download. The fitted Guap and Guapagachi assets, phone captures, private scene references and film projects stay in Studio.
+
 ## Service Hours · Garage R29
 
 **A six-second found-footage benchmark from 80M.** Follow the same walk through an underground garage as fluorescent housings, stained concrete, uneven reflections and a small handheld camera replace the first blocking pass.

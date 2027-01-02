@@ -1,6 +1,25 @@
 # Plasma 1.0 agent guide
 
-Work from this package root. All engine code and tests live in Engine/src and compile with Blood 0.0.20. The Linux executable is Engine/bin/plasma. Keep the earlier release separate. This is a local build.
+Work from this package root. Core engine code and tests live in Engine/src and compile with Blood 0.0.20. The Linux executable is Engine/bin/plasma. Keep the earlier release separate. This is a local build.
+
+## Before changing any rig or mesh
+
+Read [JOINT-SHAPE.md](JOINT-SHAPE.md) when importing, painting, retargeting, simplifying, skinning or replacing a mesh. Reuse the measured bind for returning characters. Measure any replacement topology. Preserve the source and pinned scenes.
+
+- Keep the outside silhouette through a bend. Allow overlap inside the crease. Never shrink a limb, displace faces away from one another or add automatic intersection prevention to a bind. Address visible clipping locally after checking the weights, axes and edge loops.
+- Check both sides, skin and clothing separately. Test shoulders, forearm twist, elbows, knees, wrists, fingers, ankles and toes through rest, 45°, 90°, 130° and rest again where anatomically appropriate. Watch the motion between poses. Check seams, grips, plants and releases. Verify the actual mesh under any impact frame.
+- With the current native binary, run `Engine/bin/plasma joints check` and `Engine/bin/plasma joints audit FILE.p4`. Investigate invalid and stray weights. A branch can be legitimate. `joints proof NEW.png` draws a synthetic comparison. Inspect the actor in addition to that diagnostic.
+- For older `.p4` files run `joints support INPUT.p4 NEW.p4` on a fresh path. Keep the original. Never stack a second sleeve, trouser or helper correction on an already supported character. Check exported rigs in the receiving player.
+
+## Build and verify changes
+
+From the repository root use `scripts/build`, then `scripts/check`. Run `node mcp/test-rigs.mjs` after changes affecting agents. Use `scripts/check-upgrades` for a quick integration pass. Report any unavailable private fixtures separately. Never publish actor bundles, captures, pinned film projects or scratch renders.
+
+- [Sakuga](SAKUGA.md) covers the 60 Hz clock, contact, whole-plate holds, seek and recovery. Leave quiet shots unaccented.
+- [Surfaces](Engine/Relief/README.md) covers cobble, grass, tile, concrete and gravel in Cinema and Rainline.
+- [Body motion](Engine/Motion/README.md) covers clip sampling and contact review. Use the bundled motion data without modifying the originals.
+- [Witness](Engine/Witness/README.md) and [face channels](Engine/Witness/FACE52.md) include synthetic fixtures for tests. Keep captures local.
+- [Scene format](Engine/SCENE.md) covers the six `.p4` revisions. [NeuralClouds](NeuralClouds/README.md) builds separately.
 
 ## 1.0 Live 60 fps Flight
 
@@ -62,7 +81,7 @@ cmp replay.jsonl Proof/Comparison.jsonl
 
 With a local X11 display, run ./Engine/bin/plasma live5 Examples/Pinstripe.p4 1200 for a separate paced window. Record work_over_16ms67, slots_skipped and repeated_slots alongside the frame rate. Avoid timing the renderer during other intensive work. The display server acknowledges each frame. Physical scanout needs separate measurement.
 
-Keep the original 32 editable 25 Hz keys, 384-tick cycle and 1.28 s seam. Test all five project revisions. Guard the matching 25 Hz export and the 60 Hz closing GLB key. For native playback use edit Examples/Pinstripe.p4 --play. Studio.p4 is the HDR fixture. See RESULTS.md for sample counts, benchmark limitations and evidence.
+Keep the original 32 editable 25 Hz keys, 384-tick cycle and 1.28 s seam. Test all six project revisions. Guard the matching 25 Hz export and the 60 Hz closing GLB key. For native playback use edit Examples/Pinstripe.p4 --play. Studio.p4 is the HDR fixture. See RESULTS.md for sample counts, benchmark limitations and evidence.
 
 The local X11 protocol and event loop are in native_*.blood. The editor uses document, events4, actions4, edits4, interface4, picker4, paint4 and view4. Rig fitting, FK, IK and glTF export are in rig4*.blood and builder4. The reference rasterizer is raster4. The parallel renderer is raster5, with raster_post for edges and native_present5 for display updates. Camera, studio lighting and frame scheduling are in camera5, light5 and timing5. The square studio renderer is still4. Command routing and exports are in main and studio4. The earlier offline paths use commands, engine, recipe, stage, sequence and render. Keep .blood caches, GUI automation, comparison tools and any personal assets outside the package.
 

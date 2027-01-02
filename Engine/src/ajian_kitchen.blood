@@ -1,0 +1,67 @@
+namespace plasma
+
+// Portable wrist53 has seven 240 Hz slice paths. Expand them once into the
+// same object tracks used for scenery, review, GLB and edited JSON. Only the
+// portable pose keys drive the fingers. No model-specific hand file is read.
+fn aj_vegetable(name:str,width:f32,radius:f32)->AjProp {
+    let h=width*0.5
+    let r=radius-0.001
+    let part="{\"c\":[0,0,0],\"size\":[$width,0,0],\"rot\":[0,1,0,-1,0,0,0,0,1],\"rgb\":[0.43,0.71,0.22],\"facets\":20,"
+    std.text.push(mut part,"\"profile\":[[-$h,0],[-$h,$r],[-$h,$radius],[$h,$radius],[$h,$r],[$h,0]]}")
+    AjProp {name:name.clone(),shape:"assembly",info:"\"shape\":\"assembly\",\"parameter\":1,\"parts\":[$part],"}
+}
+fn aj_counter()->AjProp {
+    let info="\"shape\":\"assembly\",\"parameter\":1,\"parts\":["
+    std.text.push(mut info,"{\"c\":[0.022,0.8165,0.3935],\"size\":[0.918,0.033,0.445],\"rgb\":[0.33,0.43,0.47]},")
+    for x in ["-0.39","0.434"] {
+        for z in ["0.21","0.57"] {
+            std.text.push(mut info,"{\"c\":[$x,0.4,$z],\"size\":[0.034,0.8,0.034],\"rgb\":[0.24,0.32,0.35]},")
+        }
+    }
+    std.text.push(mut info,"{\"c\":[-0.018,0.8465,0.388],\"size\":[0.463,0.027,0.308],\"rgb\":[0.84,0.62,0.35]},")
+    std.text.push(mut info,"{\"c\":[0.2796,0.8415,0.368],\"size\":[0.068,0.017,0.116],\"rgb\":[0.46,0.29,0.15]},")
+    std.text.push(mut info,"{\"c\":[0.258,0.86,0.368],\"size\":[0.0248,0.02,0.115],\"rgb\":[0.52,0.34,0.19]},")
+    std.text.push(mut info,"{\"c\":[0.3004,0.86,0.368],\"size\":[0.0264,0.02,0.115],\"rgb\":[0.52,0.34,0.19]}],")
+    let p=AjProp {name:"counter",shape:"assembly",info:move info}
+    p.samples.push(AjObject {})
+    move p
+}
+fn aj_kitchen(mut c:AjClip,x:std.json.DocNode) fails {std.Malformed} {
+    let .Some(setup)=x.get("setup") else {fail std.Malformed {at:7280}}
+    let .Some(name)=setup.get("name") else {fail std.Malformed {at:7281}}
+    aj_require((name.as_str() ?? "")=="wrist53" && c.poses.len()==705 && absf(c.seconds-704.0/120.0)<0.00001 &&
+        c.props.len()==1 && c.props[0].shape=="knife" && c.props[0].samples.len()==705 && c.events.len()==0,7282)?
+    let .Some(cuts)=setup.get("cuts") else {fail std.Malformed {at:7283}}
+    let .Some(sizes)=setup.get("sizes") else {fail std.Malformed {at:7284}}
+    let .Some(cyl)=setup.get("cyl") else {fail std.Malformed {at:7285}}
+    let .Some(pieces)=x.get("pieces") else {fail std.Malformed {at:7286}}
+    let times=[0.0f32;7];let widths=[0.0f32;7];let axis=[0.0f32;5]
+    aj_row(cuts,mut times)?;aj_row(sizes,mut widths)?;aj_row(cyl,mut axis)?
+    aj_require(pieces.is_array() && pieces.len()==1409*21 && axis[4]>0.001 && axis[4]<0.20,7287)?
+    c.props[0].wrist53=true
+    c.props.push(aj_counter())
+    let end=axis[1]
+    for k in 0u64..7 {
+        let t=times[k];let n=k+1
+        aj_require(t>=0.0 && t<=c.seconds && (k==0 || times[k-1]<t) && widths[k]>0.1 && widths[k]<200.0,7288)?
+        c.events.push(AjMark {name:"cut-$n",t})
+        let width=widths[k]*0.001
+        end-=width
+        c.props.push(aj_vegetable("slice-$n",width,axis[4]))
+    }
+    let it=pieces.elems()
+    for _ in 0u64..1409 {
+        for k in 0u64..7 {
+            let .Some(a)=it.next(pieces) else {fail std.Malformed {at:7289}}
+            let .Some(b)=it.next(pieces) else {fail std.Malformed {at:7289}}
+            let .Some(angle)=it.next(pieces) else {fail std.Malformed {at:7289}}
+            let at=vec(aj_float(a)?,aj_float(b)?,axis[3])
+            let q=aj_axis(V {z:1.0},aj_float(angle)?*(180.0/PI))
+            c.props[k+2].samples.push(AjObject {at,q})
+        }
+    }
+    aj_require(end>axis[0] && end-axis[0]<1.0,7290)?
+    let item=aj_vegetable("vegetable",end-axis[0],axis[4])
+    item.samples.push(AjObject {at:vec((end+axis[0])*0.5,axis[2],axis[3])})
+    c.props.push(move item)
+}

@@ -1,0 +1,45 @@
+namespace plasma
+
+// The measured 101-patch GG11 skin. Return (first slot, rings), with zero
+// rings meaning a single rigid part. Both cuffs follow their sleeve ends
+// and the small thumb detail follows its own phalanx.
+fn courier_slots37(id:u64)->(u64,u64) {
+    if id<54 {return (0,0)}
+    if id==69 {return (6,46)}
+    if id==70 {return (51,0)}
+    if id==71 {return (52,46)}
+    if id==72 {return (97,0)}
+    if id==73 {return (2,0)}
+    if id==74 {return (180,19)}
+    if id>=75 && id<=78 {return (199+(id-75)*16,16)}
+    if id==79 {return (257,0)}
+    if id==80 {return (3,0)}
+    if id>=81 && id<=85 {return (263+(id-81)*13,13)}
+    if id==87 {return (98,41)}
+    if id==94 {return (139,41)}
+    if id>94 {return (5,0)}
+    if id>87 {return (4,0)}
+    (1,0)
+}
+fn courier_origin37()->V {vec(1.48,-0.03,0.515)}
+// Validate the whole track once with courier_frames37 at load time. Pass
+// one 328-slot frame without the header. Start from frame 110 on EVERY
+// tick. Pass courier_origin37() for stage vertices, or zero in actor
+// space. A baked frame already includes bend support.
+fn courier_play37(frame:[u8],id:u64,cols:u64,pivot:V,mut points:[V]) fails {std.Malformed} {
+    if frame.len()!=328*48 || id>=101 || cols==0 || points.len()==0 || points.len()%cols!=0 {
+        fail std.Malformed {at:3706}
+    }
+    let (slot,rings)=courier_slots37(id)
+    if rings>0 && (points.len()/cols!=rings || cols!=if rings>=41 {31u64} else {13u64}) {
+        fail std.Malformed {at:3707}
+    }
+    let width=if rings>0 {cols} else {points.len()}
+    for k in 0u64..points.len()/width {
+        let b=courier_affine37(frame,(slot+k)*48)
+        let p=add(pivot,b.offset)
+        for i in k*width..(k+1)*width {
+            points[i]=add(p,basis_mul(b.r,sub(points[i],pivot)))
+        }
+    }
+}

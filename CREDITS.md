@@ -31,7 +31,7 @@ The pinned Blood 0.0.20 standard library and toolchain include derived tables/al
 
 ### Plasma Engine (`0.3` → `1.0`)
 - **Scope:** Core 3D geometry, BVH acceleration, procedural character tailoring & 59-joint skeletal rigging, native X11 editor (`.p4` revisions 1–5), Studio HDR / Cinema depth-of-field raytracer, EGL/GL light-space depth pass, and the 100% pure-Blood real-time 60 fps Flight 1.0 viewport (`Engine/src/`).
-- **Status:** Original pure-Blood engine work (211 `.blood` files, 57,814 LOC in `Engine/src/`, `210/210` core tests passing, `0` lint findings; `232` `.blood` files / `71,932` total LOC including `NeuralClouds/` and `ThreadFit/`). Intended for open-source release under MIT/Apache-2.0 once proprietary brand & private Flight assets are separated (see [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)).
+The core implementation is in `Engine/src/`. Run `scripts/check` for release and guarded tests. The standalone packages have separate tests.
 
 ### Prisma C++ Reference & `Flight` Scene Architecture
 - **Upstream Reference:** `Mdx2025/prisma-render` (header snapshot at commit `f07344515cd99cd001a8ac2b4f629a60ac960b66`, kept locally in `Dependencies/prisma-render/include/` for controlled benchmarking & asset reimport only) and the original procedural C++ `Flight` scene source in `reference/Prisma/Source/`.
@@ -48,10 +48,13 @@ The pinned Blood 0.0.20 standard library and toolchain include derived tables/al
   - Macklin, Müller, & Chentanez (2016), *"XPBD: Position-Based Simulation of Compliant Constrained Dynamics"*, ACM SIGGRAPH Motion in Games (MIG 2016).
 
 ### NeuralClouds Volumetric Cloud Engine (`NeuralClouds/` → `Engine/src/intro_neural_clouds.blood`)
-- **Origin:** Built from scratch in 100% pure Blood (`NeuralClouds/`, 8 `.blood` files, 4,228 LOC, standalone CLI `plasma-clouds` + integrated `Engine/src/intro_neural_clouds.blood`, checkpoint `Assets/NeuralClouds.pnc`).
+- **Origin:** Built from scratch in 100% pure Blood (`NeuralClouds/`, 9 `.blood` files, standalone CLI `plasma-clouds` + integrated `Engine/src/intro_neural_clouds.blood`, checkpoint `NeuralClouds/neural_clouds_v6.pnc`).
 - **Neural Architecture:**
   - `HashDensityNet` (16,794 parameters): Seamlessly periodic 4-level 3D multi-resolution spatial hash-grid (`res = [4, 8, 16, 32]`, `T = 2048`, `F = 2`) + periodic Fourier encoding + `14 -> 24 -> 2` SiLU MLP trained with analytical backpropagation & Adam directly in Blood.
-  - `ScatterNet` (1,012 parameters, 4 KB L1-hot): `12 -> 24 -> 24 -> 4` Residual SiLU MLP with smooth Softplus HDR output, evaluated 8 rays at a time via `std.simd.f32x8.fma`, distilled from an 8-order + 16-path stratified Monte Carlo multi-scattering radiosity teacher.
+  - `ScatterNet` (612 parameters, 2.4 KB L1-hot): `16 -> 16 -> 16 -> 4` Residual LeakyReLU MLP with smooth Softplus HDR output, evaluated 8 rays at a time via `std.simd.f32x8.fma`, distilled from an unbiased 36-bounce 3D Woodcock Delta-Tracking + NEE volumetric path tracer in pure Blood.
+- **CloudLab 8-Family Volumetric Upgrade (`NeuralClouds/cloudlab_cpu.blood`):**
+  - **Upstream Reference:** **Cloud Lab** (<https://github.com/lovisdotio/cloud-lab>) — **MIT License**, Copyright (c) 2026 **Lovis Odin**.
+  - **What was ported into pure Blood:** 8 seeded meteorological cloud families (`cumulus`, `cumulonimbus`, `cirrus`, `lenticular`, `mammatus`, `stratocumulus`, `supercell`, `sea`) generated as smooth-union ellipsoid SDF scaffolds (`112×80×112`), parallel `96³` seamless Value+Worley 3D noise synthesis, 4-channel 3D volumetric visibility & neighbor-irradiance mip cache, deterministic closed-form 4D airflow advection, 4-lobe Henyey-Greenstein silver lining (`g=0.89`), 8 spectral lighting rigs, 3D clear-air god-rays, and edge-preserving bilateral denoise — fused directly with Plasma's 8-wide AVX2 `ScatterNet`.
 - **Academic & Industry Foundations:**
   - Müller, Evans, Schied, & Keller (2022), *"Instant Neural Graphics Primitives with a Multiresolution Hash Encoding"* (Instant-NGP), ACM Transactions on Graphics (SIGGRAPH 2022).
   - Wrenninge (2013), *"Oz: The Great and Volumetric"*, SIGGRAPH 2013 Course: Production Volume Rendering (multi-octave multiple scattering approximation).
@@ -117,3 +120,10 @@ The environment uses surface information derived from [Poly Haven CC0 materials]
 - Rob Tuytel — [Damaged Concrete Floor](https://polyhaven.com/a/damaged_concrete_floor), [Dirty Concrete](https://polyhaven.com/a/dirty_concrete) and [Concrete](https://polyhaven.com/a/concrete)
 
 The wayfinding graphics use rasterized lettering from Liberation Sans and OSP-DIN. The example includes no font software.
+
+## Motion, materials and capture
+
+- The 223 standalone [Ajian Motion](Engine/Motion/README.md) tracks, portable skeleton and catalog come from the pinned Ajian Motion 6.5 snapshot. See the [MIT license](Engine/Motion/Ajian/LICENSE), [motion license](Engine/Motion/Ajian/MOTIONS-LICENSE.txt) and [license map](Engine/Motion/Ajian/NOTICE.md). No upstream character bundle is included.
+- [Relief](Engine/Relief/README.md) credits Guillermo Siles for the surface rendering reference. The five procedural materials and shader implementation are in Blood.
+- [Witness](Engine/Witness/README.md) reads the public Witness folder format. Both included test takes are simulated.
+- The [Cloud Lab license](NeuralClouds/CloudLab-LICENSE) accompanies the standalone CloudLab implementation.

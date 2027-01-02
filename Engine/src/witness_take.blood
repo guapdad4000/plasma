@@ -1,0 +1,125 @@
+namespace plasma
+
+// All tracking and contact calculations stay in ARKit metres, +Y up, -Z forward.
+struct WitnessCam {
+    t:f64=0.0,eye:V=V {},r:V=V {x:1.0},u:V=V {y:1.0},back:V=V {z:1.0},
+    fx:f32=1.0,fy:f32=1.0,cx:f32=0.0,cy:f32=0.0,
+    lux:f32=1000.0,kelvin:f32=5600.0,tracked:bool=true
+}
+struct WitnessTake {
+    channels:u64=0,poses:Vec<WitnessCam> = [],faces:Vec<WitnessFace> = [],times:Vec<f64> = [],lenses:Vec<WitnessCam> = [],
+    drops:u64=0,sim:bool=false,shared:bool=false,warn:bool=false
+}
+fn wit_num(s:str)->f64 fails {std.Malformed} {
+    let v=std.num.parse_f64_bytes(std.bytes.of_str(s))?
+    rain_demand(v.is_finite() && v>=0.0 && v<1.0e10,6001)?
+    v
+}
+fn wit_col(head:[str],label:str)->u64 fails {std.Malformed} {
+    for i in 0u64..head.len() {if head[i]==label {return i}}
+    fail std.Malformed {at:6002}
+}
+fn wit_xyz(a:[str],i:u64)->V fails {std.Malformed} {
+    vec(within(a[i],-100000.0,100000.0)?,within(a[i+1],-100000.0,100000.0)?,within(a[i+2],-100000.0,100000.0)?)
+}
+fn wit_meta(mut t:WitnessTake,text:str) fails {std.Malformed} {
+    try {
+        let d=std.json.Doc.parse_bytes(std.bytes.of_str(text))?
+        let root=d.root()
+        let .Some(f)=root.get("format") else {fail std.Malformed {at:6003}}
+        let .Some(v)=root.get("version") else {fail std.Malformed {at:6004}}
+        rain_demand((f.as_str() ?? "")=="witness" && (v.as_u64() ?? 0)==2,6005)?
+        if root.get("is_simulated") is .Some(a) {t.sim=a.as_bool() ?? false}
+        if root.get("scan_shares_space") is .Some(a) {t.shared=a.as_bool() ?? false}
+        if root.get("health") is .Some(a) {t.warn=(a.as_str() ?? "")!="CLEAN"}
+    } catch {std.json.Bad {..}=>{fail std.Malformed {at:6006}}, _=>?}
+}
+fn wit_rows(mut t:WitnessTake,text:str,stream:str) fails {std.Malformed} {
+    let head:Vec<str> = []
+    let mapping=WitMap {}
+    let row=0u64
+    for raw in std.text.lines(text) {
+        let line=std.text.trim(raw)
+        if line=="" {continue}
+        let a=std.text.split(line,",")
+        row+=1
+        if row==1 {
+            if stream=="face" {mapping=wit_map(a.view_of())?;t.channels=mapping.count}
+            head=move a;continue
+        }
+        if stream=="drops" {t.drops+=1;continue}
+        rain_demand(a.len()==head.len() && row<=500001,6007)?
+        if stream=="frames" {
+            let camera=a[wit_col(head.view_of(),"camera")?]
+            if camera!="back" && camera!="room" {continue}
+            let key=if head.contains("t_host") {"t_host"} else {"t"}
+            let q=wit_num(a[wit_col(head.view_of(),key)?])?
+            let n=t.times.len()
+            rain_demand(n==0 || q>t.times[n-1],6008)?
+            t.times.push(q)
+            let lens=WitnessCam {t:q,tracked:false,eye:V {y:1.53,z:0.82}}
+            let k=wit_col(head.view_of(),"fx")?
+            rain_demand(k+3<a.len() && head[k+3]=="cy",6016)?
+            if a[k]!="" && a[k+1]!="" && a[k+2]!="" && a[k+3]!="" {
+                lens.fx=within(a[k],0.0,100000.0)?
+                lens.fy=within(a[k+1],0.0,100000.0)?
+                lens.cx=within(a[k+2],-20000.0,20000.0)?
+                lens.cy=within(a[k+3],-20000.0,20000.0)?
+            }
+            t.lenses.push(move lens)
+        } else if stream=="face" {
+            let q=wit_num(a[wit_col(head.view_of(),"t")?])?
+            let n=t.faces.len()
+            rain_demand(n==0 || q>t.faces[n-1].t,6009)?
+            t.faces.push(WitnessFace {t:q,rig:wit_key(a.view_of(),mapping)?})
+        } else {
+            rain_demand(a.len()>=27 && head[1]=="t" && head[2]=="m00" && head[14]=="m03" && head[18]=="fx" && head[24]=="tracking",6010)?
+            let c=WitnessCam {t:wit_num(a[1])?,eye:wit_xyz(a.view_of(),14)?,r:wit_xyz(a.view_of(),2)?,u:wit_xyz(a.view_of(),6)?,back:wit_xyz(a.view_of(),10)?,
+                fx:within(a[18],0.01,100000.0)?,fy:within(a[19],0.01,100000.0)?,cx:within(a[20],-20000.0,20000.0)?,cy:within(a[21],-20000.0,20000.0)?,
+                tracked:a[24]=="2" || a[24]=="normal" || a[24]=="tracking"}
+            if a[25]!="" {c.lux=within(a[25],0.0,1000000.0)?}
+            if a[26]!="" {c.kelvin=within(a[26],0.0,100000.0)?}
+            let n=t.poses.len()
+            rain_demand(n==0 || c.t>t.poses[n-1].t,6011)?
+            rain_demand(absf(length(c.r)-1.0)<0.01 && absf(length(c.u)-1.0)<0.01 && length(sub(cross(c.r,c.u),c.back))<0.01 && absf(dot(c.r,c.u))<0.01,6012)?
+            t.poses.push(move c)
+        }
+    }
+}
+fn wit_read(root:str)->WitnessTake needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let t=WitnessTake {}
+    wit_meta(mut t,read4("$root/info.json",4194304)?)?
+    let path=if std.sys.Fs.exists("$root/take/path.csv")? {"take/path.csv"} else {"scan/path.csv"}
+    let frames=if std.sys.Fs.exists("$root/take/frames_v2.csv")? {"take/frames_v2.csv"} else {"take/frames.csv"}
+    let face=if std.sys.Fs.exists("$root/scan/face/face.csv")? {"scan/face/face.csv"} else {"scan/face.csv"}
+    for rel in [path.clone(),frames.clone(),face.clone(),"take/drops.csv","scan/drops.csv"] {
+        let p="$root/$rel"
+        if std.sys.Fs.exists(p)? {
+            let key=if rel==path {"path"} else if rel==frames {"frames"} else if rel==face {"face"} else {"drops"}
+            wit_rows(mut t,read4(p,67108864)?,key)?
+        }
+    }
+    move t
+}
+fn wit_at(path:[WitnessCam],time:f64)->WitnessCam fails {std.Malformed} {
+    rain_demand(path.len()>0 && time>=path[0].t && time<=path[path.len()-1].t+0.000001,6013)?
+    let i=0u64;let end=path.len()
+    while i+1<end {let j=(i+end)/2;if path[j].t<=time {i=j} else {end=j}}
+    let a=path[i]
+    rain_demand(a.tracked,6014)?
+    if i+1==path.len() || time==a.t {return a.clone()}
+    let b=path[i+1]
+    rain_demand(b.tracked && b.t-a.t<=0.125 && dot(a.r,b.r)>0.0 && dot(a.u,b.u)>0.0,6015)?
+    let f=((time-a.t)/(b.t-a.t)).to_f32()
+    let right=unit(mix(a.r,b.r,f))
+    let back=unit(cross(right,mix(a.u,b.u,f)))
+    WitnessCam {t:time,eye:mix(a.eye,b.eye,f),r:right,u:cross(back,right),back,
+        fx:mixf(a.fx,b.fx,f),fy:mixf(a.fy,b.fy,f),cx:mixf(a.cx,b.cx,f),cy:mixf(a.cy,b.cy,f),
+        lux:mixf(a.lux,b.lux,f),kelvin:mixf(a.kelvin,b.kelvin,f)}
+}
+fn wit_project(c:WitnessCam,p:V)->V {
+    let d=sub(p,c.eye)
+    let z= -dot(d,c.back)
+    if z<=0.001 {return V {z:-1.0}}
+    vec(c.cx+c.fx*dot(d,c.r)/z,c.cy-c.fy*dot(d,c.u)/z,z)
+}

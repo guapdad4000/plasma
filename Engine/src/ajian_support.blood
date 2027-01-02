@@ -1,0 +1,104 @@
+namespace plasma
+
+fn aj_flat(p:V)->V {vec(p.x,0.0,p.z)}
+fn aj_bit(k:u64)->u32 {1u32<<k.to_u32()}
+fn aj_solestudy(mut a:AjStudy) {
+    let dist=[0.0f32;6];let speed=[0.0f32;6];let where=[0u64;6]
+    let air=0u64
+    for i in 0u64..a.soles.len() {
+        let mask=0u32
+        for k in 0u64..6 {
+            let p=a.soles[i][k]
+            let on=p.y<a.floor+0.004
+            if on {mask=mask|aj_bit(k)}
+            if k%3==2 {continue}
+            let j=45+4*(k/3)+k%3
+            aj_high(mut a.dip,a.floor-p.y,i,j)
+            if !on {continue}
+            if i==0 || (a.masks[i-1]&aj_bit(k))==0 {
+                a.plants+=1
+                dist[k]=0.0;speed[k]=0.0;where[k]=i
+            } else {
+                let d=length(aj_flat(sub(p,a.soles[i-1][k])))
+                dist[k]+=d
+                if d>speed[k] {speed[k]=d;where[k]=i-1}
+                aj_high(mut a.slide,dist[k],where[k],j)
+            }
+        }
+        a.masks.push(mask)
+        if mask==0 {air+=1}
+        else {if air>=5 && i>air {a.flights+=1};air=0}
+    }
+    // Five-sample majority suppresses a single flickering contact.
+    let n=a.masks.len()
+    for i in 0u64..n {
+        let mask=0u32
+        for k in 0u64..6 {
+            let bit=aj_bit(k);let votes=0u64
+            for s in 0u64..5 {
+                let j=if i+s<2 {0u64} else if i+s>=n+2 {n-1} else {i+s-2}
+                if (a.masks[j]&bit)!=0 {votes+=1}
+            }
+            if votes>=3 {mask=mask|bit}
+        }
+        a.steady.push(mask)
+    }
+}
+// The foot support polygon has at most six corners. An interior point
+// lies in some triangle of its corners. Otherwise the closest pair gives
+// the boundary distance. This also handles a single heel or a straight line.
+fn aj_outside(p:V,sole:[V],mask:u32)->f32 {
+    let best=1.0e10f32
+    for i in 0u64..6 {
+        if (mask&aj_bit(i))==0 {continue}
+        let a=aj_flat(sub(sole[i],p))
+        best=lo(best,length(a))
+        for j in (i+1)..6 {
+            if (mask&aj_bit(j))==0 {continue}
+            let b=aj_flat(sub(sole[j],p));let d=sub(b,a)
+            best=lo(best,length(add(a,scale(d,sat(-dot(a,d)/hi(1.0e-12,dot(d,d)))))))
+            for k in (j+1)..6 {
+                if (mask&aj_bit(k))==0 {continue}
+                let c=aj_flat(sub(sole[k],p))
+                let x=cross(a,b).y;let y=cross(b,c).y;let z=cross(c,a).y
+                if (x>0.0 && y>0.0 && z>0.0) || (x<0.0 && y<0.0 && z<0.0) {return 0.0}
+            }
+        }
+    }
+    best
+}
+fn aj_dynamics(mut a:AjStudy) {
+    // Centred cubic Savitzky-Golay coefficients, seven samples at 60 Hz.
+    let n=a.worlds.len()
+    let run=0u64;let worst=AjPeak {}
+    for i in 3u64..(n-3) {
+        let mid=a.centres[i]
+        let x=sub(add(a.centres[i-3],a.centres[i+3]),scale(mid,2.0))
+        let y=sub(add(a.centres[i-2],a.centres[i+2]),scale(mid,2.0))
+        let z=sub(add(a.centres[i-1],a.centres[i+1]),scale(mid,2.0))
+        let acc=scale(sub(scale(x,5.0),scale(z,3.0)),3600.0/(42.0*9.81))
+        aj_high(mut a.fall,-acc.y,i,0)
+        let load=1.0+acc.y
+        if a.masks[i]!=0 {aj_high(mut a.load,load,i,0)}
+        if a.masks[i]==0 || load<0.8 {run=0;continue}
+        aj_high(mut a.grip,length(aj_flat(acc))/load,i,0)
+        if n<37 {run=0;continue}
+        let start=if i<=18 {1u64} else {i-18}
+        let end=if i+19>=n {n} else {i+19}
+        let still=for j in start..end {if a.masks[j]!=a.masks[j-1] {break false}} else {true}
+        if !still {run=0;continue}
+        a.stood+=1
+        let smooth=add(mid,over(add(add(scale(x,-2.0),scale(y,3.0)),scale(z,6.0)),21.0))
+        let point=sub(smooth,scale(acc,(smooth.y-a.floor)/load))
+        let dist=aj_outside(point,a.soles[i],a.masks[i])
+        if dist<0.05 {
+            run=0
+            aj_high(mut a.balance,dist,i,0)
+        } else {
+            if run==0 {worst=AjPeak {}}
+            run+=1
+            aj_high(mut worst,dist,i,0)
+            if run>=6 {aj_high(mut a.balance,worst.value,worst.tick,0)}
+        }
+    }
+}

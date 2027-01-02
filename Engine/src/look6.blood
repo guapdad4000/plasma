@@ -173,6 +173,7 @@ fn restyle6(mut a:Actor4,move fresh:Actor4) {
     a.facial=FaceCache8 {}
     std.mem.swap(mut a.mesh,mut fresh.mesh)
     std.mem.swap(mut a.rest,mut fresh.rest)
+    fresh.rig.shape37=a.rig.shape37
     std.mem.swap(mut a.rig,mut fresh.rig)
     a.height=fresh.height
     a.radius=fresh.radius

@@ -1,0 +1,47 @@
+namespace plasma
+
+test "Ajian turn progress pauses at double support and reaches the requested heading" {
+    let free=[1.0f32,1.0f32,0.0f32,0.0f32,1.0f32,1.0f32]
+    let angle=aj_turn_progress(free,90.0)
+    assert angle[0]==0.0 && angle[1]==45.0 && angle[2]==angle[4] && angle[5]==90.0
+    let c=AjClip {seconds:1.0}
+    for i in 0u64..61 {c.poses.push(AjPose {root:vec(0.0,1.25,i.to_f32()/30.0)})}
+    aj_curve(mut c,-90.0)
+    let last=c.poses[60]
+    assert last.root.x< -1.1 && absf(last.root.z+last.root.x)<0.001 && last.root.y==1.25
+    assert length(sub(aj_rotate(last.q[0],V {z:1.0}),V {x: -1.0}))<0.0001
+    assert c.poses[0].root.z==0.0 && c.poses[0].q[0].w==1.0
+}
+test "Ajian gesture masks cover both sets of fingers and never touch locomotion" {
+    for j in 0u64..51 {
+        assert aj_mask("head",j)==(j==3 || j==4)
+        assert aj_mask("arms",j)==(aj_mask("left-arm",j) || aj_mask("right-arm",j))
+        assert aj_mask("upper",j)==(j>0 && j<43)
+        assert !(aj_mask("left-arm",j) && aj_mask("right-arm",j))
+    }
+    let c=AjClip {seconds:1.0}
+    for i in 0u64..61 {c.poses.push(AjPose {root:V {x:i.to_f32()/60.0}})}
+    let turn=aj_axis(V {y:1.0},90.0)
+    let g=AjClip {seconds:2.0,events:[AjMark {name:"Wave",t:1.0}]}
+    for _ in 0u64..2 {g.poses.push(AjPose {root:V {x:42.0},q:[turn;51]})}
+    let s=aj_remix_flags(["--gesture","basics/06-wave","--part","right-arm","--at","10","--span","41","--blend","6"])?
+    aj_layer(mut c,g,s)?
+    assert c.events.len()==3 && c.events[1].name=="Wave" && absf(c.events[1].t-0.5)<0.00001
+    for i in 0u64..61 {
+        assert c.poses[i].root.x==i.to_f32()/60.0
+        for j in 0u64..51 {
+            let q=c.poses[i].q[j]
+            if j<24 || j>=43 || i<=10 || i>=50 {assert q.w==1.0}
+            else if i>=16 && i<=44 {assert absf(aj_dot(q,turn)-1.0)<0.00001}
+        }
+    }
+}
+test "Ajian remix rejects misspelled or incomplete instructions and out-of-range gestures" {
+    for flags in ["--at 2","--part rigth --gesture wave","--arc 181","--gesture wave --strength 1.25","--arc"] {
+        let parts=std.text.split_whitespace(flags)
+        assert try {let _=aj_remix_flags(parts.view_of())?;false} catch {std.Malformed {..}=>true,_=>?}
+    }
+    let c=AjClip {seconds:1.0,poses:[AjPose {},AjPose {},AjPose {}]}
+    let g=AjClip {seconds:1.0,poses:[AjPose {},AjPose {}]}
+    assert try {aj_layer(mut c,g,AjRemix {span:4})?;false} catch {std.Malformed {at}=>at==7345}
+}

@@ -1,0 +1,88 @@
+namespace plasma
+
+test "Witness interpolates pose and projects off-axis sensor coordinates" {
+    assert try {
+        let poses=[WitnessCam {fx:800.0,fy:600.0,cx:450.0,cy:250.0},WitnessCam {t:0.1,eye:V {x:0.1},fx:800.0,fy:600.0,cx:450.0,cy:250.0}]
+        let cam=wit_at(poses,0.05)?
+        let p=wit_project(cam,vec(0.15,0.1,-2.0))
+        absf(p.x-490.0)<0.001 && absf(p.y-220.0)<0.001 && p.z==2.0
+    } catch {std.Malformed {..}=>false}
+}
+test "Witness refuses tracking gaps and neutralizes lost expressions" {
+    assert try {
+        let _=wit_at([WitnessCam {},WitnessCam {t:0.3}],0.1)?
+        false
+    } catch {std.Malformed {..}=>true}
+    let f=wit_channels([WitnessFace {t:0.0,rig:WitRig {v:[1.0f32;52]}},WitnessFace {t:0.3,rig:WitRig {v:[1.0f32;52]}}],0.15)
+    assert length(wit_legacy(f))==0.0
+}
+test "Witness rejects a torn depth stream and checks the decoded size" {
+    let raw=[98u8,118,120,45,2,0,0,0,0,60,98,118,120,36]
+    assert try {let d=wit_unpack(raw,2)?;d.len()==2 && d[1]==60} catch {std.Malformed {..}=>false}
+    assert try {let _=wit_unpack(raw,3)?;false} catch {std.Malformed {..}=>true}
+    assert try {let _=wit_unpack(raw[0..13],2)?;false} catch {std.Malformed {..}=>true}
+}
+test "Witness keeps the plate when measured depth is closer" {
+    let film=WitFilm {w:1,h:1,z:Vec.filled(1,0.5f32),rgb:Vec.filled(1,V {})}
+    let a=WitPoint {p:vec(0.0,0.0,1.0),color:splat(1.0)}
+    let b=WitPoint {p:vec(2.0,0.0,1.0),color:splat(1.0)}
+    let c=WitPoint {p:vec(0.0,2.0,1.0),color:splat(1.0)}
+    wit_tri(mut film,a,b,c,false)
+    assert film.rgb[0].x==0.0
+    film.z[0]=2.0
+    wit_tri(mut film,a,b,c,false)
+    assert film.rgb[0].x==1.0
+}
+test "Witness device tracking code 2 is normal and 1 is limited" {
+    assert try {
+        let t=WitnessTake {}
+        let head="frame,t,m00,m10,m20,m30,m01,m11,m21,m31,m02,m12,m22,m32,m03,m13,m23,m33,fx,fy,cx,cy,exposure,exposure_offset,tracking,light_lumen,light_kelvin,iso"
+        let pose="1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,900,900,480,270,0,0"
+        wit_rows(mut t,"$head\n0,0,$pose,2,900,5600,100\n1,0.033,$pose,1,900,5600,100\n","path")?
+        t.poses.len()==2 && t.poses[0].tracked && !t.poses[1].tracked
+    } catch {std.Malformed {..}=>false}
+}
+
+test "Witness resolves reversed face columns and interpolates all 52 channels" {
+    assert try {
+        let names=wit_names()
+        let header:Vec<str> = ["face","t"]
+        let values:Vec<str> = ["0","0"]
+        for i in 0u64..52 {header.push(names[51-i].clone());values.push("0")}
+        let map=wit_map(header.view_of())?
+        let ok=map.count==52
+        for k in 0u64..52 {
+            values[53-k]="1"
+            let v=wit_key(values.view_of(),map)?
+            let keys=[WitnessFace {t:0.0,rig:WitRig {}},WitnessFace {t:0.1,rig:move v}]
+            let r=wit_channels(keys,0.05)
+            for j in 0u64..52 {
+                let expect=if j==k {0.5f32} else {0.0f32}
+                if r.v[j]!=expect {ok=false}
+            }
+            values[53-k]="0"
+        }
+        ok
+    } catch {std.Malformed {..}=>false}
+}
+test "Witness rejects duplicate controls and preserves legacy five-column takes" {
+    assert try {
+        let _=wit_map(["jawOpen","jawOpen","eyeBlinkLeft","eyeBlinkRight","mouthSmileLeft","mouthSmileRight"])?
+        false
+    } catch {std.Malformed {..}=>true}
+    assert try {
+        let map=wit_map(["jawOpen","eyeBlinkLeft","eyeBlinkRight","mouthSmileLeft","mouthSmileRight"])?
+        let r=wit_key(["0.2","1","0","0","1"],map)?
+        let f=wit_legacy(r)
+        f.x==0.5 && f.y==0.5 && f.z==0.2 && r.v[8]==1.0 && r.v[9]==0.0 && r.v[51]==0.0
+    } catch {std.Malformed {..}=>false}
+}
+test "Pearl separates gaze and eyelids and keeps neutral rest positions" {
+    let p=vec(0.0295,1.596,0.084)
+    let w=[0.0f32;52]
+    assert length(sub(pearl_pose(p,61,V {},V {},V {},w),p))<0.000001
+    w[15]=1.0
+    assert length(sub(pearl_pose(p,61,V {},V {},V {},w),p))<0.000001
+    w[14]=1.0
+    assert pearl_pose(p,61,V {},V {},V {},w).x>p.x
+}

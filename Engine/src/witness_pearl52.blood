@@ -1,0 +1,108 @@
+namespace plasma
+
+// Pearl XVII rest space, metres. Positive X is the performer's left.
+fn pearl_band(x:f32,center:f32,radius:f32)->f32 {
+    1.0-smooth(0.0,radius,absf(x-center))
+}
+fn pearl_pose(p:V,mat:u32,smile:V,blink:V,part:V,w:[f32])->V {
+    let x=absf(p.x);let y=p.y
+    let left=smooth(-0.012,0.012,p.x)
+    let side=if p.x>=0.0 {1.0f32} else {-1.0f32}
+    let i=if p.x>=0.0 {0u64} else {1u64}
+    let grin=mixf(w[44],w[43],left)
+    let shut=w[8+i]
+    let open=hi(w[24],0.72*w[51])
+    let q=add(p,add(scale(smile,grin),scale(part,open)))
+    if mat==61 {
+        // Rotate each globe about its own centre, preserving radius.
+        let center=vec(side*0.029501-0.000042,1.596696-0.000063*side,0.069435-0.000076*side)
+        let d=sub(p,center)
+        let u=side*(w[14+i]-w[12+i])*0.52
+        let v=(w[16+i]-w[10+i])*0.41
+        let z=d.z*u.cos()-d.x*u.sin()
+        return add(center,vec(d.x*u.cos()+d.z*u.sin(),d.y*v.cos()+z*v.sin(),z*v.cos()-d.y*v.sin()))
+    }
+    let eye=pearl_band(x,0.030,0.028)*pearl_band(y,1.596,0.021)*smooth(0.057,0.075,p.z)
+    q=add(q,scale(blink,shut))
+    q.y+=eye*(1.0-shut)*(0.0038*w[20+i]-0.003*w[18+i])*(2.0*smooth(1.594,1.598,y)-1.0)
+    if mat==65 {return q}
+    let lower=if mat==67 || mat==63 || mat==64 {1.0f32} else if mat==66 || mat==62 {0.0f32} else {(1.0-smooth(1.504,1.558,y))*smooth(0.002,0.070,p.z)}
+    q.x+=0.008*lower*(w[23]-w[25])
+    q.z+=0.007*lower*w[22]
+    let edge=pearl_band(y,1.531,0.010)*smooth(0.081,0.098,p.z)*(1.0-smooth(0.018,0.031,x))
+    let lipUp=mixf(smooth(1.526,1.536,y),smooth(-0.0008,0.0008,part.y),edge)
+    let hinge=if mat==60 {smooth(0.006,0.076,p.z)*(1.0-lipUp)*smooth(1.434,1.489,y)*(1.0-0.45*smooth(0.014,0.039,x))} else {lower}
+    q.y-=0.013*open*hinge;q.z-=0.0025*open*hinge
+    if mat==63 {
+        let tip=smooth(0.042,0.085,p.z)*w[51]
+        q.z+=0.030*tip;q.y+=0.010*tip
+    }
+    if mat!=60 {return q}
+    let front=smooth(0.026,0.069,p.z)
+    let brow=front*pearl_band(y,1.621,0.026)*pearl_band(x,0.029,0.039)
+    let outer=smooth(0.014,0.041,x)
+    q.y+=brow*(0.009*w[2]*(1.0-outer)+0.010*w[3+i]*outer-0.006*w[i])
+    q.x-=side*0.003*brow*w[i]
+    let cheek=front*pearl_band(x,0.045,0.036)*pearl_band(y,1.555,0.043)
+    q.z+=0.010*cheek*w[5];q.x+=side*0.005*cheek*w[5]
+    q.y+=0.006*front*pearl_band(x,0.038,0.032)*pearl_band(y,1.577,0.022)*w[6+i]
+    let nose=front*pearl_band(x,0.015,0.015)*pearl_band(y,1.562,0.022)*w[49+i]
+    q.y+=0.005*nose;q.x+=side*0.002*nose
+    let lip=front*pearl_band(y,1.534,0.024)*pearl_band(x,0.0,0.049)
+    let corner=front*pearl_band(x,0.026,0.018)*pearl_band(y,1.533,0.019)
+    let up=lipUp;let low=1.0-up
+    let press=mixf(w[36],w[35],left)
+    q.x+=side*corner*(0.008*w[45+i]+0.003*w[27+i])
+    q.y-=corner*0.007*w[29+i];q.z-=corner*0.004*w[27+i]
+    q.x+=lip*(0.009*(w[32]-w[38])-p.x*(0.44*w[37]+0.22*w[31]))
+    let roll=low*w[39]+up*w[40]
+    q.z+=lip*(0.012*w[37]+0.008*w[31]-0.006*roll-0.002*press)
+    let spread=0.008*up*mixf(w[48],w[47],left)-0.008*low*mixf(w[34],w[33],left)
+    let seal=0.0025*press+0.002*roll+w[26]*(0.002+open*0.011)
+    q.y+=lip*(spread+0.005*(low*w[41]+up*w[42])+(up-low)*(0.004*w[31]-seal))
+    q
+}
+
+// Exercise each control on the supplied actor without depending on camera visibility.
+fn pearl_audit(d:[u8]) needs {std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+    let rd=RainRead {}
+    rain_demand(rain_get_u32(mut rd,d)==0x31434157,6105)?
+    let peaks=[0.0f32;52]
+    let count=[0u64;52]
+    while rd.at<d.len() {
+        let n=rain_get_u32(mut rd,d).to_u64();let m=rain_get_u32(mut rd,d).to_u64()
+        let mode=rain_get_u32(mut rd,d)
+        rain_demand(!rd.bad && n>0 && m>0 && (mode<=2 || mode==52),6106)?
+        for j in 0u64..n {
+            let p=rain_xyz(mut rd,d);let _=rain_xyz(mut rd,d);let _=rain_xyz(mut rd,d)
+            rain_demand(!rd.bad,6107)?
+            if mode==0 {continue}
+            if mode==1 {rd.at+=36;continue}
+            let a=V {};let b=V {};let c=V {};let mat=0u32
+            if mode==2 {
+                a=rain_xyz(mut rd,d);b=rain_xyz(mut rd,d);c=rain_xyz(mut rd,d);mat=rain_get_u32(mut rd,d)
+                rain_demand(mat>=60 && mat<=67,6108)?
+            }
+            let w=[0.0f32;52]
+            for k in 0u64..52 {
+                w[k]=1.0
+                let delta=if mode==52 {rain_xyz(mut rd,d)} else {sub(pearl_pose(p,mat,a,b,c,w),p)}
+                w[k]=0.0
+                let dist=length(delta)
+                rain_demand(!rd.bad && dist.is_finite(),6109)?
+                if dist>0.000001 {count[k]+=1}
+                peaks[k]=hi(peaks[k],dist)
+            }
+        }
+        rd.at+=m*12
+        rain_demand(rd.at<=d.len(),6110)?
+    }
+    let names=wit_names()
+    let ok=true
+    for i in 0u64..52 {
+        let name=names[i];let moved=count[i];let mm=peaks[i]*1000.0
+        std.sys.Stdio.write_out("$name,$moved,$mm\n")?
+        if moved==0 {ok=false}
+    }
+    rain_demand(ok,6111)?
+}

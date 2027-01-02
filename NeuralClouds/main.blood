@@ -16,7 +16,7 @@ namespace plasma_clouds
 // =============================================================================
 
 priv fn usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("Plasma Neural Cloud Shader v6 (100% Pure Blood | 3D Woodcock Path-Traced MLP | 6-Level MipPyramid | Textured / Classic / Neural)\n  plasma-clouds train [weights.pnc] [--density-epochs 24] [--scatter-epochs 140] [--pt-samples 12288] [--pt-paths 48]\n  plasma-clouds render out.png [W H] [--preset canyon|golden|shinkai|sunset|storm|dawn] [--mode textured|classic|neural] [--airship] [--compare] [--split3] [--weights model.pnc] [--steps 96] [--time 0] [--yaw 0] [--pitch 0]\n  plasma-clouds audit [--weights model.pnc] [--samples 64] [--w 640] [--h 360] [--steps 56]\n  plasma-clouds live [W H] [--preset canyon] [--mode neural] [--airship] [--weights model.pnc]\n  plasma-clouds bench [W H] [--mode textured|classic|neural] [--frames 12] [--steps 56] [--preset canyon] [--airship] [--weights model.pnc]\n  plasma-clouds movie W H FRAMES FPS [--preset canyon] [--mode neural] [--airship] [--weights model.pnc] [--steps 64]  (RGB24 stdout)\n")?
+    std.sys.Stdio.write_out("Plasma Neural Cloud Shader v7 (100% Pure Blood | CloudLab 8-Family Volumetric + 3D Woodcock Path-Traced AVX2 ScatterNet)\n  plasma-clouds train [weights.pnc] [--density-epochs 24] [--scatter-epochs 140] [--pt-samples 12288] [--pt-paths 48]\n  plasma-clouds render out.png [W H] [--preset canyon|golden|shinkai|sunset|storm|dawn] [--family cumulus|cumulonimbus|cirrus|lenticular|mammatus|stratocumulus|supercell|sea] [--light alpine|silver|dawn|gold|ember|storm|moon|street] [--seed 18] [--neural 0.45] [--erosion 1.38] [--mode textured|classic|neural] [--airship] [--compare] [--split3] [--weights model.pnc] [--steps 96] [--time 0] [--yaw 0] [--pitch 0]\n  plasma-clouds audit [--weights model.pnc] [--samples 64] [--w 640] [--h 360] [--steps 56]\n  plasma-clouds live [W H] [--preset canyon] [--mode neural] [--airship] [--weights model.pnc]\n  plasma-clouds bench [W H] [--mode textured|classic|neural] [--family ...] [--light ...] [--frames 12] [--steps 56] [--preset canyon] [--airship] [--weights model.pnc]\n  plasma-clouds movie W H FRAMES FPS [--preset canyon] [--mode neural] [--airship] [--weights model.pnc] [--steps 64]  (RGB24 stdout)\n")?
 }
 
 priv fn load_or_train(weights_path: str) -> NeuralCloudModel
@@ -155,6 +155,11 @@ pub fn main()
         let out_path = args[1]
         let w = 1280u64; let h = 720u64
         let preset_name = "canyon"
+        let family_name = ""
+        let light_name = "gold"
+        let seed_val = 18u32
+        let neural_mix = 0.45f32
+        let erosion_val = 1.38f32
         let mode_id = MODE_NEURAL
         let weights_path = ""
         let steps = 96u64
@@ -170,6 +175,11 @@ pub fn main()
         while i < args.len() {
             let a = args[i]
             if a == "--preset" && i + 1 < args.len() { preset_name = args[i + 1]; i += 1 }
+            else if a == "--family" && i + 1 < args.len() { family_name = args[i + 1]; i += 1 }
+            else if a == "--light" && i + 1 < args.len() { light_name = args[i + 1]; i += 1 }
+            else if a == "--seed" && i + 1 < args.len() { seed_val = std.num.parse_u64(args[i + 1])?.to_u32(); i += 1 }
+            else if a == "--neural" && i + 1 < args.len() { neural_mix = std.num.parse_f32(args[i + 1])?; i += 1 }
+            else if a == "--erosion" && i + 1 < args.len() { erosion_val = std.num.parse_f32(args[i + 1])?; i += 1 }
             else if a == "--mode" && i + 1 < args.len() { mode_id = render_mode_by_name(args[i + 1]); i += 1 }
             else if a == "--weights" && i + 1 < args.len() { weights_path = args[i + 1]; i += 1 }
             else if a == "--steps" && i + 1 < args.len() { steps = std.num.parse_u64(args[i + 1])?; i += 1 }
@@ -179,12 +189,34 @@ pub fn main()
             else if a == "--compare" { compare = true }
             else if a == "--split3" { split3 = true }
             else if a == "--airship" { airship = true }
-            else if a == "--no-neural" { mode_id = MODE_CLASSIC }
+            else if a == "--no-neural" { mode_id = MODE_CLASSIC; neural_mix = 0.0 }
             else { fail std.Malformed { at: i } }
             i += 1
         }
         provide { std.tasks.PoolTasks } {
             let model = load_or_train(weights_path)?
+            if family_name != "" {
+                let kind = cl_family_id(family_name)
+                let lid = cl_light_id(light_name)
+                let bank = cl_bank_new()
+                let cl_cfg = CloudLabCfg {
+                    w, h, kind, light_id: lid, seed: seed_val, time_sec, steps,
+                    erosion: erosion_val, neural_mix, yaw_deg: yaw_off, pitch_off_deg: pitch_off
+                }
+                let frame = CloudFrame {}
+                let tb0 = std.sys.Clock.now()
+                cl_bank_prepare(mut bank, cl_cfg)
+                let bake_ms = (std.sys.Clock.now() - tb0).to_f32() / 1000000.0
+                let t0 = std.sys.Clock.now()
+                render_cloudlab_frame(model, mut bank, cl_cfg, mut frame)
+                let render_ms = (std.sys.Clock.now() - t0).to_f32() / 1000000.0
+                let rgb = rgb32_to_rgb24(frame.pixels)
+                write_png(out_path, rgb, w, h)?
+                let ne = frame.neural_evals
+                let fnm = cl_family_name(kind); let lnm = cl_light_name(lid); let lobes = bank.lobes
+                std.sys.Stdio.write_out("{\"mode\":\"cloudlab-render\",\"family\":\"$fnm\",\"light\":\"$lnm\",\"seed\":$seed_val,\"lobes\":$lobes,\"width\":$w,\"height\":$h,\"steps\":$steps,\"neural_mix\":$neural_mix,\"bake_ms\":$bake_ms,\"render_ms\":$render_ms,\"neural_evals\":$ne,\"output\":\"$out_path\"}\n")?
+                return
+            }
             let preset = cloud_preset_by_name(preset_name)
             let pyr = cloud_mip_new()
             let cfg = RenderConfig {
@@ -242,6 +274,10 @@ pub fn main()
         let steps = 56u64
         let weights_path = ""
         let preset_name = "canyon"
+        let family_name = ""
+        let light_name = "gold"
+        let seed_val = 18u32
+        let neural_mix = 0.45f32
         let mode_id = MODE_NEURAL
         let airship = true
         let i = 1u64
@@ -252,6 +288,10 @@ pub fn main()
             else if args[i] == "--steps" && i + 1 < args.len() { steps = std.num.parse_u64(args[i + 1])?; i += 1 }
             else if args[i] == "--weights" && i + 1 < args.len() { weights_path = args[i + 1]; i += 1 }
             else if args[i] == "--preset" && i + 1 < args.len() { preset_name = args[i + 1]; i += 1 }
+            else if args[i] == "--family" && i + 1 < args.len() { family_name = args[i + 1]; i += 1 }
+            else if args[i] == "--light" && i + 1 < args.len() { light_name = args[i + 1]; i += 1 }
+            else if args[i] == "--seed" && i + 1 < args.len() { seed_val = std.num.parse_u64(args[i + 1])?.to_u32(); i += 1 }
+            else if args[i] == "--neural" && i + 1 < args.len() { neural_mix = std.num.parse_f32(args[i + 1])?; i += 1 }
             else if args[i] == "--mode" && i + 1 < args.len() { mode_id = render_mode_by_name(args[i + 1]); i += 1 }
             else if args[i] == "--airship" { airship = true }
             else if args[i] == "--no-airship" { airship = false }
@@ -260,6 +300,31 @@ pub fn main()
         }
         provide { std.tasks.PoolTasks } {
             let model = load_or_train(weights_path)?
+            if family_name != "" {
+                let kind = cl_family_id(family_name)
+                let lid = cl_light_id(light_name)
+                let bank = cl_bank_new()
+                let frame = CloudFrame {}
+                let warm = CloudLabCfg { w, h, kind, light_id: lid, seed: seed_val, time_sec: 0.0, steps, neural_mix }
+                let tb0 = std.sys.Clock.now()
+                cl_bank_prepare(mut bank, warm)
+                let bake_ms = (std.sys.Clock.now() - tb0).to_f32() / 1000000.0
+                render_cloudlab_frame(model, mut bank, warm, mut frame)
+                let t0 = std.sys.Clock.now()
+                let total_evals = 0u64
+                for f in 0u64..frames {
+                    let c = CloudLabCfg { w, h, kind, light_id: lid, seed: seed_val, time_sec: f.to_f32() / 30.0, steps, neural_mix }
+                    render_cloudlab_frame(model, mut bank, c, mut frame)
+                    total_evals += frame.neural_evals
+                }
+                let elapsed_ms = (std.sys.Clock.now() - t0).to_f32() / 1000000.0
+                let mean_ms = elapsed_ms / hi(frames.to_f32(), 1.0)
+                let fps = 1000.0 / hi(mean_ms, 0.001)
+                let evals_s = (total_evals.to_f32() / (elapsed_ms / 1000.0)) / 1000000.0
+                let fnm = cl_family_name(kind); let lnm = cl_light_name(lid)
+                std.sys.Stdio.write_out("{\"mode\":\"cloudlab-bench\",\"family\":\"$fnm\",\"light\":\"$lnm\",\"width\":$w,\"height\":$h,\"steps\":$steps,\"frames\":$frames,\"bake_ms\":$bake_ms,\"mean_ms\":$mean_ms,\"fps\":$fps,\"million_neural_evals_per_sec\":$evals_s}\n")?
+                return
+            }
             let preset = cloud_preset_by_name(preset_name)
             let pyr = cloud_mip_new()
             let frame = CloudFrame {}

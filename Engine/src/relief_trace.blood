@@ -1,0 +1,109 @@
+namespace plasma
+
+// A height of one touches the tangent plane. Down increases into the
+// surface. Both camera and light paths use the same physical tile scale.
+fn relief_offset(m:ReliefMap,dir:V)->V {
+    let slope=m.size.depth/hi(dir.z,0.095)
+    vec(dir.x*slope/m.size.width,dir.y*slope/m.size.height,0.0)
+}
+fn relief_level(m:ReliefMap,footprint:f32,cosine:f32)->f32 {
+    let base=m.levels[0]
+    let frequency=hi(base.w.to_f32()/m.size.width,base.h.to_f32()/m.size.height)
+    let texels=footprint*frequency/hi(0.08,cosine).sqrt()
+    if texels<=1.0 {return 0.0}
+    lo((m.levels.len()-1).to_f32(),texels.ln()*1.44269504)
+}
+
+// Refine inside the first bracket. High takes one more height reading,
+// Macro up to three. The final coarse tap always
+// lands on the bottom, even at the largest jitter.
+fn relief_cross(m:ReliefMap,uv:V,ray:V,lod:f32,phase:f32,steps:u64)->f32 {
+    let a=0.0f32;let ga=1.0-relief_height(m,uv,lod)
+    if ga<=0.0 {return 0.0}
+    // Without a history buffer, a fraction of a coarse step can span a
+    // whole blade. Cap the jitter in texels instead of marching layers.
+    let base=m.levels[0]
+    let stride=hi(absf(ray.x)*base.w.to_f32(),absf(ray.y)*base.h.to_f32())/steps.to_f32()
+    let jitter=(sat(phase)-0.5)*lo(0.72,0.55/hi(1.0,stride))
+    for i in 1u64..steps+1 {
+        let b=if i==steps {1.0f32} else {(i.to_f32()+jitter)/steps.to_f32()}
+        let gb=1.0-relief_height(m,sub(uv,scale(ray,b)),lod)-b
+        if gb<=0.0 {
+            let refinements=if steps>6 {3u64} else {1u64}
+            for _ in 0u64..refinements {
+                let k=mixf(a,b,sat(ga/hi(ga-gb,0.0000001)))
+                let gk=1.0-relief_height(m,sub(uv,scale(ray,k)),lod)-k
+                if absf(gk)<0.000001 {return k}
+                if gk>0.0 {a=k;ga=gk} else {b=k;gb=gk}
+            }
+            return mixf(a,b,sat(ga/hi(ga-gb,0.0000001)))
+        }
+        a=b;ga=gb
+    }
+    1.0
+}
+
+// No random state. A caller can lock the phase for stills or supply a
+// stratified phase from the current sample/tick without advancing physics.
+fn relief_phase(pixel:u32,tick:u32)->f32 {
+    fract(u01(hash32(pixel))+(tick%256).to_f32()*0.618033989)
+}
+fn relief_sample(m:ReliefMap,q:ReliefQuery)->ReliefHit {
+    if m.levels.len()==0 || !valid_v(q.p) || !valid_v(q.view) || !q.footprint.is_finite() || !q.phase.is_finite() {
+        return ReliefHit {}
+    }
+    let u=q.p.x/m.size.width;let v=q.p.y/m.size.height
+    if !u.is_finite() || !v.is_finite() {return ReliefHit {}}
+    let uv=vec(fract(u),fract(v),0.0)
+    let lod=relief_level(m,hi(0.0,q.footprint),q.view.z)
+    let quality=q.quality
+    let weight=0.0f32
+    if quality>=RELIEF_HIGH && m.size.depth>0.0 {
+        // Keep the horizon bounded and spend no march steps on distant detail.
+        let ratio=q.footprint/(m.size.depth*hi(0.16,q.view.z))
+        weight=ease(0.025,0.13,q.view.z)*ease(1.7,0.36,ratio)
+    }
+    let down=0.0f32
+    if weight>0.0 && sq(q.view.x)+sq(q.view.y)>0.00000001 {
+        let ray=scale(relief_offset(m,q.view),weight)
+        let steps=6u64
+        if quality==RELIEF_MACRO {
+            // Keep a short stride on resolvable features in close-ups. Skip
+            // the extra work when the mip footprint is already wider.
+            let pixel=hi(0.0,q.footprint)/hi(0.08,q.view.z).sqrt()
+            let dx=absf(ray.x)*m.size.width/hi(pixel,m.size.width/m.levels[0].w.to_f32())
+            let dy=absf(ray.y)*m.size.height/hi(pixel,m.size.height/m.levels[0].h.to_f32())
+            steps=within4(0.80*hi(dx,dy),18.0,60.0).ceil().to_u64()
+        }
+        down=relief_cross(m,uv,ray,lod,q.phase,steps)
+        uv=sub(uv,scale(ray,down))
+    }
+    let t=relief_texel(m,uv,lod)
+    let n=V {z:1.0}
+    if quality!=RELIEF_FLAT && m.size.depth>0.0 && q.view.z>0.0 {n=relief_normal(m,uv,lod)}
+    // Launch the shadow ray from the *resampled* height. A small error in
+    // the intersection estimate must not look like a dark outline.
+    ReliefHit {uv,normal:n,color:t.color,rough:t.rough,down:sat(1.0-t.height),lod,weight,quality}
+}
+
+fn relief_visibility(m:ReliefMap,h:ReliefHit,light:V)->f32 {
+    if !valid_v(light) || light.z<=0.0 {return 0.0}
+    if h.weight<=0.0 || h.down<=0.008 || light.z>=0.99999 || m.levels.len()==0 {return 1.0}
+    // A slightly wider height footprint softens the penumbra. Use the same
+    // footprint at the start to avoid the coarse map occluding its own origin.
+    let lod=lo((m.levels.len()-1).to_f32(),h.lod+0.85)
+    let down=lo(h.down,1.0-relief_height(m,h.uv,lod))
+    if down<=0.008 {return 1.0}
+    let ray=relief_offset(m,light)
+    let steps=if h.quality==RELIEF_MACRO {8u64} else {4u64}
+    let block=0.0f32
+    for i in 0u64..steps {
+        let f=(i.to_f32()+0.5)/steps.to_f32()
+        let up=down*f
+        let z=relief_height(m,add(h.uv,scale(ray,up)),lod)
+        let excess=z-(1.0-down+up)
+        block=hi(block,ease(0.012,0.085+0.16*up,excess))
+        if block>=1.0 {break}
+    }
+    1.0-h.weight*block
+}

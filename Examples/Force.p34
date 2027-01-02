@@ -1,0 +1,5 @@
+PLASMA_SAKUGA 1
+# Ticks start at zero. The proof uses six distinct drawings, including bright flashes.
+frames 40
+#   contact delay   x     y    angle    form   dye     holds   kick   settle seed
+hit 10      4       0.5   0.5  18       force  solar   weight  0.82   22     1489

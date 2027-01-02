@@ -2,16 +2,35 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 (cd Engine/src && blood check && blood lint && blood test --release && blood test --release --guard)
-mkdir -p build
-tmp=$(mktemp -d build/check-XXXXXXXX)
 exe=./Engine/bin/plasma
 "$exe" --self-check
-"$exe" flight scene/Flight.pflight audit >"$tmp/audit.json"
-"$exe" flight scene/Flight.pflight still 12 "$tmp/still.png" 640 2
-"$exe" flight scene/Flight.pflight movie 640 2 0 13 >"$tmp/take.rgb" 2>"$tmp/frames.log"
-ffmpeg -v error -i "$tmp/still.png" -f rawvideo -pix_fmt rgb24 "$tmp/still.rgb"
-tail -c $((640*360*3)) "$tmp/take.rgb" | cmp - "$tmp/still.rgb"
-"$exe" verify Recipes/Controls.plasma Proof/Prisma >"$tmp/replay.jsonl"
-cmp "$tmp/replay.jsonl" Proof/Comparison.jsonl
-cat "$tmp/audit.json"
+./scripts/check-garage29
+./scripts/check-upgrades
+
+# The Git checkout does not contain the actor bundle or Prisma captures.
+# Optional read-only handoff roots let us verify these without copying assets.
+flight_root=${PLASMA_FLIGHT_DIR-scene}
+proof_root=${PLASMA_PRISMA_DIR-Proof}
+mkdir -p build
+tmp=$(mktemp -d build/check-XXXXXXXX)
+if [[ -n ${PLASMA_FLIGHT_DIR+x} || -e "$flight_root" ]]; then
+    flight="$flight_root/Flight.pflight"
+    test -f "$flight" || { echo "Missing $flight" >&2; exit 1; }
+    "$exe" flight "$flight" audit >"$tmp/audit.json"
+    "$exe" flight "$flight" still 12 "$tmp/still.png" 640 2
+    "$exe" flight "$flight" movie 640 2 0 13 >"$tmp/take.rgb" 2>"$tmp/frames.log"
+    ffmpeg -nostdin -v error -i "$tmp/still.png" -f rawvideo -pix_fmt rgb24 "$tmp/still.rgb"
+    tail -c $((640*360*3)) "$tmp/take.rgb" | cmp - "$tmp/still.rgb"
+    cat "$tmp/audit.json"
+    echo "PASS  Flight still and movie agree"
+else
+    echo "SKIP  Optional Flight fixture is absent. Set PLASMA_FLIGHT_DIR to include it."
+fi
+if [[ -n ${PLASMA_PRISMA_DIR+x} || -e "$proof_root/Prisma" || -e "$proof_root/Comparison.jsonl" ]]; then
+    "$exe" verify Recipes/Controls.plasma "$proof_root/Prisma" >"$tmp/replay.jsonl"
+    cmp "$tmp/replay.jsonl" "$proof_root/Comparison.jsonl"
+    echo "PASS  Prisma replay"
+else
+    echo "SKIP  Optional Prisma fixtures are absent. Set PLASMA_PRISMA_DIR to include them."
+fi
 echo "Checks passed. Files in $tmp"

@@ -18,6 +18,11 @@ fn native_shot(time:f32,yaw:f32,lens:str) -> Shot fails {std.Malformed} {
 }
 fn help() needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("Plasma 1.0 | native Blood scene editor and real-time renderer\n  plasma scene.pflight                                       (live 60 fps Flight viewport)\n  plasma flight scene.pflight live [--width W] [--full] [--clean] [--pause] [--start S]\n  plasma flight scene.pflight bench|trial [FRAMES [WIDTH [START]]] [--ui|--clean] [--full]\n  plasma flight scene.pflight snap FRAME image.png [WIDTH] [--ui|--clean] [--full]\n  plasma flight scene.pflight still FRAME image.png [WIDTH SS]\n  plasma flight scene.pflight movie WIDTH SS [FIRST COUNT]  (RGB24 stdout)\n  plasma flight scene.pflight sample WIDTH SS | audit | mesh FRAME pose.obj\n  plasma gpu\n  plasma viewport8|live60 scene.p4 frames.png [--ui|--face|--director|--character|--materials]\n  plasma cast N full|stage|crowd out.p4  (max 8 / 37 / 96)\n  plasma detail scene.p4 full|stage|crowd out.p4\n  plasma cinema|cinema60 scene.p4 image.png [width height spp [aperture [focus]]]\n  plasma audit scene.p4\n  plasma bench5|live5 scene.p4 [frames]\n  plasma play60|cycle60 scene.p4 loop.png [--ui]\n  plasma skin60 scene.p4 motion.glb\n  plasma edit [scene.p4] [--play] [--materials|--character|--face|--director]\n  The same final workspace flag works on bench5, live5 and snapshot.\n  plasma turn60|sweep60 scene.p4 loop.png [square-size]\n  plasma new pinstripe|mannequin|preset scene.p4\n  plasma fit model.obj scene.p4 [custom.rig4]\n  plasma snapshot|playblast scene.p4 image.png [--ui]\n  plasma skin scene.p4 motion.glb\n  plasma bones scene.p4 skeleton.rig4\n  plasma bake scene.p4 model.obj\n  plasma trace scene.p4 image.png [size spp]\n  plasma bench4 scene.p4\n\n  plasma catalog\n  plasma studio model.obj glaze image.png --yaw 25\n  plasma spin model.obj gel rotation.png --frames 48\n  Imported finishes include glaze, gel and glass.\n  plasma still perfume bottle.png --label PLASMA --size 640 --spp 8 --yaw 19\n  plasma animate pinstripe walk.png --lens full --frames 32 --fps 25\n  plasma mesh strawberry fruit.glb\n  plasma rig pinstripe walk.glb\n  plasma points water hit.ply --time 10\n  plasma validate shots.plasma\n  plasma run shots.plasma NEW_DIRECTORY\n  plasma sheet gallery.plasma grid.png 4\n  plasma verify controls.plasma REFERENCE_DIRECTORY\n  plasma compare reference.ppm candidate.ppm\n  plasma depth-bench\nPresets and available controls are listed by catalog. Use --turn 360 for a revolution, --sweep 360 for lights, --advance 1 for simulation or gait.\n\nClassic commands\n  plasma pinstripe image.ppm pose yaw lens size spp workers\n  plasma sequence new_folder pose yaw lens size spp workers frames yaw_step pose_step\n  plasma glb character.glb\n  plasma freeze scene.pbp pose yaw lens\n  plasma render scene.pbp image.ppm size spp workers\n  plasma obj scene.pbp mesh.obj\n  plasma knot|glass image.ppm size spp workers\n  plasma --self-check\nPose -1 is rest. Walk frames 0 to 31 loop. Lenses include full, bust, head, weave, case and grip.\n")?
+    aj_help()?
+    courier_help37()?
+    sakuga_help34()?
+    relief_help()?
+    wit_help()?
     std.sys.Stdio.write_out("  plasma garage29 set.p29 out.png frame [width [beauty|base|water|mirror|depth|pinhole [count]]]\n")?
     rain_help()?
 }
@@ -25,6 +30,11 @@ pub fn main() needs {std.sys.Net,std.sys.Poll,std.sys.Unix,std.sys.Env,std.sys.F
     fails {std.sys.IoError,std.Malformed,std.Overflow} {
     let args=std.os.args()
     if args.len()>0 && args[0]=="garage29" {garage29(args)?;return}
+    if args.len()>0 && args[0]=="joints" {joint_command37(args)?;return}
+    if args.len()>0 && args[0]=="sakuga" {sakuga34(args)?;return}
+    if args.len()>0 && args[0]=="motion" {aj_command(args)?;return}
+    if args.len()>0 && args[0]=="texture" {provide {std.tasks.PoolTasks} {relief_command(args)?};return}
+    if args.len()>0 && args[0]=="witness" {wit_command(args)?;return}
     if args.len()>0 && args[0]=="rainline" {rain_command(args)?;return}
     if args.len()==0 {
         if std.sys.Env.var_non_empty("DISPLAY") is .Some(_) {

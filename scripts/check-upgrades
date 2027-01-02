@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Public, headless checks. Run from any directory after scripts/build.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+p=./Engine/bin/plasma
+mkdir -p build
+out=$(mktemp -d build/upgrade-XXXXXXXX)
+reject() {
+    if "$@" >"$out/rejected.log" 2>&1; then
+        echo "Unexpected success running $*" >&2
+        exit 1
+    else
+        rc=$?
+        if ((rc >= 128)); then echo "Process crashed with status $rc" >&2; exit 1; fi
+    fi
+}
+decode() {
+    ffmpeg -nostdin -loglevel error -xerror -n -threads 1 -filter_threads 1 -i "$1" \
+        -fps_mode passthrough -c:v rawvideo -threads 1 -pix_fmt rgb24 -f rawvideo "$2"
+}
+
+"$p" joints check
+"$p" joints proof "$out/sections.png"
+decode "$out/sections.png" "$out/sections.rgb"
+test "$(wc -c <"$out/sections.rgb")" -eq $((1320*780*3))
+sha256sum "$out/sections.png" >"$out/sections.sha"
+reject "$p" joints proof "$out/sections.png"
+sha256sum -c "$out/sections.sha"
+sha256sum Examples/Mannequin.p4 >"$out/source.sha"
+"$p" joints audit Examples/Mannequin.p4 >"$out/before.json"
+grep -q '"mode":"linear"' "$out/before.json"
+"$p" joints support Examples/Mannequin.p4 "$out/shape.p4" >"$out/shape.json"
+"$p" joints audit "$out/shape.p4" >"$out/reopen.json"
+cmp "$out/shape.json" "$out/reopen.json"
+grep -q '"mode":"shape"' "$out/reopen.json"
+grep -q '^PLASMA4 6$' "$out/shape.p4"
+sha256sum "$out/shape.p4" >"$out/copy.sha"
+reject "$p" joints support Examples/Mannequin.p4 "$out/shape.p4"
+sha256sum -c "$out/source.sha" "$out/copy.sha"
+sed 's/^PLASMA4 6$/PLASMA4 5/' "$out/shape.p4" >"$out/bad.p4"
+reject "$p" joints audit "$out/bad.p4"
+"$p" fit Examples/Model.obj "$out/new.p4"
+"$p" joints audit "$out/new.p4" >"$out/fit.json"
+grep -q '"mode":"shape"' "$out/fit.json"
+"$p" cast 2 crowd "$out/duo.p4"
+test "$(grep -c '^skin shape$' "$out/duo.p4")" -eq 2
+"$p" joints audit "$out/duo.p4" >"$out/cast.json"
+
+"$p" sakuga plan Examples/Force.p34 >"$out/plan.json"
+grep -q '"contact":10,' "$out/plan.json"
+grep -q '"end_exclusive":28,' "$out/plan.json"
+"$p" sakuga proof Examples/Force.p34 "$out/force.png" 0 40 320
+"$p" sakuga proof Examples/Force.p34 "$out/seek.png" 19 1 320
+decode "$out/force.png" "$out/force.rgb"
+decode "$out/seek.png" "$out/seek.rgb"
+bytes=$((320*180*3))
+test "$(wc -c <"$out/force.rgb")" -eq $((40*bytes))
+frame() { dd if="$out/force.rgb" bs="$bytes" count=1 skip="$1" status=none; }
+frame 19 | cmp - "$out/seek.rgb"
+tick=14
+for duration in 2 2 3 3 2 2; do
+    frame "$tick" >"$out/drawing.rgb"
+    for ((n=1; n<duration; n++)); do
+        frame $((tick+n)) | cmp - "$out/drawing.rgb"
+    done
+    tick=$((tick+duration))
+    frame "$tick" >"$out/next.rgb"
+    if cmp -s "$out/next.rgb" "$out/drawing.rgb"; then echo "Missing change at tick $tick" >&2; exit 1; fi
+done
+test "$tick" -eq 28
+reject "$p" sakuga proof Examples/Force.p34 "$out/past.png" 39 2 320
+test ! -e "$out/past.png"
+
+"$p" texture gallery "$out/surfaces.png" --size 960 540 --quality macro --spp 1
+decode "$out/surfaces.png" "$out/surfaces.rgb"
+test "$(wc -c <"$out/surfaces.rgb")" -eq $((960*540*3))
+"$p" texture gravel maps "$out/river" --resolution 128
+"$p" texture "$out/river.relief" still "$out/gravel.png" --size 320 192 --spp 1
+"$p" cinema Examples/Studio.p4 "$out/tile.png" 320 180 1 0 0 --relief tile --quality macro
+"$p" rainline Examples/Rainline.rain still 53 "$out/street.png" --relief cobble --walk concrete
+"$p" motion check >"$out/motion.json"
+grep -q '"clips":223,' "$out/motion.json"
+"$p" witness inspect Engine/Witness/Face52.witness >"$out/face.txt"
+grep -q 'channels=52 ' "$out/face.txt"
+grep -q 'simulated=true' "$out/face.txt"
+"$p" witness face Engine/Witness/Face52.witness 18 >"$out/expression.txt"
+"$p" witness inspect Engine/Witness/Simulated.witness >"$out/take.txt"
+grep -q 'room=true' "$out/take.txt"
+echo "PASS  joint shape, Sakuga holds and seek, five materials, Cinema, Rainline, motion and Witness in $out"

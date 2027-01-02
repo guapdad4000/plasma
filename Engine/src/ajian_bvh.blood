@@ -1,0 +1,106 @@
+namespace plasma
+
+// The portable 51-joint Ajian profile only. Verify hierarchy, bind offsets,
+// channel order and units. A differently ordered BVH must fail, never be
+// silently interpreted as this rig. End sites are not animation channels.
+fn aj_header(words:[str]) fails {std.Malformed} {
+    let names=std.text.split_whitespace(AJ_NAMES)
+    let bind=aj_rest()
+    aj_require(words.len()>1 && words[0]=="HIERARCHY",7140)?
+    let pos=1u64
+    let depth=0u64;let stack=[0u64;51]
+    for j in 0u64..51 {
+        while pos<words.len() && words[pos]=="}" {
+            aj_require(depth>0,7141)?
+            depth-=1;pos+=1
+        }
+        let root=j==0
+        aj_require(pos+12<=words.len() && (root || depth>0 && stack[depth-1]==aj_parent(j)),7142)?
+        aj_require(words[pos]==(if root {"ROOT"} else {"JOINT"}) && words[pos+1]==names[j] &&
+            words[pos+2]=="{" && words[pos+3]=="OFFSET" && words[pos+7]=="CHANNELS",7143)?
+        stack[depth]=j;depth+=1
+        let offset=scale(sub(bind[j],bind[aj_parent(j)]),100.0)
+        for k in 0u64..3 {
+            let cm=within(words[pos+4+k],-300.0,300.0)?
+            aj_require(absf(cm-axis(offset,k))<=0.001,7144)?
+        }
+        pos+=8
+        if root {
+            aj_require(pos+7<=words.len() && words[pos]=="6" && words[pos+1]=="Xposition" &&
+                words[pos+2]=="Yposition" && words[pos+3]=="Zposition",7145)?
+            pos+=4
+        } else {aj_require(words[pos]=="3",7146)?;pos+=1}
+        aj_require(words[pos]=="Zrotation" && words[pos+1]=="Xrotation" && words[pos+2]=="Yrotation",7147)?
+        pos+=3
+        if pos<words.len() && words[pos]=="End" {
+            aj_require(pos+8<=words.len() && words[pos+1]=="Site" && words[pos+2]=="{" &&
+                words[pos+3]=="OFFSET" && words[pos+7]=="}",7148)?
+            for k in 0u64..3 {let _=within(words[pos+4+k],-300.0,300.0)?}
+            pos+=8
+        }
+    }
+    aj_require(pos+depth==words.len(),7149)?
+    for i in pos..words.len() {aj_require(words[i]=="}",7150)?}
+}
+fn aj_bvh_pose(a:[str])->AjPose fails {std.Malformed} {
+    aj_require(a.len()==156,7151)?
+    let p=AjPose {root:scale(vec(within(a[0],-1000000.0,1000000.0)?,within(a[1],-1000000.0,1000000.0)?,
+        within(a[2],-1000000.0,1000000.0)?),0.01)}
+    for i in 0u64..51 {
+        let k=3+i*3
+        let z=aj_axis(V {z:1.0},within(a[k],-36000.0,36000.0)?)
+        let x=aj_axis(V {x:1.0},within(a[k+1],-36000.0,36000.0)?)
+        let y=aj_axis(V {y:1.0},within(a[k+2],-36000.0,36000.0)?)
+        p.q[i]=aj_unit(aj_mul(aj_mul(z,x),y))
+    }
+    p
+}
+fn aj_bvh(text:str)->AjClip fails {std.Malformed,std.Overflow} {
+    let c=AjClip {}
+    let header=std.bytes.Bytes.with_capacity(16384)
+    let phase=0u64;let count=0u64
+    for row in std.text.lines(text) {
+        let line=std.text.trim(row)
+        if line=="" {continue}
+        if phase==0 {
+            if line=="MOTION" {
+                let words=std.text.split_whitespace(header.to_str()?)
+                aj_header(words.view_of())?;phase=1
+            } else {
+                aj_require(header.len()+line.len()<=65536,7152)?
+                header.push_str(line);header.push_str(" ")
+            }
+            continue
+        }
+        aj_require(line.len()<=16384,7153)?
+        let a=std.text.split_whitespace(line)
+        if phase==1 {
+            aj_require(a.len()==2 && a[0]=="Frames:",7154)?
+            count=whole(a[1],2,7201)?;phase=2
+        } else if phase==2 {
+            aj_require(a.len()==3 && a[0]=="Frame" && a[1]=="Time:",7155)?
+            c.seconds=(count-1).to_f32()*within(a[2],0.00001,120.0)?
+            aj_require(c.seconds<=120.00001,7156)?
+            phase=3
+        } else {
+            let n=c.poses.len()
+            aj_require(n<count,7157)?
+            let p=aj_bvh_pose(a.view_of())?
+            if n>0 {for k in 0u64..51 {p.q[k]=aj_align(c.poses[n-1].q[k],p.q[k])}}
+            c.poses.push(p)
+        }
+    }
+    aj_require(phase==3 && c.poses.len()==count,7158)?
+    move c
+}
+fn aj_compare(a:AjClip,b:AjClip) fails {std.Malformed} {
+    aj_require(a.poses.len()==b.poses.len() && absf(a.seconds-b.seconds)<0.00002,7159)?
+    for i in 0u64..a.poses.len() {
+        let x=a.poses[i];let y=b.poses[i]
+        aj_require(length(sub(x.root,y.root))<0.00002,7160)?
+        for j in 0u64..51 {
+            let l=x.q[j];let r=aj_align(l,y.q[j])
+            aj_require(length(sub(l.v,r.v))+absf(l.w-r.w)<0.00002,7161)?
+        }
+    }
+}

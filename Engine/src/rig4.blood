@@ -6,6 +6,7 @@ const RIG4_LIMIT:u64=128
 @derive(Copy)
 struct Sole4 {index:u64,p:V}
 struct Rig4 {
+    shape37:bool=false,
     soles:Vec<Sole4> = [],ground:f32=0.0,
     rest:Vec<Joint> = [], names:Vec<str> = [], weights:Vec<Bind> = [],
     kind:u32=0, anchors:[V;36]=[V {};36]

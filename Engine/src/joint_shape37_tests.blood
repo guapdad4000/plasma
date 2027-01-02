@@ -1,0 +1,109 @@
+namespace plasma
+
+test "Joint sections preserve axes and endpoint motion on both sides" {
+    let up=V {z:1.0};let axis=V {x:1.0}
+    let origin=vec(0.42,-3.0,1.4)
+    for degrees in [0.0f32,45.0,90.0,130.0,-45.0,-90.0,-130.0,180.0] {
+        let down=joint_turn37(up,axis,rad(degrees))
+        let a=joint_section37(origin,up,down,axis,0.18,0.1,0.015)
+        let b=joint_section37(origin,up,down,axis,-0.18,0.1,0.015)
+        let m=joint_section37(origin,up,down,axis,0.0,0.1,0.015)
+        assert length(sub(a.center,add(origin,scale(up,0.18))))<0.000001
+        assert length(sub(b.center,sub(origin,scale(down,0.18))))<0.000001
+        assert length(sub(a.dir,up))<0.000002 && length(sub(b.dir,down))<0.000002
+        assert absf(length(m.dir)-1.0)<0.000001 && absf(dot(m.dir,up)-dot(m.dir,down))<0.000002
+        assert length(sub(m.center,origin))<0.0076
+    }
+}
+test "Joint sections commute with a rotated, scaled and translated rig" {
+    let r=rot(31.0,70.0,-28.0)
+    let off=vec(8.3,-0.7,1.04)
+    let up=V {z:1.0};let down=unit(vec(0.1,0.8,-0.62));let hint=V {x:1.0}
+    for i in 0u64..51 {
+        let s=(i.to_f32()-25.0)*0.006
+        let a=joint_section37(V {},up,down,hint,s,0.12,0.032)
+        let b=joint_section37(off,r.z,basis_mul(r,down),r.x,0.27*s,0.27*0.12,0.27*0.032)
+        assert length(sub(b.center,add(off,scale(basis_mul(r,a.center),0.27))))<0.000002
+        assert length(sub(b.dir,basis_mul(r,a.dir)))<0.000002
+    }
+}
+test "Joint rows preserve a sewn oval, both pins, and a deliberate inner fold" {
+    let strip=[V {};357]
+    let fix=[JointRow37 {};21]
+    for angle in [0.0f32,45.0,-45.0,90.0,130.0,-130.0] {
+        let lower=rot(angle,0.0,0.0)
+        for k in 0u64..21 {
+            let t=(10.0-k.to_f32())*0.01
+            for j in 0u64..17 {
+                let a=(j%16).to_f32()*PI/8.0
+                let point=vec(0.025*a.cos(),0.042*a.sin(),t)
+                strip[k*17+j]=if t<0.0 {basis_mul(lower,point)} else {point}
+            }
+        }
+        let ok=joint_rows37(strip,17,10,10,mut fix)
+        if angle==0.0 {assert !ok;continue}
+        assert ok
+        let last=V {z:1.0}
+        for k in 0u64..21 {
+            let row=fix[k];let a=k*17
+            assert joint_rigid37(row.r)
+            let first=joint_point37(row,strip[a])
+            let end=joint_point37(row,strip[a+16])
+            assert length(sub(first,end))<0.000001
+            assert absf(length(sub(first,joint_point37(row,strip[a+8])))-0.05)<0.000002
+            if k==0 || k==20 {assert length(sub(first,strip[a]))==0.0}
+            let dir=basis_mul(row.r,if k>10 {lower.z} else {V {z:1.0}})
+            assert dot(last,dir)>0.96
+            last=dir
+        }
+    }
+}
+test "Joint rows refuse degenerate geometry, invalid ranges and unrelated patches" {
+    let grid=[V {};121]
+    let rows=[JointRow37 {};11]
+    assert !joint_rows37(grid,11,5,4,mut rows)
+    assert !joint_rows37(grid,11,9,5,mut rows)
+    assert !joint_rows37(grid,12,5,5,mut rows)
+    assert !joint_rows37(grid,11,5,1,mut rows)
+    assert courier_mid37(69,31,1426,8,1,54)==19
+    assert courier_mid37(94,31,1271,8,1,54)==16
+    assert courier_mid37(72,31,1426,8,1,54)==0
+    assert courier_mid37(69,31,1426,8,1,53)==0
+    assert courier_mid37(94,30,1271,8,1,54)==0
+    assert courier_mid37(94,31,1271,1,1,54)==0
+    assert courier_mid37(94,31,1271,8,0,54)==0
+}
+test "Joint track requires whole GG11 frames and right-handed rigid transforms" {
+    let d=std.bytes.Bytes.with_capacity(16+328*48)
+    for word in [0x31314747u32,1u32,328u32,101u32] {d.push_u32_le(word)}
+    for i in 0u64..328 {
+        put_vector(mut d,V {x:1.0});put_vector(mut d,V {y:1.0})
+        put_vector(mut d,V {z:1.0});put_vector(mut d,V {})
+    }
+    assert courier_frames37(d.view_of())?==1
+    assert try {let _=courier_frames37(d.view_of()[0..15])?;false} catch {std.Malformed {..}=>true}
+    assert try {let _=courier_frames37(d.view_of()[0..1000])?;false} catch {std.Malformed {..}=>true}
+    assert !joint_rigid37(Basis {x:V {x:-1.0}})
+    assert !joint_rigid37(Basis {y:vec(0.2,1.0,0.0)})
+    assert !joint_rigid37(Basis {z:V {z:0.9}})
+}
+
+test "Joint playback follows the GG11 cuff, toe and fingertip slots and checks patch size" {
+    let d=std.bytes.Bytes.with_capacity(328*48)
+    for i in 0u64..328 {
+        put_vector(mut d,V {x:1.0});put_vector(mut d,V {y:1.0})
+        put_vector(mut d,V {z:1.0});put_vector(mut d,V {x:0.001*i.to_f32()})
+    }
+    let p=courier_origin37()
+    let grid=[p;169]
+    courier_play37(d.view_of(),85,13,p,mut grid)?
+    assert absf(grid[0].x-p.x-0.315)<0.000002 && absf(grid[168].x-p.x-0.327)<0.000002
+    let cuff=[p;2]
+    courier_play37(d.view_of(),70,2,p,mut cuff)?
+    assert absf(cuff[0].x-p.x-0.051)<0.000002
+    courier_play37(d.view_of(),95,2,p,mut cuff)?
+    assert absf(cuff[1].x-p.x-0.056)<0.000002
+    assert try {courier_play37(d.view_of(),69,31,p,mut cuff)?;false} catch {std.Malformed {..}=>true}
+    assert try {courier_play37(d.view_of(),101,2,p,mut cuff)?;false} catch {std.Malformed {..}=>true}
+    assert try {courier_play37(d.view_of()[0..48],0,2,p,mut cuff)?;false} catch {std.Malformed {..}=>true}
+}

@@ -1,0 +1,75 @@
+namespace plasma
+
+fn aj_median(mut values:[f32])->f32 {
+    for k in 1u64..values.len() {
+        let v=values[k]
+        let j=k
+        while j>0 && values[j-1]>v {values[j]=values[j-1];j-=1}
+        values[j]=v
+    }
+    values[values.len()/2]
+}
+fn aj_delta(a:Basis,b:Basis)->f32 {
+    let trace=dot(a.x,b.x)+dot(a.y,b.y)+dot(a.z,b.z)
+    hi(-1.0,lo(1.0,0.5*(trace-1.0))).acos()*(180.0/PI)
+}
+fn aj_still_hand(a:AjWorld,b:AjWorld,h:u64)->f32 {
+    let palm=aj_delta(a.basis[h],b.basis[h])
+    if palm<20.0 {return 0.0}
+    let turn=[0.0f32;5]
+    for digit in 0u64..5 {
+        let j=h+1+3*digit
+        turn[digit]=aj_delta(a.basis[j],b.basis[j])
+    }
+    let mid=aj_median(mut turn)
+    if mid<=palm*0.30 {palm-mid} else {0.0f32}
+}
+fn aj_contact_edge(a:AjStudy,i:u64,j:u64)->bool {
+    if j<43 {return false}
+    let mask=if j<47 {7u32} else {56u32}
+    for k in 0u64..7 {
+        if i+k<4 || i+k>=a.steady.len()+3 {continue}
+        if (a.steady[i+k-3]&mask)!=(a.steady[i+k-4]&mask) {return true}
+    }
+    false
+}
+fn aj_jointstudy(mut a:AjStudy) {
+    let n=a.worlds.len()
+    for i in 0u64..n {
+        for t in [7u64,14u64,22u64,36u64,54u64] {
+            if i<t {continue}
+            for h in [8u64,27u64] {
+                let gap=aj_still_hand(a.worlds[i-t],a.worlds[i],h)
+                aj_high(mut a.follow,gap,i,h)
+            }
+        }
+    }
+    let rest=aj_rest()
+    let distance=Vec.filled(n,0.0f32)
+    let positions=Vec.filled(n,V {})
+    for k in 0u64..64 {
+        let tips=[4u64,11u64,14u64,17u64,20u64,23u64,30u64,33u64,36u64,39u64,42u64,46u64,50u64]
+        let j=if k<51 {k} else {tips[k-51]}
+        let tip=if k<51 {V {}} else if j==4 {V {y:0.14}} else if j>=46 {V {z:0.06}}
+            else {scale(unit(sub(rest[j],rest[aj_parent(j)])),0.017)}
+        for i in 0u64..n {
+            let w=a.worlds[i]
+            positions.items.set(i,add(w.point[j],basis_mul(w.basis[j],tip)))
+        }
+        for i in 2u64..(n-2) {
+            let mid=positions[i]
+            let x=add(sub(positions[i-1],mid),sub(positions[i+1],mid))
+            let y=add(sub(positions[i-2],mid),sub(positions[i+2],mid))
+            distance.items.set(i,length(sub(scale(x,4.0),y))/6.0)
+        }
+        for i in 2u64..(n-2) {
+            let diff=distance[i]
+            if diff<=a.pop.value || aj_contact_edge(a,i,j) {continue}
+            let sample=[0.0f32;17]
+            for b in 0u64..17 {
+                if i+b>=8 && i+b<n+8 {sample[b]=distance[i+b-8]}
+            }
+            if diff>=4.0*aj_median(mut sample) {aj_high(mut a.pop,diff,i,j)}
+        }
+    }
+}

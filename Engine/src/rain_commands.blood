@@ -1,7 +1,7 @@
 namespace plasma
 
 fn rain_help() needs {std.sys.Stdio} fails {std.sys.IoError} {
-    std.sys.Stdio.write_out("  plasma rainline check                                     (headless physics tests)\n  plasma rainline PLAN.rain audit [FRAME]                   (JSON measurements)\n  plasma rainline PLAN.rain events [FRAME]                  (NDJSON, 48 kHz cue positions)\n  plasma rainline PLAN.rain inspect FRAME X Z               (one surface cell)\n  plasma rainline PLAN.rain save FRAME STATE.rls            (atomic checkpoint)\n  plasma rainline PLAN.rain map FRAME FILE.png              (surface inspector)\n  plasma rainline PLAN.rain still FRAME FILE.png            (street study, 1600x900)\n  plasma rainline PLAN.rain movie WIDTH FIRST COUNT         (16:9, RGB24 stdout)\n  Options after an action: --actor SHOT.p4 INDEX   --from STATE.rls\n                          --branch clear|parked|calm|cold|locked\n")?
+    std.sys.Stdio.write_out("  plasma rainline check                                     (headless physics tests)\n  plasma rainline PLAN.rain audit [FRAME]                   (JSON measurements)\n  plasma rainline PLAN.rain events [FRAME]                  (NDJSON, 48 kHz cue positions)\n  plasma rainline PLAN.rain inspect FRAME X Z               (one surface cell)\n  plasma rainline PLAN.rain save FRAME STATE.rls            (atomic checkpoint)\n  plasma rainline PLAN.rain map FRAME FILE.png              (surface inspector)\n  plasma rainline PLAN.rain still FRAME FILE.png            (street study, 1600x900)\n  plasma rainline PLAN.rain movie WIDTH FIRST COUNT         (16:9, RGB24 stdout)\n  Options after an action: --actor SHOT.p4 INDEX   --from STATE.rls\n                          --branch clear|parked|calm|cold|locked\n  Still and movie: --relief MATERIAL (road)  --walk MATERIAL (sidewalk)\n                   --quality flat|normal|high|macro\n")?
 }
 
 fn rain_self_check() fails {std.Malformed} {
@@ -36,7 +36,8 @@ fn rain_self_check() fails {std.Malformed} {
 
 struct RainRequest {
     actor:str="",index:u64=0,resume:str="",branch:str="",output:str="",frame:u64=0,point:V=V {},
-    width:u64=1600,count:u64=1
+    width:u64=1600,count:u64=1,
+    surface:str="",walk:str="",quality:u32=RELIEF_HIGH
 }
 fn rain_request(args:[str],frames:u64)->RainRequest fails {std.Malformed,std.Overflow} {
     rain_demand(args.len()>=3 && frames>0,4360)?
@@ -55,6 +56,7 @@ fn rain_request(args:[str],frames:u64)->RainRequest fails {std.Malformed,std.Ove
         req.frame=whole(args[3],0,frames-1)?;req.output=args[4].clone();i=5
         rain_demand(std.text.ends_with(req.output,if op=="save" {".rls"} else {".png"}),4361)?
     } else {fail std.Malformed {at:4362}}
+    let qualitySet=false
     while i<n {
         if args[i]=="--actor" && req.actor=="" && i+2<n {
             req.actor=args[i+1].clone();req.index=whole(args[i+2],0,65535)?;i+=3
@@ -65,8 +67,15 @@ fn rain_request(args:[str],frames:u64)->RainRequest fails {std.Malformed,std.Ove
         } else if args[i]=="--branch" && req.branch=="" && i+1<n {
             req.branch=args[i+1].clone();i+=2
             rain_demand(req.branch!="",4365)?
+        } else if (op=="movie" || op=="still") && i+1<n && args[i+1]!="" {
+            if args[i]=="--relief" && req.surface=="" {req.surface=args[i+1].clone()}
+            else if args[i]=="--walk" && req.walk=="" {req.walk=args[i+1].clone()}
+            else if args[i]=="--quality" && !qualitySet {req.quality=relief_quality(args[i+1])?;qualitySet=true}
+            else {fail std.Malformed {at:i}}
+            i+=2
         } else {fail std.Malformed {at:i}}
     }
+    rain_demand(!qualitySet || req.surface!="" || req.walk!="",4373)?
     move req
 }
 fn rain_branch(mut r:Rainline,variant:str) fails {std.Malformed} {
@@ -119,7 +128,7 @@ fn rain_command(args:[str]) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoEr
     let r=rain_load_world(p,key,req)?
     rain_branch(mut r,req.branch)?
     let op=args[2]
-    let camera=RainCamera {}
+    let camera=RainCamera {surface:relief_bind(req.surface)?,walk:relief_bind(req.walk)?,quality:req.quality}
     for k in 0u64..req.count {
         let frame=req.frame+k
         if req.actor!="" {rain_seek_actor(mut r,p,scene.objects[req.index],frame)?}
@@ -143,7 +152,7 @@ fn rain_command(args:[str]) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoEr
         rain_png(rgb.view_of(),1280,880,req.output)?
     }
     if op=="still" {
-        let rgb=rain_still(r,p,mut scene,req.index,1600,900)?
+        let rgb=rain_picture(mut camera,r,p,mut scene,req.index,1600,900)?
         rain_png(rgb.view_of(),1600,900,req.output)?
     }
     if op=="save" {

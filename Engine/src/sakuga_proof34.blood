@@ -1,0 +1,108 @@
+namespace plasma
+
+// Headless timing proof. The actual scene owns its geometry, depth mask and
+// light. Use the same exposure packets here, on a moving registration target.
+priv fn side_proof34(a:V,b:V,x:f32,y:f32)->f32 {
+    let dx=b.x-a.x;let dy=b.y-a.y
+    (dx*(y-a.y)-dy*(x-a.x))/hi(0.000001,(dx*dx+dy*dy).sqrt())
+}
+priv fn distance_proof34(a:V,b:V,c:V,x:f32,y:f32)->f32 {
+    let u=x-a.x;let v=y-a.y
+    if a.z<0.5 {
+        let dx=b.x-a.x;let dy=b.y-a.y
+        let f=sat((u*dx+v*dy)/hi(dx*dx+dy*dy,0.000000001))
+        return (sq(u-f*dx)+sq(v-f*dy)).sqrt()-mixf(b.z,c.x,f)
+    }
+    if a.z<1.5 {
+        let cs=b.z.cos();let sn=b.z.sin()
+        let r=lo(b.x,b.y)
+        let d=((sq((u*cs+v*sn)/b.x)+sq((v*cs-u*sn)/b.y)).sqrt()-1.0)*r
+        if c.x>=r {return d}
+        return absf(d)-c.x*0.5
+    }
+    let s=side_proof34(a,b,x,y);let t=side_proof34(b,c,x,y);let w=side_proof34(c,a,x,y)
+    lo(hi(s,hi(t,w)),-lo(s,lo(t,w)))
+}
+priv fn ink_proof34(p:Plate34,x:f32,y:f32,aa:f32)->V {
+    let r=(x*x+y*y).sqrt()
+    let wave=p.data[4]
+    let pulse=p.data[11]
+    let d=p.data[0].y
+    let rim=absf(r-wave.z)
+    let base=mix(p.data[6],p.data[7],sat(0.38+0.31*x-0.58*y))
+    let dye=mix(base,p.data[8],wave.y*0.55*smooth(0.79,0.01,r))
+    let edge=smooth(aa+0.007*wave.y,0.0,rim)
+    dye=mix(dye,p.data[9],edge)
+    let halo=1.0/(1.0+sq((rim+0.001)*42.0))
+    dye=add(dye,scale(p.data[8],halo*0.32))
+    // Fourteen curved, tapered nibs. Geometry and polarity change once per drawing.
+    for j in 0u64..14 {
+        let a=p.data[12+2*j];let b=p.data[13+2*j]
+        let u=x*a.x+y*a.y
+        if u<a.z || u>b.x {continue}
+        let t=(u-a.z)/(b.x-a.z)
+        let dist=absf(y*a.x-x*a.y-b.z*t*(1.0-t)*4.0)
+        let w=b.y*4.0*t*sq(1.0-t)
+        let lit=if j%3==0 {p.data[5]} else if j%2==0 {p.data[9]} else {p.data[8]}
+        dye=mix(dye,lit,smooth(w+aa,w-aa,dist))
+    }
+    let nucleus=mix(p.data[10],p.data[5],if d==3.0 || d==5.0 {0.93f32} else {0.0f32})
+    dye=mix(dye,nucleus,smooth(pulse.x+aa,pulse.x-aa,r))
+    for j in 0u64..p.used {
+        let n=40+j*3
+        let c=p.data[n+2]
+        let dist=distance_proof34(p.data[n],p.data[n+1],c,x,y)
+        let color=p.data[5+c.z.to_u64()]
+        if dist>0.0 && c.z>=3.0 {dye=add(dye,scale(color,0.27/(1.0+sq(dist*108.0))))}
+        dye=mix(dye,color,smooth(aa,-aa,dist))
+    }
+    dye
+}
+fn sakuga_picture34(track:[Impact34],f:u64,w:u64,h:u64,mut rgb:Vec<u8>) fails {std.Malformed} {
+    let key=[V {};16]
+    key[2].x=1.0;key[3].y=1.0;key[4].z=1.0;key[5].x=0.5
+    recoil34(track,f,mut key)
+    let aspect=w.to_f32()/h.to_f32()
+    let p=plate34(track,f,key,aspect)?
+    let inv=1.0/h.to_f32()
+    let live=p.data[0].x>0.0
+    let s=if live {1.0/p.data[1].z} else {1.0f32}
+    let center=vec(0.5,0.5,0.0)
+    let age=60.0f32
+    let axis=V {x:1.0}
+    for c in track {
+        if duration34(c)==0 {continue}
+        let t=f.to_f32()-(c.tick-c.ink_delay).to_f32()
+        if absf(t)<absf(age) {
+            age=t;center=c.point;axis=vec(rad(c.degrees).cos(),rad(c.degrees).sin(),0.0)
+        }
+    }
+    // Two opposed registration wedges meet on the contact tick. The camera
+    // responds one tick later. No hidden camera offset on a quiet sheet.
+    let gap=lo(1.4,if age<0.0 {-0.069*age} else {0.033*age})
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let u=(x.to_f32()+0.5)/w.to_f32()
+            let v=1.0-(y.to_f32()+0.5)*inv
+            let dx=(u-center.x)*aspect+key[4].x
+            let dy=v-center.y+key[4].y
+            let a=dx*axis.x+dy*axis.y;let b=dy*axis.x-dx*axis.y
+            let r=(a*a+b*b).sqrt()
+            let stock=mix(vec(0.003,0.006,0.017),vec(0.021,0.055,0.096),smooth(0.81,0.0,r))
+            let ring=absf(fract(r*5.0+0.5)-0.5)
+            stock=add(stock,scale(vec(0.04,0.14,0.18),smooth(0.011,0.0,ring)))
+            let delta=absf(a)-gap
+            let wedge=hi(hi(absf(b)-delta*0.36,delta-0.33),absf(b)-0.056)
+            let metal=if a<0.0 {vec(0.96,0.21,0.036)} else {vec(0.072,0.69,0.85)}
+            stock=mix(stock,scale(metal,if b>0.0 {1.0f32} else {0.42f32}),smooth(inv,-inv,wedge))
+            if live {
+                let ix=(u-p.data[1].x)*aspect*s;let iy=(v-p.data[1].y)*s
+                stock=mix(stock,ink_proof34(p,ix,iy,inv*s),p.data[0].x)
+            }
+            let i=3*(y*w+x)
+            rgb[i]=relief_colour_byte(stock.x)
+            rgb[i+1]=relief_colour_byte(stock.y)
+            rgb[i+2]=relief_colour_byte(stock.z)
+        }
+    }
+}

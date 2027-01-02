@@ -1,0 +1,137 @@
+namespace plasma
+
+@derive(Copy)
+struct WitPoint {p:V,color:V}
+struct WitFilm {w:u64,h:u64,z:Vec<f32>,rgb:Vec<V>,plate:bool=false}
+fn wit_floor(path:str,tick:u64,p:V) needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.Overflow,std.sys.IoError} {
+    let mesh=load_wavefront(path)?
+    let y= -100001.0f32;let n=V {}
+    for tri in mesh.faces {
+        let a=mesh.points[tri.a.to_u64()].p
+        let b=sub(mesh.points[tri.b.to_u64()].p,a);let c=sub(mesh.points[tri.c.to_u64()].p,a)
+        let normal=unit(cross(b,c))
+        if absf(normal.y)<0.5 {continue}
+        let q=sub(p,a);let det=b.x*c.z-b.z*c.x
+        let u=(q.x*c.z-q.z*c.x)/det;let v=(b.x*q.z-b.z*q.x)/det
+        let h=a.y+u*b.y+v*c.y
+        if u>=0.0 && v>=0.0 && u+v<=1.0 && h<=p.y+0.05 && h>y {
+            y=h;n=if normal.y<0.0 {scale(normal,-1.0)} else {normal}
+        }
+    }
+    rain_demand(y> -100001.0,6040)?
+    let bus=rain_contacts(1)
+    rain_contact(mut bus,0,tick,0,RainTouch {body:1,surface:1,p:vec(p.x,y,p.z),n,active:p.y-y<=0.01})?
+    let events=bus.events.len();let gap=p.y-y
+    std.sys.Stdio.write_out("floor_y=$y clearance=$gap rainline_events=$events\n")?
+}
+fn wit_pixel(c:WitnessCam,p:V,n:V,color:V)->WitPoint {
+    let warm=sat((5600.0-c.kelvin)/3700.0)
+    let tint=vec(1.0+0.16*warm,1.0,1.0-0.33*warm)
+    let gain=hi(0.36,lo(1.6,(c.lux*0.001).sqrt()))
+    let light=0.65+0.48*hi(0.0,dot(n,vec(-0.4,0.46,0.79)))
+    WitPoint {p:wit_project(c,p),color:scale(mul(color,tint),gain*light)}
+}
+fn wit_tri(mut film:WitFilm,a:WitPoint,b:WitPoint,c:WitPoint,mask:bool) {
+    let p=a.p;let q=b.p;let r=c.p
+    if p.z<=0.0 || q.z<=0.0 || r.z<=0.0 {return}
+    let x=sub(q,p);let y=sub(r,p);let det=x.x*y.y-x.y*y.x
+    if absf(det)<0.000001 {return}
+    let left=hi(0.0,lo(p.x,lo(q.x,r.x)));let top=hi(0.0,lo(p.y,lo(q.y,r.y)))
+    let right=lo(film.w.to_f32(),hi(p.x,hi(q.x,r.x))+1.0)
+    let bottom=lo(film.h.to_f32(),hi(p.y,hi(q.y,r.y))+1.0)
+    if left>=right || top>=bottom {return}
+    for j in top.to_u64()..bottom.to_u64() {
+        for i in left.to_u64()..right.to_u64() {
+            let dx=i.to_f32()+0.5-p.x;let dy=j.to_f32()+0.5-p.y
+            let u=(dx*y.y-dy*y.x)/det;let v=(x.x*dy-x.y*dx)/det
+            if u<0.0 || v<0.0 || u+v>1.0 {continue}
+            let k=j*film.w+i
+            let d=(1.0-u-v)/p.z;let e=u/q.z;let f=v/r.z
+            let z=1.0/(d+e+f)
+            if z<film.z[k] {
+                film.z[k]=z
+                if !mask {film.rgb[k]=scale(add(scale(a.color,d),add(scale(b.color,e),scale(c.color,f))),z)}
+            }
+        }
+    }
+}
+fn wit_actor(mut film:WitFilm,c:WitnessCam,rig:WitRig,origin:V,d:[u8]) fails {std.Malformed} {
+    let f=wit_legacy(rig)
+    let r=RainRead {}
+    rain_demand(rain_get_u32(mut r,d)==0x31434157 && d.len()>16,6041)?
+    while r.at<d.len() {
+        let n=rain_get_u32(mut r,d).to_u64();let m=rain_get_u32(mut r,d).to_u64();let morph=rain_get_u32(mut r,d)
+        rain_demand(n>0 && m>0 && (morph<=2 || morph==52) && r.at+n*(if morph==2 {76u64} else {36+12*(if morph==1 {3u64} else {morph.to_u64()})})+m*12<=d.len(),6042)?
+        let points:Vec<WitPoint> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let p=rain_xyz(mut r,d);let normal=rain_xyz(mut r,d);let color=rain_xyz(mut r,d)
+            if morph==1 {for weight in [f.x,f.y,f.z] {p=add(p,scale(rain_xyz(mut r,d),weight))}}
+            if morph==2 {
+                let smile=rain_xyz(mut r,d);let blink=rain_xyz(mut r,d);let jaw=rain_xyz(mut r,d)
+                let mat=rain_get_u32(mut r,d)
+                rain_demand(mat>=60 && mat<=67,6104)?
+                p=pearl_pose(p,mat,smile,blink,jaw,rig.v)
+                if mat==63 {color=vec(0.58,0.20,0.22)}
+            }
+            if morph==52 {
+                for k in 0u64..52 {p=add(p,scale(rain_xyz(mut r,d),rig.v[k]))}
+            }
+            rain_demand(!r.bad && valid_v(p) && valid_v(normal) && valid_v(color),6043)?
+            points.push(wit_pixel(c,add(origin,p),normal,color))
+        }
+        for i in 0u64..m {
+            let x=rain_get_u32(mut r,d).to_u64();let y=rain_get_u32(mut r,d).to_u64();let z=rain_get_u32(mut r,d).to_u64()
+            rain_demand(x<n && y<n && z<n,6044)?
+            wit_tri(mut film,points[x],points[y],points[z],false)
+        }
+    }
+}
+fn wit_render(root:str,room:str,tick:u64,frame:u64,w:u64,h:u64,actor:str,out:str,source:WitnessCam,rig:WitRig,time:f64) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    // Resolve fine groom and eyelash geometry at four subpixel positions.
+    let ss=if w*h<=2304000 {2u64} else {1u64}
+    let c=source.clone()
+    c.fx*=ss.to_f32();c.fy*=ss.to_f32();c.cx*=ss.to_f32();c.cy*=ss.to_f32()
+    let size=w*h*ss*ss
+    let film=WitFilm {w:w*ss,h:h*ss,z:Vec.filled(size,1000000.0f32),rgb:Vec.filled(size,vec(0.18,0.21,0.25))}
+    let plate=if std.sys.Fs.exists("$root/plates/$frame.rgb")? {"$root/plates/$frame.rgb"} else {"$root/$tick.rgb"}
+    if std.sys.Fs.exists(plate)? {
+        let d=std.sys.Fs.read_regular_bounded(plate,w*h*3)?
+        rain_demand(d.len()==w*h*3,6045)?
+        film.plate=true
+        for k in 0u64..size {
+            let i=k/film.w/ss*w+(k%film.w)/ss
+            film.rgb[k]=scale(vec(d.view_of()[i*3].to_f32(),d.view_of()[i*3+1].to_f32(),d.view_of()[i*3+2].to_f32()),1.0/255.0)}
+    }
+    wit_depth(mut film,root,time)?
+    for path in [room.clone(),wit_prop(root)?] {
+        if !std.sys.Fs.exists(path)? {continue}
+        let mesh=load_wavefront(path)?
+        let mask=path==room && film.plate
+        let pts:Vec<WitPoint> = []
+        for v in mesh.points {pts.push(wit_pixel(c,v.p,v.n,if path==room {splat(0.54)} else {vec(0.92,0.59,0.25)}))}
+        for tri in mesh.faces {wit_tri(mut film,pts[tri.a.to_u64()],pts[tri.b.to_u64()],pts[tri.c.to_u64()],mask)}
+    }
+    if actor!="-" {
+        let d=std.sys.Fs.read_regular_bounded(actor,268435456)?
+        let anchor=V {}
+        if std.sys.Fs.exists("$root/anchor.csv")? {
+            let line=read4("$root/anchor.csv",256)?
+            let xyz=std.text.split(std.text.trim(line),",")
+            rain_demand(xyz.len()==3,6046)?
+            anchor=wit_xyz(xyz.view_of(),0)?
+        }
+        wit_actor(mut film,c,rig,anchor,d.view_of())?
+    }
+    let rgb=std.bytes.Bytes.with_capacity(w*h*3)
+    for i in 0u64..w*h {
+        let j=i/w*ss*film.w+i%w*ss
+        let pixel=film.rgb[j]
+        if ss==2 {pixel=scale(add(add(pixel,film.rgb[j+1]),add(film.rgb[j+film.w],film.rgb[j+film.w+1])),0.25)}
+        for value in [pixel.x,pixel.y,pixel.z] {rgb.push_byte((sat(value)*255.0+0.5).to_u8())}}
+    rain_png(rgb.view_of(),w,h,out)?
+}
+
+fn wit_prop(root:str)->str needs {std.sys.Fs} fails {std.sys.IoError} {
+    if std.sys.Fs.exists("$root/prop.obj")? {return "$root/prop.obj"}
+    "$root/scan/object/model.obj"
+}

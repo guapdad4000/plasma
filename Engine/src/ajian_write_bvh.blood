@@ -1,0 +1,64 @@
+namespace plasma
+
+// Express Z-X-Y in the (Y, X, -Z) basis and reuse the editor's continuous
+// Z-Y-X decomposition. The previous sample decides the nearest full turn.
+fn aj_zxy(q:AjQ,prev:V)->V {
+    let v=q.v
+    let r=aj_basis(AjQ {v:vec(v.y,v.x,-v.z),w:q.w})
+    let yxz=rig4_euler(r,vec(prev.z,prev.y,-prev.x))
+    vec(-yxz.z,yxz.y,yxz.x)
+}
+fn aj_triplet(p:V)->str {
+    let x=p.x;let y=p.y;let z=p.z
+    "$x $y $z"
+}
+fn aj_bvh_header(mut out:std.bytes.Bytes) {
+    let bind=aj_rest();let names=std.text.split_whitespace(AJ_NAMES)
+    let space=["","  ","    ","      ","        ","          ","            ","              ","                ","                  ","                    ","                      "]
+    let depth=0u64;let stack=[0u64;51]
+    out.push_str("HIERARCHY\n")
+    for j in 0u64..51 {
+        let h=aj_parent(j)
+        while depth>0 && stack[depth-1]!=h {
+            depth-=1;let margin=space[depth]
+            out.push_str("$margin}\n")
+        }
+        let pre=space[depth];let kind=if j==0 {"ROOT"} else {"JOINT"}
+        let name=names[j]
+        let offset=aj_triplet(scale(sub(bind[j],bind[h]),100.0))
+        let channel=if j==0 {"6 Xposition Yposition Zposition"} else {"3"}
+        out.push_str("$pre$kind $name\n$pre{\n$pre  OFFSET $offset\n$pre  CHANNELS $channel Zrotation Xrotation Yrotation\n")
+        stack[depth]=j;depth+=1
+        if j==50 || aj_parent(j+1)!=j {
+            let tip=if j==4 {V {y:14.0}} else if j==46 || j==50 {V {z:6.0}} else {scale(unit(sub(bind[j],bind[h])),1.7)}
+            let txt=aj_triplet(tip)
+            out.push_str("$pre  End Site\n$pre  {\n$pre    OFFSET $txt\n$pre  }\n")
+        }
+    }
+    while depth>0 {depth-=1;let margin=space[depth];out.push_str("$margin}\n")}
+}
+fn aj_write_bvh(c:AjClip,e:AjEdit)->std.bytes.Bytes fails {std.Malformed} {
+    // Preserve the source clock by default. Retimed takes use the same
+    // nearest 60 Hz key count as the JSON and glTF exporters.
+    let keep=e.start==0.0 && e.end==c.seconds && e.speed==1.0 && e.yaw==0.0 && !e.reverse && !e.in_place && !e.center
+    let n=if keep {c.poses.len()} else {aj_ticks(e)}
+    let dt=aj_seconds(e)/(n-1).to_f32()
+    aj_require(dt>=0.00001,7155)?
+    let out=std.bytes.Bytes.with_capacity(n*1650+12000)
+    aj_bvh_header(mut out)
+    out.push_str("MOTION\nFrames: $n\nFrame Time: $dt\n")
+    let angles=[V {};51]
+    for i in 0u64..n {
+        let p=if keep {c.poses[i]} else {aj_sample(c,e,i)}
+        out.push_str(aj_triplet(scale(p.root,100.0)))
+        for j in 0u64..51 {
+            let a=aj_zxy(p.q[j],angles[j])
+            aj_require(absf(a.x)<=36000.0 && absf(a.y)<=36000.0 && absf(a.z)<=36000.0,7161)?
+            angles[j]=a
+            out.push_str(" ");out.push_str(aj_triplet(a))
+        }
+        out.push_str("\n")
+    }
+    aj_require(out.len()<=16777216,7153)?
+    move out
+}

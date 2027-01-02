@@ -1,0 +1,73 @@
+namespace plasma
+
+// The filtered normal controls the light lobe. Self-occlusion modulates
+// direct light only: no double darkening of the ambient or sky reflection.
+fn relief_specular(n:V,eye:V,l:V,rough:f32)->f32 {
+    let ndl=sat(dot(n,l));let ndv=sat(dot(n,eye))
+    if ndl<=0.0 || ndv<=0.0 {return 0.0}
+    let halfway=unit(add(l,eye))
+    let ndh=sat(dot(n,halfway))
+    let alpha=sq(hi(0.19,rough))
+    let d=sq(alpha)/(PI*sq(1.0+sq(ndh)*(sq(alpha)-1.0)))
+    let k=0.5*alpha
+    let vis=0.25/(mixf(ndl,1.0,k)*mixf(ndv,1.0,k))
+    let fresnel=0.039+0.961*p5(1.0-sat(dot(eye,halfway)))
+    lo(3.0,d*vis*fresnel*ndl)
+}
+fn relief_light(m:ReliefMap,h:ReliefHit,eye:V,sun:V,wet:f32)->V {
+    let n=h.normal
+    let visibility=relief_visibility(m,h,sun)
+    let damp=sat(wet)
+    let rough=mixf(h.rough,0.23,damp*0.88)
+    let albedo=scale(h.color,1.0-0.34*damp)
+    let cavity=1.0-h.weight*0.68*h.down
+    let sky=scale(vec(0.40,0.51,0.675),(0.27+0.73*n.z)*cavity)
+    let sunColor=mix(vec(1.0,0.57,0.26),vec(1.0,0.942,0.81),ease(0.0,0.7,sun.z))
+    let power=visibility*ease(0.0,0.095,sun.z)
+    let diffuse=scale(sunColor,2.13*sat(dot(n,sun))*power)
+    let spec=relief_specular(n,eye,sun,rough)
+    let direct=scale(sunColor,1.93*spec*power)
+    let mirror=reflect(neg(eye),n)
+    let sheen=p5(1.0-sat(dot(n,eye)))
+    let strip=bell((mirror.x+0.27)/(0.044+0.38*rough))*ease(-0.18,0.59,mirror.y)
+    let rim=(0.035+0.48*sheen)*cavity*sq(1.0-rough)*ease(-0.18,0.48,mirror.z)
+    let reflected=scale(vec(0.65,0.82,1.0),rim*(0.93+5.4*strip))
+    add(mul(albedo,add(sky,diffuse)),add(direct,reflected))
+}
+
+fn relief_direction(yaw:f32,elevation:f32)->V {
+    let a=rad(yaw);let b=rad(elevation)
+    vec(a.sin()*b.cos(),a.cos()*b.cos(),b.sin())
+}
+struct ReliefStudy {
+    m:ReliefMap,quality:u32,sun:V,eye:V,right:V,up:V,center:V,
+    aspect:f32,wet:f32,zoom:f32,tick:u32,split:u64=0
+}
+fn relief_study(move m:ReliefMap,opts:ReliefOptions)->ReliefStudy {
+    let dir=relief_direction(opts.yaw,opts.pitch)
+    let b=vec(-dir.x,-dir.y,dir.z)
+    let right=unit(cross(V {z:1.0},b))
+    let distance=m.size.width*0.94/opts.zoom
+    let center=vec(m.size.width*0.504,m.size.height*0.48,0.0)
+    ReliefStudy {m:move m,quality:opts.quality,sun:relief_direction(opts.sun,opts.elevation),
+        eye:add(center,scale(b,distance)),right,up:cross(b,right),center,
+        aspect:opts.w.to_f32()/opts.h.to_f32(),wet:opts.wet,zoom:opts.zoom,tick:opts.tick}
+}
+impl Shader for ReliefStudy {
+    fn shade(st:ReliefStudy,i:u64,j:u64,size:u64,s:Samples)->V {
+        let x=(i.to_f32()+at(s,0))/size.to_f32()-st.aspect*0.5
+        let y=0.5-(j.to_f32()+at(s,1))/size.to_f32()
+        let span=st.m.size.width*0.56/st.zoom
+        let delta=add(scale(st.right,x*span),scale(st.up,y*span))
+        let view=unit(sub(st.eye,add(st.center,delta)))
+        if view.z<=0.0001 {return vec(0.46,0.56,0.68)}
+        let distance=st.eye.z/view.z
+        let p=sub(st.eye,scale(view,distance))
+        let q=ReliefQuery {p,view,footprint:distance*0.596/size.to_f32(),
+                            phase:relief_phase(s.pixel^s.step,st.tick),quality:if i<st.split {RELIEF_FLAT} else {st.quality}}
+        let hit=relief_sample(st.m,q)
+        let c=relief_light(st.m,hit,view,st.sun,st.wet)
+        let mist=0.73*ease(3.3,22.0,distance/st.m.size.width)
+        mix(c,vec(0.46,0.56,0.68),mist)
+    }
+}

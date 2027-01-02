@@ -1,0 +1,12 @@
+namespace plasma
+
+// Field Desk and the intro build a static mesh from a single stage frame.
+// Use the same sections during bounds measurement and vertex emission.
+fn courier_snapshot37(s:Flight9,p:Patch9,mut points:[Vertex]) {
+    let mid=courier_patch37(s.patch[p.base].to_u64(),p,s.patches.len())
+    if mid==0 {return}
+    let grid=[V {};1426]
+    for i in 0u64..p.count {grid[i]=points[i].p}
+    courier_bend37(mut grid[0..p.count],mid)
+    for i in 0u64..p.count {points[i].p=grid[i]}
+}

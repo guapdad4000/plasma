@@ -59,6 +59,11 @@ const NX_MAX_W:u64=3840
 const NX_MAX_H:u64=2160
 fn nx_window(fd:std.os.Fd,mut x:NxWindow,w:u64,h:u64)
     needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
+    let title=b"Plasma 1.0  /  Scene Editor"
+    nx_titled_window(fd,mut x,w,h,title)?
+}
+fn nx_titled_window(fd:std.os.Fd,mut x:NxWindow,w:u64,h:u64,title:[u8])
+    needs {std.sys.Net} fails {std.sys.IoError,std.Malformed} {
     x.close_atom=nx_intern(fd,"WM_DELETE_WINDOW")?
     x.protocols=nx_intern(fd,"WM_PROTOCOLS")?
     let utf=nx_intern(fd,"UTF8_STRING")?
@@ -82,7 +87,6 @@ fn nx_window(fd:std.os.Fd,mut x:NxWindow,w:u64,h:u64)
     out.push_u32_le(x.win)
     out.push_u32_le(0x10000) // GCGraphicsExposures
     out.push_u32_le(0)
-    let title=b"Plasma 1.0  /  Scene Editor"
     nx_property(mut out,x.win,39,31,8,title)
     nx_property(mut out,x.win,net_name,utf,8,title)
     let klass=std.bytes.Bytes.with_capacity(16)

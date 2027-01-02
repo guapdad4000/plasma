@@ -1,0 +1,172 @@
+namespace plasma
+
+// Drag the key directly on the surface. Right drag or shift-drag orbits
+// the camera. The split is evaluated inside the very same camera sample.
+struct ReliefViewer {
+    initial:ReliefOptions,o:ReliefOptions,first:u32,selected:u32,custom:str="",
+    maps:Vec<ReliefMap> = [],thumbnails:Vec<Vec<u32>> = [],pad:Pad4,
+    split:f32=0.45,compare:bool=false,hidden:bool=false,playing:bool=false,
+    quit:bool=false,dirty:bool=true,drag:u32=0,x:i32=0,y:i32=0
+}
+fn relief_name(id:u32)->str {
+    if id==1 {"Cobble"} else if id==2 {"Grass"} else if id==3 {"Tile"}
+    else if id==4 {"Concrete"} else if id==5 {"Gravel"} else {"Imported"}
+}
+fn relief_mode(q:u32)->str {
+    if q==0 {"Flat"} else if q==1 {"Normal"} else if q==2 {"High"} else {"Macro"}
+}
+fn relief_select(mut v:ReliefViewer,id:u32) {
+    if id>5 || (id==0 && v.custom=="") {return}
+    v.selected=id;v.dirty=true
+}
+fn relief_key(mut v:ReliefViewer,k:u32) {
+    if k==0xff1b {v.quit=true;return}
+    if k>=48 && k<=53 {relief_select(mut v,k-48);return}
+    if k==99 {
+        v.compare=!v.compare
+        if v.compare && v.o.quality==RELIEF_FLAT {v.o.quality=RELIEF_HIGH}
+    } else if k==113 {
+        v.o.quality=(v.o.quality+1)%4
+        if v.o.quality==RELIEF_FLAT {v.compare=false}
+    } else if k==104 {v.hidden=!v.hidden}
+    else if k==119 {v.o.wet=if v.o.wet>0.0 {0.0f32} else {1.0f32}}
+    else if k==32 {v.playing=!v.playing}
+    else if k==114 {
+        let w=v.o.w;let h=v.o.h
+        v.o=v.initial;v.o.w=w;v.o.h=h
+        v.selected=v.first;v.compare=false;v.split=0.45;v.playing=false;v.hidden=false;v.drag=0
+    } else if k==0xff51 || k==0xff53 {
+        let sign=if k==0xff51 {-1.0f32} else {1.0f32}
+        if v.compare {v.split=within4(v.split+0.035*sign,0.08,0.92)}
+        else {v.o.sun+=sign*7.5;v.playing=false}
+    } else if k==0xff52 || k==0xff54 {
+        v.o.elevation=within4(v.o.elevation+(if k==0xff54 {-3.0f32} else {3.0f32}),0.0,90.0)
+    } else if k==45 || k==61 || k==43 {
+        v.o.zoom=within4(v.o.zoom*(if k==45 {0.85f32} else {1.0f32/0.85f32}),0.1,8.0)
+    } else {return}
+    v.dirty=true
+}
+fn relief_event(mut v:ReliefViewer,e:Input) {
+    if e.kind==9 {v.quit=true;return}
+    if e.kind==6 {
+        v.o.w=nx_bound(e.x.to_u64(),NX_MIN_W,NX_MAX_W)
+        v.o.h=nx_bound(e.y.to_u64(),NX_MIN_H,NX_MAX_H)
+        v.dirty=true;return
+    }
+    if e.kind==8 {v.dirty=true;return}
+    if e.kind==4 {relief_key(mut v,e.key);return}
+    if e.kind==3 || e.kind==7 {
+        if v.drag!=0 {v.drag=0;v.dirty=true}
+        if e.kind==7 && v.playing {v.playing=false;v.dirty=true}
+        return
+    }
+    if e.kind==2 {
+        if e.button==4 || e.button==5 {
+            relief_key(mut v,if e.button==4 {61u32} else {45u32});return
+        }
+        let id=hit_pad4(v.pad,e.x,e.y)
+        v.x=e.x;v.y=e.y
+        if e.button==3 || (e.mods&1)==1 {v.drag=2;return}
+        if e.button!=1 {return}
+        if id>=10 && id<=15 {relief_select(mut v,id-10);return}
+        if id>=20 && id<=23 {
+            v.o.quality=id-20
+            if v.o.quality==RELIEF_FLAT {v.compare=false}
+            v.dirty=true;return
+        }
+        if id==30 {relief_key(mut v,99);return}
+        if id==31 {relief_key(mut v,119);return}
+        if id==32 {relief_key(mut v,32);return}
+        if id==33 {relief_key(mut v,114);return}
+        if v.compare && absf(e.x.to_f32()-v.split*v.o.w.to_f32())<=22.0 {v.drag=3;return}
+        v.drag=1;v.playing=false;return
+    }
+    if e.kind!=1 || v.drag==0 {return}
+    let dx=(e.x-v.x).to_f32();let dy=(e.y-v.y).to_f32()
+    v.x=e.x;v.y=e.y
+    if v.drag==3 {v.split=within4(e.x.to_f32()/v.o.w.to_f32(),0.08,0.92)}
+    else if v.drag==2 {
+        v.o.yaw+=dx*0.29;v.o.pitch=within4(v.o.pitch+dy*0.18,3.0,89.99)
+    } else {
+        v.o.sun+=dx*0.49;v.o.elevation=within4(v.o.elevation-dy*0.22,0.0,90.0)
+    }
+    v.dirty=true
+}
+
+fn relief_viewer(name:str,o:ReliefOptions)->ReliefViewer needs {std.sys.Fs}
+    fails {std.sys.IoError,std.Malformed} {
+    let id=relief_id(name)
+    let app=ReliefViewer {initial:o,o,selected:id,first:id,pad:pad4_init()?}
+    if id==0 {app.custom=leaf4(name)}
+    for k in 0u32..6 {
+        if k==id {app.maps.push(relief_load(name,o)?)} else {app.maps.push(ReliefMap {})}
+        if k==0 && id!=0 {app.thumbnails.push([]);continue}
+        if k==0 {app.thumbnails.push(relief_chip(app.maps[0]))}
+        else {app.thumbnails.push(relief_chip(relief_preset(k,192,o.seed)?))}
+    }
+    move app
+}
+
+fn relief_draw(mut v:ReliefViewer,quick:bool) needs {std.tasks.Tasks} fails {std.Malformed} {
+    let id=v.selected.to_u64()
+    let o=v.o
+    if v.maps[id].levels.len()==0 {
+        v.maps[id]=relief_preset(v.selected,o.resolution.to_u64(),o.seed)?
+    }
+    if quick {
+        let factor=lo(1.0,600.0/hi(o.w.to_f32(),o.h.to_f32()))
+        o.w=(o.w.to_f32()*factor+0.5).to_u64();o.h=(o.h.to_f32()*factor+0.5).to_u64()
+        o.spp=1
+    }
+    let map=ReliefMap {}
+    std.mem.swap(mut map,mut v.maps[id])
+    let study=relief_study(move map,o)
+    if v.compare {study.split=(v.split*o.w.to_f32()).to_u64()}
+    let frame=integrate(study,RenderOptions {width:o.w,size:o.h,spp:o.spp,workers:12})?
+    std.mem.swap(mut study.m,mut v.maps[id])
+    let w=v.o.w;let h=v.o.h
+    v.pad.w=w.to_i32();v.pad.h=h.to_i32()
+    if v.pad.pixels.len()!=w*h {v.pad.pixels=Vec.filled(w*h,0u32)}
+    relief_frame(mut v.pad,frame,o.w,o.h,0,0,w,h)
+    v.pad.tools.clear()
+    if !v.hidden {relief_hud(mut v.pad,v.o,v.selected,v.maps[id].size,v.thumbnails,v.split,v.compare,v.playing)}
+    v.dirty=false
+}
+
+// Convert each source pixel once. Only the interactive draft needs
+// magnification. Clamp the outer taps so it cannot pick up a dark border.
+@derive(Copy)
+struct ReliefCoord {i:u64,j:u64,a:u32}
+fn relief_coord(x:u64,w:u64,out:u64)->ReliefCoord {
+    let t=within4((x.to_f32()+0.5)*w.to_f32()/out.to_f32()-0.5,0.0,(w-1).to_f32())
+    let i=t.to_u64()
+    ReliefCoord {i,j:if i+1<w {i+1} else {i},a:(256.0*fract(t)).to_u32()}
+}
+fn relief_frame(mut p:Pad4,frame:Frame,w:u64,h:u64,x0:u64,y0:u64,dw:u64,dh:u64) needs {std.tasks.Tasks} {
+    let packed=std.tasks.for_n_bounded(h,12,{ y =>
+        let row:Vec<u32> = Vec.with_capacity(w)
+        for c in frame.rows[y].colors {
+            row.push((print_channel(c.x).to_u32()<<16)|(print_channel(c.y).to_u32()<<8)|print_channel(c.z).to_u32())
+        }
+        move row
+    })
+    let pitch=p.w.to_u64()
+    if dw==w && dh==h {
+        for y in 0u64..h {
+            let start=(y+y0)*pitch+x0
+            for x in 0u64..w {p.pixels[start+x]=packed[y][x]}
+        }
+        return
+    }
+    let coords:Vec<ReliefCoord> = Vec.with_capacity(dw)
+    for x in 0u64..dw {coords.push(relief_coord(x,w,dw))}
+    for y in 0u64..dh {
+        let start=(y+y0)*pitch+x0
+        let v=relief_coord(y,h,dh)
+        let a=packed[v.i];let b=packed[v.j]
+        for x in 0u64..dw {
+            let t=coords[x]
+            p.pixels[start+x]=mix4(mix4(a[t.i],a[t.j],t.a),mix4(b[t.i],b[t.j],t.a),v.a)
+        }
+    }
+}

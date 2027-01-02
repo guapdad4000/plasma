@@ -10,3 +10,5 @@
 reference/Prisma/Source/** -text -whitespace
 Proof/Flight/Prisma/** -text -whitespace
 Engine/notices/** -text -whitespace
+Engine/Motion/Ajian/JSON/**/*.json -text -diff
+Engine/Motion/Ajian/rig.json -text whitespace=cr-at-eol

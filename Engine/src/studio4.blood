@@ -139,6 +139,7 @@ fn first_scene4(move a:Actor4) -> World4 fails {std.Malformed} {
 }
 fn new_live8() -> World4 fails {std.Malformed} {
     let w=first_scene4(pin_actor4())?
+    w.objects[0].rig.shape37=true
     w.auto8=true
     w.live8=true
     w.shadow8=1
@@ -154,6 +155,18 @@ fn commands4(args:[str]) -> bool
     if n==0 {return false}
     let cmd=args[0]
     if cmd=="cinema" || cmd=="cinema60" {
+        let quality=RELIEF_HIGH
+        let surface=ReliefMap {}
+        if n>=5 && args[n-2]=="--quality" {
+            quality=relief_quality(args[n-1])?
+            n-=2
+            relief_require(n>=5 && args[n-2]=="--relief",7250)?
+        }
+        if n>=5 && args[n-2]=="--relief" {
+            relief_require(args[n-1]!="",7251)?
+            surface=relief_bind(args[n-1])?
+            n-=2
+        }
         if (n!=3 && (n<6 || n>8)) || !std.text.ends_with(args[2],".png") {fail std.Malformed {at:n}}
         let w=open4(args[1])?
         let width=if n>=6 {whole(args[3],1,8192)?} else {film_width7(w,1024)}
@@ -163,17 +176,17 @@ fn commands4(args:[str]) -> bool
         let focus=if n==8 {within(args[7],-10000.0,10000.0)?} else {w.film.focus}
         let opt=RenderOptions {size,spp,workers:12}
         if cmd=="cinema60" {
-            cinema_loop7(mut w,args[2],opt,width,aperture,focus)?
+            cinema_loop7(mut w,args[2],opt,width,aperture,focus,mut surface,quality)?
             return true
         }
         prep4(mut w)
-        let image=cinema7(w,opt,width,aperture,focus)?
+        let image=cinema_relief7(w,opt,width,aperture,focus,mut surface,quality,w.frame.to_u32())?
         encoded_png7(image,args[2])?
         return true
     }
     if cmd=="cast" {
         if n!=4 {fail std.Malformed {at:1}}
-        let w=cast7(whole(args[1],1,96)?,parse_level7(args[2])?)?
+        let w=new_cast37(whole(args[1],1,96)?,parse_level7(args[2])?)?
         save4(w,args[3])?
         return true
     }
@@ -195,7 +208,9 @@ fn commands4(args:[str]) -> bool
     }
     if cmd=="new" {
         if n!=3 || args[1]=="obj" || args[1]=="auto" {fail std.Malformed {at:1}}
-        let w=first_scene4(actor4(args[1],"")?)?
+        let a=actor4(args[1],"")?
+        a.rig.shape37=a.rig.rest.len()>0
+        let w=first_scene4(move a)?
         save4(w,args[2])?
         return true
     }
@@ -209,6 +224,7 @@ fn commands4(args:[str]) -> bool
             if std.text.trim(bones)=="" {fail std.Malformed {at:3}}
             actor_bind4(mut a,bones)?
         }
+        a.rig.shape37=true
         let w=first_scene4(move a)?
         w.bones=true
         save4(w,args[2])?

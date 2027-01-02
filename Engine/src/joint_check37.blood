@@ -1,0 +1,105 @@
+namespace plasma
+
+// A new cast shares the public editor default. Retain cast7 for old fixtures.
+fn new_cast37(n:u64,level:u32)->World4 fails {std.Malformed} {
+    let w=cast7(n,level)?
+    for a in mut w.objects {a.rig.shape37=a.rig.rest.len()>0}
+    w
+}
+
+// Report topology, never move vertices during inspection. A non-chain can be
+// a useful shoulder, web or pelvic transition. It stays on the affine path.
+@derive(Copy)
+struct JointCounts37 {single:u64=0,chain:u64=0,other:u64=0,invalid:u64=0}
+fn joint_counts37(a:Actor4)->JointCounts37 fails {std.Malformed} {
+    let c=JointCounts37 {}
+    let n=a.rig.rest.len()
+    if n==0 {return c}
+    if n>128 || a.rig.weights.len()!=a.rest.len() || a.rest.len()!=a.mesh.points.len() {fail std.Malformed {at:3720}}
+    for j in 0u64..n {
+        let t=a.rig.rest[j]
+        if !valid_v(t.origin) || (j==0 && t.parent!=255) || (j>0 && t.parent.to_u64()>=j) {fail std.Malformed {at:3721}}
+    }
+    for i in 0u64..a.rest.len() {
+        let cls=joint_weights37(a.rig.weights[i],a.rig.rest)
+        if cls==0 || !valid_v(a.rest[i].p) || !valid_v(a.rest[i].n) {c.invalid+=1}
+        else if cls==1 {c.single+=1}
+        else if cls==2 {c.chain+=1}
+        else {c.other+=1}
+    }
+    c
+}
+fn joint_audit37(w:World4) needs {std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    let out=std.bytes.Bytes.with_capacity(1024)
+    let invalid=0u64;let rigged=0u64
+    out.push_str("{\"actors\":[")
+    for i in 0u64..w.objects.len() {
+        let a=w.objects[i]
+        let n=a.rig.rest.len()
+        let vertices=a.mesh.points.len()
+        let mode=if n==0 {"static"} else if a.rig.shape37 {"shape"} else {"linear"}
+        let c=joint_counts37(a)?
+        let rigid=c.single;let local=c.chain;let other=c.other;let bad=c.invalid
+        invalid+=bad
+        if n>0 {rigged+=1}
+        if i>0 {out.push_str(",")}
+        out.push_str("{\"index\":$i,\"joints\":$n,\"vertices\":$vertices,\"mode\":\"$mode\",\"single\":$rigid,\"chain\":$local,\"other\":$other,\"invalid\":$bad}")
+    }
+    out.push_str("],\"rigged\":$rigged,\"invalid\":$invalid}\n")
+    std.sys.Stdio.write_out(out.to_str()?)?
+    if invalid!=0 {fail std.Malformed {at:3722}}
+}
+fn joint_support37(mut w:World4,path:str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if !std.text.ends_with(path,".p4") {fail std.Malformed {at:3723}}
+    let rigged=0u64
+    for a in mut w.objects {
+        if a.rig.rest.len()==0 {continue}
+        let stats=joint_counts37(a)?
+        if stats.invalid!=0 {fail std.Malformed {at:3722}}
+        a.rig.shape37=true
+        rigged+=1
+    }
+    if rigged==0 {fail std.Malformed {at:3724}}
+    let folder=std.sys.Fs.resolve(folder4(path))?
+    let bytes=std.bytes.of_str(document_base4(w,folder))
+    if bytes.len()>2097152 {fail std.Malformed {at:3725}}
+    aj_publish(path,bytes)?
+}
+
+// Actual packed skin both with and without support. The probe is synthetic,
+// centered off the origin to catch rotation-only blends that lose the pivot.
+fn joint_probe37(angle:f32)->(f32,f32) {
+    let pivot=vec(0.27,0.39,-0.61)
+    let pose=[Joint {origin:pivot,pos:pivot},Joint {origin:pivot,pos:pivot,parent:0,rotation:rot(angle,0.0,0.0)}]
+    let dq=joint_palette37(pose)
+    let p=palette8(pose)
+    let src=Vertex {p:add(pivot,V {y:0.10}),n:V {y:1.0}}
+    let linear=src;let shaped=src
+    let b=blend(0,1,0.5)
+    skin_point8(mut linear,src,b,p)
+    joint_skin37(mut shaped,src,b,pose,dq,p)
+    (10.0*length(sub(linear.p,pivot)),10.0*length(sub(shaped.p,pivot)))
+}
+fn joint_check37() needs {std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    let worst=0.0f32
+    for a in [0.0f32,45.0,90.0,130.0,0.0,-45.0,-90.0,-130.0,0.0] {
+        let (_,radius)=joint_probe37(a)
+        if !radius.is_finite() {fail std.Malformed {at:3726}}
+        worst=hi(worst,absf(1.0-radius))
+    }
+    let (linear,shape)=joint_probe37(130.0)
+    if worst>0.00001 || absf(linear-0.422618)>0.00001 {fail std.Malformed {at:3727}}
+    std.sys.Stdio.write_out("{\"fixture\":\"mixed pair\",\"degrees\":130,\"linear_radius\":$linear,\"shape_radius\":$shape,\"max_radius_error\":$worst}\n")?
+}
+fn joint_command37(args:[str]) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.Overflow} {
+    if args.len()==2 && args[1]=="check" {joint_check37()?;return}
+    if args.len()==3 && args[1]=="proof" {joint_proof37(args[2])?;return}
+    if args.len()==3 && args[1]=="audit" {let w=open4(args[2])?;joint_audit37(w)?;return}
+    if args.len()==4 && args[1]=="support" {
+        let w=open4(args[2])?
+        joint_support37(mut w,args[3])?
+        joint_audit37(w)?
+        return
+    }
+    courier_command37(args)?
+}

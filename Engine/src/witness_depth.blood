@@ -1,0 +1,90 @@
+namespace plasma
+
+fn wit_lzvn(d:[u8],mut out:Vec<u8>,limit:u64) fails {std.Malformed} {
+    let p=0u64;let distance=0u64
+    while p<d.len() {
+        let op=d[p].to_u64();p+=1
+        if op==6 {rain_demand(p+7==d.len(),6070)?;return}
+        if op==14 || op==22 {continue}
+        let l=0u64;let m=0u64
+        rain_demand(p+2<=d.len(),6071)?
+        let next=std.bytes.load_u16_le(d,p).to_u64()
+        if op>=224 {
+            let count=op%16
+            if count==0 {count=16+next%256;p+=1}
+            if op<240 {l=count} else {m=count}
+        } else if op>=160 && op<192 {
+            l=(op/8)%4;m=3+(op%8)*4+next%4;distance=next/4;p+=2
+        } else {
+            l=op/64;m=3+(op/8)%8
+            if op%8==7 {distance=next;p+=2}
+            else if op%8!=6 {distance=op%8*256+next%256;p+=1}
+        }
+        rain_demand(p+l<=d.len() && out.len()+l<=limit,6072)?
+        for i in p..p+l {out.push(d[i])}
+        p+=l;wit_copy(mut out,limit,distance,m)?
+    }
+    fail std.Malformed {at:6073}
+}
+fn wit_unpack(d:[u8],size:u64)->Vec<u8> fails {std.Malformed} {
+    rain_demand(size>0 && size<=67108864,6074)?
+    let out:Vec<u8> = Vec.with_capacity(size)
+    let p=0u64
+    while p+4<=d.len() {
+        let tag=std.bytes.load_u32_le(d,p)
+        if tag==0x24787662 {rain_demand(p+4==d.len() && out.len()==size,6075)?;return move out}
+        rain_demand(p+8<=d.len(),6076)?
+        let n=std.bytes.load_u32_le(d,p+4).to_u64()
+        let limit=out.len()+n
+        rain_demand(limit<=size,6077)?
+        if tag==0x32787662 {p+=wit_fse(d[p..d.len()],mut out,limit)?}
+        else if tag==0x2d787662 {
+            p+=8;rain_demand(p+n<=d.len(),6078)?
+            for i in p..p+n {out.push(d[i])}
+            p+=n
+        } else if tag==0x6e787662 && p+12<=d.len() {
+            let count=std.bytes.load_u32_le(d,p+8).to_u64()
+            p+=12;rain_demand(p+count<=d.len(),6079)?
+            wit_lzvn(d[p..p+count],mut out,limit)?;p+=count
+        } else {fail std.Malformed {at:6080}}
+        rain_demand(out.len()==limit,6081)?
+    }
+    fail std.Malformed {at:6082}
+}
+fn wit_depth(mut film:WitFilm,root:str,time:f64) needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError,std.Overflow} {
+    let prefix=if std.sys.Fs.exists("$root/take/path.csv")? || std.sys.Fs.exists("$root/take/room_depth.csv")? {"take"} else {"scan"}
+    let base="$root/$prefix/room_depth"
+    if !std.sys.Fs.exists("$base.csv")? {return}
+    let text=read4("$base.csv",16777216)?
+    let best=0.051;let off=0u64;let count=0u64;let w=0u64;let h=0u64;let stride=2u64
+    for line in std.text.lines(text) {
+        if line=="" || line=="frame,t,offset,bytes,width,height,type" {continue}
+        let a=std.text.split(line,",")
+        rain_demand(a.len()==7,6083)?
+        let t=wit_num(a[1])?
+        let delta=if time>t {time-t} else {t-time}
+        if delta>=best {continue}
+        best=delta
+        off=whole(a[2],0,536870912)?;count=whole(a[3],1,67108864)?
+        w=whole(a[4],1,4096)?;h=whole(a[5],1,4096)?
+        rain_demand(a[6]=="f16" || a[6]=="f32",6084)?
+        stride=if a[6]=="f32" {4u64} else {2u64}
+    }
+    rain_demand(count>0,6085)?
+    let data=std.sys.Fs.read_regular_bounded("$base.bin",536870912)?
+    rain_demand(off+count<=data.len(),6086)?
+    let raw=wit_unpack(data.view_of()[off..off+count],w*h*stride)?
+    for j in 0u64..film.h {
+        for i in 0u64..film.w {
+            let k=((j*h/film.h)*w+i*w/film.w)*stride
+            let z=0.0f32
+            if stride==4 {z=std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(),k))}
+            else {
+                let half=std.bytes.load_u16_le(raw.view_of(),k).to_u32()
+                if half<1024 || half>=31744 {continue}
+                z=std.f32.from_bits((half+114688)<<13)
+            }
+            if z.is_finite() && z>0.001 {film.z[j*film.w+i]=z}
+        }
+    }
+}

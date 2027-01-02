@@ -1,0 +1,72 @@
+namespace plasma
+
+// One rigid correction per measured section, computed from the current pose.
+// Rotation preserves the actual oval, folds, vertex order and sewn duplicates.
+// This is a local change of weights along a strip, never a proximity test.
+@derive(Copy)
+struct JointRow37 {r:Basis=Basis {},offset:V=V {}}
+fn joint_point37(row:JointRow37,p:V)->V {add(basis_mul(row.r,p),row.offset)}
+fn joint_center37(section:[V])->V {
+    let c=V {}
+    for p in section {c=add(c,p)}
+    over(c,section.len().to_f32())
+}
+fn joint_area37(section:[V],center:V)->V {
+    let n=V {}
+    let a=sub(section[section.len()-1],center)
+    for p in section {
+        let b=sub(p,center)
+        n=add(n,cross(a,b));a=b
+    }
+    scale(n,0.5)
+}
+fn joint_align37(a:V,b:V,t:f32,hint:V)->Basis {
+    let (axis,angle)=joint_rotation37(a,b,hint,t)
+    if angle==0.0 {return Basis {}}
+    Basis {x:joint_turn37(V {x:1.0},axis,angle),y:joint_turn37(V {y:1.0},axis,angle),z:joint_turn37(V {z:1.0},axis,angle)}
+}
+// Inputs include a repeated seam in the last column. A region extends from
+// -reach to +reach, measured in complete rings. Both end rings remain pinned.
+fn joint_rows37(surface:[V],cols:u64,mid:u64,reach:u64,mut corrections:[JointRow37])->bool {
+    joint_grid37(surface,cols,mid,reach,false,mut corrections)
+}
+// In a stride-two view a hinge can fall between two measured sections.
+// Interpolate the centre at that location so the bend stays in register.
+fn joint_grid37(surface:[V],cols:u64,mid:u64,reach:u64,between:bool,mut corrections:[JointRow37])->bool {
+    let nr=corrections.len()
+    let skip=if between {1u64} else {0u64}
+    if cols<5 || cols>4096 || nr>4096 || mid>=nr || surface.len()!=nr*cols || reach<3 || reach>mid || mid+reach+skip>=nr {return false}
+    let first=mid-reach;let last=mid+reach+skip
+    let start=joint_center37(surface[first*cols..(first+1)*cols-1])
+    let pivot=joint_center37(surface[mid*cols..(mid+1)*cols-1])
+    if between {pivot=mix(pivot,joint_center37(surface[(mid+1)*cols..(mid+2)*cols-1]),0.5)}
+    let end=joint_center37(surface[last*cols..(last+1)*cols-1])
+    let a=sub(start,pivot);let b=sub(pivot,end)
+    let len_a=length(a);let len_b=length(b)
+    if !valid_v(a) || !valid_v(b) || lo(len_a,len_b)<0.00001 {return false}
+    let up=over(a,len_a);let down=over(b,len_b)
+    let turn=1.0-dot(up,down)
+    let active=smooth(0.001,0.18,turn)*smooth(1.99995,1.996,turn)
+    if active<=0.0 {return false}
+    let winding=unit(joint_area37(surface[first*cols..(first+1)*cols-1],start))
+    if absf(dot(winding,up))<0.2 {return false}
+    let flip=if dot(winding,up)<0.0 {-1.0f32} else {1.0f32}
+    let span=lo(len_a,len_b)*0.93
+    let hint=unit(cross(down,up))
+    let anchor=mid.to_f32()+0.5*skip.to_f32()
+    for i in 0u64..nr {corrections[i]=JointRow37 {}}
+    for k in (first+1)..last {
+        let v=surface[k*cols..(k+1)*cols-1]
+        let center=joint_center37(v)
+        let normal=scale(unit(joint_area37(v,center)),flip)
+        if !valid_v(normal) || dot(normal,normal)<0.5 {return false}
+        let dist=(anchor-k.to_f32())/(anchor-first.to_f32())
+        let strength=active*smooth(1.0,0.52,absf(dist))
+        let s=dist*if dist>0.0 {len_a} else {len_b}
+        let arc=joint_section37(pivot,up,down,hint,s,span,span*0.31)
+        let r=joint_align37(normal,arc.dir,strength,hint)
+        let target=mix(center,arc.center,strength)
+        corrections[k]=JointRow37 {r,offset:sub(target,basis_mul(r,center))}
+    }
+    true
+}

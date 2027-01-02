@@ -1,0 +1,54 @@
+namespace plasma
+
+// Rank a small set of similar gait phases, then actually perform each
+// candidate through the overlap. Use foot contact, balance and acceleration
+// to break ties rather than choosing on pose similarity alone.
+fn aj_trial(a:AjClip,b:AjClip,link:AjAnchor)->f32 fails {std.Malformed} {
+    let start=if link.first>18 {link.first-18} else {0u64}
+    let stop=if link.last+19<link.count {link.last+19} else {link.count}
+    if stop-start<9 {return 0.0}
+    let window=AjClip {seconds:(stop-start-1).to_f32()/60.0}
+    for i in start..stop {window.poses.push(aj_spliced_pose(a,b,link,i))}
+    let _=aj_step_carry(mut window,a,b,link,start)
+    let r=aj_study(window,AjEdit {end:window.seconds})?
+    let peak=0.0f32
+    for x in [r.slide.value*100.0,r.dip.value*100.0,r.pop.value*100.0,
+        r.grip.value,r.fall.value/1.30,r.load.value/5.0,r.balance.value*20.0] {
+        peak+=hi(0.0,x-0.945)+0.006*x
+    }
+    peak
+}
+fn aj_match(a:AjClip,b:AjClip,s:AjSplice)->AjAnchor fails {std.Malformed} {
+    let ea=AjEdit {end:a.seconds};let eb=AjEdit {end:b.seconds}
+    let end=aj_ticks(ea)-1
+    let best=1.0e20f32;let winner=aj_candidate(a,b,s,end,0)
+    let n=aj_ticks(eb)-1-s.blend
+    for trim in 0u64..37 {
+        if trim>(end-s.blend)/3 {break}
+        let last=end-trim
+        let phase=[0u64;4];let costs=[1.0e20f32;4]
+        for skip in 0u64..37 {
+            if skip>n/3 {break}
+            let cost=0.0f32
+            for d in [0u64,s.blend/2,s.blend] {
+                let p=aj_sample(a,ea,last-s.blend+d)
+                let q=aj_sample(b,eb,skip+d)
+                cost+=aj_stride_error(p,q)
+            }
+            let slot=skip
+            for k in 0u64..4 {
+                if cost<costs[k] {
+                    let tmp=costs[k];costs[k]=cost;cost=tmp
+                    let index=phase[k];phase[k]=slot;slot=index
+                }
+            }
+        }
+        for k in 0u64..4 {
+            if costs[k]>=1.0e19 {break}
+            let link=aj_candidate(a,b,s,last,phase[k])
+            let error=aj_trial(a,b,link)?+0.006*costs[k]+(trim+phase[k]).to_f32()*0.0004
+            if error<best {best=error;winner=link}
+        }
+    }
+    winner
+}

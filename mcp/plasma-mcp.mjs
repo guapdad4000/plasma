@@ -37,6 +37,17 @@ function resolvePlasmaBin() {
 }
 
 const PLASMA_BIN = resolvePlasmaBin();
+const RIG_GUIDE = "plasma://joint-shape";
+const RIG_RULES = "For rigs and meshes, read plasma://joint-shape first. Preserve the outside contour and allow overlap inside a crease. Keep automatic face avoidance off. Inspect weights, clothing, fingers, toes and contacts on both sides through the bend and back to rest. Keep the original bind and upgrade only a new copy.";
+const GUIDES = new Map([
+  ["plasma://agent-spec", "AGENT_SPEC.md"],
+  [RIG_GUIDE, "JOINT-SHAPE.md"],
+  ["plasma://sakuga", "SAKUGA.md"],
+  ["plasma://surfaces", "Engine/Relief/README.md"],
+  ["plasma://motion", "Engine/Motion/README.md"],
+  ["plasma://witness", "Engine/Witness/README.md"],
+  ["plasma://face52", "Engine/Witness/FACE52.md"],
+]);
 
 function readPngDimensions(filePath) {
   try {
@@ -273,6 +284,18 @@ function runPlasma(args, timeoutMs = 120000) {
   });
 }
 
+async function inspectJoints(scene) {
+  const res = await runPlasma(["joints", "audit", scene]);
+  if (!res.ok) return { error: { ...res, guide: RIG_GUIDE } };
+  try {
+    const report = JSON.parse(res.stdout);
+    if (!Array.isArray(report.actors) || report.invalid !== 0) throw new Error("Invalid joint report");
+    return { report, elapsedMs: res.elapsedMs };
+  } catch {
+    return { error: { ...res, ok: false, error: "Expected a Plasma joint audit. Rebuild the engine.", guide: RIG_GUIDE } };
+  }
+}
+
 function materializeScene(scenePath, sceneSource) {
   if (scenePath) {
     return { resolvedPath: scenePath, tempDir: null };
@@ -355,7 +378,7 @@ const TOOLS = [
   },
   {
     name: "plasma_inspect",
-    description: "Audit a .p4 scene (or inline .p4 source) via 'plasma audit' to get exact actor count, 16-sample visibility, triangles, vertices, joints, and flags. Optionally run 'plasma bench5' for warm real-time FPS and p50/p95 frame times.",
+    description: "Inspect a .p4 file or inline sceneSource for geometry, visibility, skinning mode and per-actor single, chain, other and invalid weight counts. Review non-chain transitions manually. Optionally benchmark the scene. " + RIG_RULES,
     inputSchema: {
       type: "object",
       properties: {
@@ -369,7 +392,7 @@ const TOOLS = [
   },
   {
     name: "plasma_export",
-    description: "Export 3D geometry, rigged animated glTF (.glb), skeleton (.rig4), or point cloud (.ply) from a .p4 scene or built-in preset.",
+    description: "Export geometry, animated glTF, a skeleton or a point cloud. Scene exports run a joint audit first. Verify the skinning in the receiving viewer. " + RIG_RULES,
     inputSchema: {
       type: "object",
       properties: {
@@ -390,13 +413,13 @@ const TOOLS = [
   },
   {
     name: "plasma_scene",
-    description: "Create, crowd-cast, or validate Plasma scenes: 'new' (scaffold .p4 from pinstripe/mannequin/preset), 'cast' (populate N actors at full/stage/crowd LOD), 'fit' (fit an .obj mesh into a .p4 scene), or 'validate' (check a .plasma batch file).",
+    description: "Create, cast or fit a scene. Use support to enable shape-preserving skinning in a fresh copy of a rigged .p4. Use validate for a .plasma batch. " + RIG_RULES,
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["new", "cast", "fit", "validate"],
+          enum: ["new", "cast", "fit", "support", "validate"],
           description: "Scene operation to run.",
         },
         template: { type: "string", description: "For 'new': 'pinstripe', 'mannequin', or a preset name." },
@@ -404,8 +427,9 @@ const TOOLS = [
         detail: { type: "string", enum: ["full", "stage", "crowd"], description: "For 'cast': detail tier." },
         modelObj: { type: "string", description: "For 'fit': input .obj path." },
         rigPath: { type: "string", description: "For 'fit': optional custom .rig4 path." },
+        scenePath: { type: "string", description: "Existing .p4 path for support. The source stays unchanged." },
         shotsPath: { type: "string", description: "For 'validate': path to .plasma batch file." },
-        outputPath: { type: "string", description: "Destination .p4 path (for new, cast, fit)." },
+        outputPath: { type: "string", description: "Destination .p4 path for new, cast, fit or support. Use a fresh name." },
       },
       required: ["action"],
       additionalProperties: false,
@@ -416,7 +440,7 @@ const TOOLS = [
 
 const RENDER_MODES = ["still", "snapshot", "trace", "cinema"];
 const EXPORT_TARGETS = ["bake_obj", "skin_glb", "skin60_glb", "bones_rig4", "preset_mesh", "preset_rig", "preset_points"];
-const SCENE_ACTIONS = ["new", "cast", "fit", "validate"];
+const SCENE_ACTIONS = ["new", "cast", "fit", "support", "validate"];
 const CAST_DETAILS = ["full", "stage", "crowd"];
 const LENS_OPTIONS = ["full", "bust", "head", "weave", "case", "grip"];
 const FALLBACK_PRESETS = ["pinstripe", "triangle", "knot", "glass", "raspberry", "strawberry", "perfume", "marine", "alloy", "lens", "nectar", "ruby", "smooth", "front", "macro", "velvet", "coins", "clear", "strip", "crown", "mist", "flow", "water"];
@@ -544,7 +568,7 @@ async function validateArgs(name, args) {
   if (name === "plasma_scene") {
     let e = checkEnum(name, "action", args.action, SCENE_ACTIONS);
     if (e) return e;
-    const need = { new: ["template", "outputPath"], cast: ["count", "detail", "outputPath"], fit: ["modelObj", "outputPath"], validate: ["shotsPath"] }[args.action];
+    const need = { new: ["template", "outputPath"], cast: ["count", "detail", "outputPath"], fit: ["modelObj", "outputPath"], support: ["scenePath", "outputPath"], validate: ["shotsPath"] }[args.action];
     const missing = need.filter((k) => args[k] == null || args[k] === "");
     if (missing.length) {
       const extra = { tool: name, action: args.action, missing };
@@ -584,7 +608,7 @@ async function handleToolCall(name, args = {}) {
     }
     return {
       isError: false,
-      payload: { ok: true, elapsedMs: res.elapsedMs, plasmaBin: PLASMA_BIN, catalog, examples },
+      payload: { ok: true, elapsedMs: res.elapsedMs, plasmaBin: PLASMA_BIN, catalog, examples, rigging: RIG_RULES, guides: Array.from(GUIDES.keys()) },
     };
   }
 
@@ -719,6 +743,8 @@ async function handleToolCall(name, args = {}) {
       let audit = null;
       try { audit = JSON.parse(auditRes.stdout); } catch { audit = { raw: auditRes.stdout }; }
 
+      const joints = await inspectJoints(resolvedPath);
+      if (joints.error) return { isError: true, payload: { audit, jointError: joints.error } };
       let bench = null;
       if (args.benchmark) {
         const frames = args.benchFrames ?? 60;
@@ -731,7 +757,9 @@ async function handleToolCall(name, args = {}) {
         payload: {
           ok: true,
           scene: args.scenePath || "<inline>",
-          elapsedMs: auditRes.elapsedMs,
+          elapsedMs: auditRes.elapsedMs + joints.elapsedMs,
+          joints: joints.report,
+          guide: RIG_GUIDE,
           audit,
           ...(bench ? { bench5: bench } : {}),
         },
@@ -743,6 +771,7 @@ async function handleToolCall(name, args = {}) {
 
   if (name === "plasma_export") {
     const { target, outputPath } = args;
+    let joints = null;
     fs.mkdirSync(path.dirname(path.resolve(PLASMA_CWD, outputPath)), { recursive: true });
     let tempDir = null;
     try {
@@ -753,6 +782,8 @@ async function handleToolCall(name, args = {}) {
         if (!mat.resolvedPath) {
           return { isError: true, payload: { ok: false, error: `target='${target}' requires 'scenePath' or 'sceneSource'.` } };
         }
+        joints = await inspectJoints(mat.resolvedPath);
+        if (joints.error) return { isError: true, payload: joints.error };
         const sub = target === "bake_obj" ? "bake" : target === "skin_glb" ? "skin" : target === "skin60_glb" ? "skin60" : "bones";
         cliArgs = [sub, mat.resolvedPath, outputPath];
       } else {
@@ -774,6 +805,7 @@ async function handleToolCall(name, args = {}) {
         payload: {
           ok: true,
           target,
+          ...(joints ? { joints: joints.report, guide: RIG_GUIDE } : {}),
           command: res.command,
           outputPath: absOut,
           outputBytes: stats ? stats.size : 0,
@@ -798,6 +830,8 @@ async function handleToolCall(name, args = {}) {
       if (!args.modelObj || !args.outputPath) return { isError: true, payload: { ok: false, error: "action='fit' requires 'modelObj' and 'outputPath'." } };
       cliArgs = ["fit", args.modelObj, args.outputPath];
       if (args.rigPath) cliArgs.push(args.rigPath);
+    } else if (action === "support") {
+      cliArgs = ["joints", "support", args.scenePath, args.outputPath];
     } else if (action === "validate") {
       if (!args.shotsPath) return { isError: true, payload: { ok: false, error: "action='validate' requires 'shotsPath'." } };
       cliArgs = ["validate", args.shotsPath];
@@ -811,6 +845,7 @@ async function handleToolCall(name, args = {}) {
       payload: {
         ok: true,
         action,
+        ...(action !== "validate" ? { guide: RIG_GUIDE, rigging: RIG_RULES } : {}),
         command: res.command,
         ...(absOut ? { outputPath: absOut, outputBytes: stats ? stats.size : 0 } : {}),
         elapsedMs: res.elapsedMs,
@@ -853,6 +888,7 @@ rl.on("line", async (line) => {
         result: {
           protocolVersion: clientVersion,
           capabilities: { tools: {}, resources: {} },
+          instructions: RIG_RULES,
           serverInfo: { name: "plasma-mcp", version: "1.0.0" },
         },
       });
@@ -877,20 +913,18 @@ rl.on("line", async (line) => {
         jsonrpc: "2.0",
         id,
         result: {
-          resources: [
-            {
-              uri: "plasma://agent-spec",
-              name: "Plasma 1.0 Compact Agent Spec",
-              description: "One-shot ~1,000-token reference for driving Plasma 1.0 via CLI or MCP.",
-              mimeType: "text/markdown",
-            },
-          ],
+          resources: Array.from(GUIDES, ([uri, filename]) => ({
+            uri,
+            name: filename,
+            description: uri === RIG_GUIDE ? RIG_RULES : "Plasma guide for " + uri.slice(9),
+            mimeType: "text/markdown",
+          })),
         },
       });
     } else if (method === "resources/read") {
-      if (params?.uri === "plasma://agent-spec") {
-        const specPath = path.join(REPO_ROOT, "AGENT_SPEC.md");
-        const text = fs.existsSync(specPath) ? fs.readFileSync(specPath, "utf8") : "AGENT_SPEC.md not found.";
+      const guide = GUIDES.get(params?.uri);
+      if (guide) {
+        const text = fs.readFileSync(path.join(REPO_ROOT, guide), "utf8");
         send({
           jsonrpc: "2.0",
           id,

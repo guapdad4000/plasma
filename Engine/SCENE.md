@@ -1,6 +1,6 @@
 # Plasma project and skeleton files
 
-A .p4 project is bounded UTF-8 text. Blank lines and lines beginning with # are ignored. Each record occupies one line. All five revisions use Z up, meters by convention, degrees and zero-based indices. The orthographic camera looks toward +Y at zero yaw and pitch. World transforms are translation, Euler rotation and uniform scaling. A new project uses frame 4.
+A .p4 project is bounded UTF-8 text. Blank lines and lines beginning with # are ignored. Each record occupies one line. All six revisions use Z up, meters by convention, degrees and zero-based indices. The orthographic camera looks toward +Y at zero yaw and pitch. World transforms are translation, Euler rotation and uniform scaling. A new project uses frame 4.
 
 ~~~text
 PLASMA4 1
@@ -102,6 +102,21 @@ select 0 5 0
 - Put at most one `face` record between `item pinstripe` and its transform. Fields are smile, brow and gaze (each from −1 to 1), blink and alive (both flags). The defaults are zero. Motion phase also shifts these facial movements. The original 59-joint Pinstripe rig drives the face. A replacement custom skeleton is outside the supported facial workflow.
 - Automatic meshes, frame timings, the GPU device and the choice of open inspector are session state. The `stage` field remains the authored resolution. Scene and pose exports preserve the authored geometry. The animated GLB format here carries the skeletal pose. Facial deformation is visible in the editor, rendered images and posed OBJ. It has no GLB morph track.
 
+## Revision 6 for supported bends
+
+A `PLASMA4 6` header permits one `skin shape` record per rigged item, before `transform`. It inherits revision 5 fields. An omitted record keeps linear skinning. The record is invalid for a static item. The writer uses revision 6 only when an actor requests support. Earlier files keep their original behavior. New rigged scenes, casts, added rigged actors and rebinds use shape support.
+
+```text
+PLASMA4 6
+view 0.0 0.0 0.93 -22.0 7.0 1.0 -15.0 1 0 0 0
+item mannequin
+skin shape
+transform 0.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 1 1
+select 0 5 4
+```
+
+Inspect weights with `plasma joints audit FILE.p4`. Copy a legacy project with `plasma joints support OLD.p4 NEW.p4`. Keep the old file and the referenced OBJ. Read [Joint shape](../JOINT-SHAPE.md) for the rigid chain rules and the required pose checks. A GLB viewer can choose a different blend.
+
 ## Skeleton exchange
 
 .rig4 lists a name, its parent name and bind coordinates in unscaled object space, Z up. To convert an OBJ point, use (x, -z, y). Names must be unique and contain at most 48 ASCII letters, digits, periods, hyphens or underscores. A single dash identifies the missing parent on the first joint. Parents must precede children. Adjacent pivots must be distinct.
@@ -113,3 +128,11 @@ Tip Lift 0.5 0 1
 ~~~
 
 The file describes pivots, without animation or explicit vertex weights. Import recalculates smooth bindings. Pinstripe's original procedural weights are retained by item pinstripe. Exporting its .rig4 alone and fitting another OBJ will estimate new weights. GLB is the interchange format for the actual animated skin. Projects link their meshes, so use a consistent asset folder when sharing and keep an unchanged copy of any referenced OBJ.
+
+## Surface materials
+
+See [Plasma surfaces](Relief/README.md) for the live material viewer, five built-in ground materials, portable height maps and render options for Cinema and Rainline. Surface options belong to the render command. They leave saved project data unchanged.
+
+## Body motion
+
+[Plasma motion library](Motion/README.md) covers 223 Ajian clips, body and prop sampling, contact review, step matching, neutral playback and JSON, BVH and GLB export. Run `Engine/bin/plasma motion --help` from the package root.

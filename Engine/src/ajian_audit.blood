@@ -1,0 +1,94 @@
+namespace plasma
+
+// Flat-floor motion diagnostics adapted from Ajian Motion 6.5 (MIT).
+// Check the 60 Hz edited take seen by the director. The thresholds are
+// inspection cues, not an assertion of collision-free or physical motion.
+@derive(Copy)
+struct AjPeak {value:f32=0.0,tick:u64=0,joint:u64=0}
+struct AjStudy {
+    worlds:Vec<AjWorld> = [],soles:Vec<[V;6]> = [],centres:Vec<V> = [],
+    floor:f32=0.0,plants:u64=0,flights:u64=0,stood:u64=0,
+    masks:Vec<u32> = [],steady:Vec<u32> = [],
+    slide:AjPeak=AjPeak {},dip:AjPeak=AjPeak {},pop:AjPeak=AjPeak {},
+    fingers:AjPeak=AjPeak {},follow:AjPeak=AjPeak {},fall:AjPeak=AjPeak {},
+    load:AjPeak=AjPeak {},grip:AjPeak=AjPeak {},balance:AjPeak=AjPeak {}
+}
+fn aj_high(mut peak:AjPeak,value:f32,i:u64,j:u64) {
+    if value>peak.value {peak.value=value;peak.tick=i;peak.joint=j}
+}
+fn aj_feet(w:AjWorld)->[V;6] {
+    let pts=[V {};6]
+    for s in 0u64..2 {
+        let j=45+s*4;let i=3*s
+        pts[i]=add(w.point[j],basis_mul(w.basis[j],vec(0.0,-0.073,-0.028)))
+        pts[i+1]=add(w.point[j+1],basis_mul(w.basis[j+1],vec(0.0,-0.023,0.012)))
+        pts[i+2]=add(w.point[j+1],basis_mul(w.basis[j+1],vec(0.0,-0.023,0.060)))
+    }
+    pts
+}
+fn aj_mass(w:AjWorld)->V {
+    let p=w.point
+    let top=mix(p[5],p[24],0.5)
+    let head=add(p[4],basis_mul(w.basis[4],vec(0.0,0.051,0.021)))
+    let centre=add(scale(mix(p[0],top,0.45),0.47),scale(head,0.075))
+    for s in 0u64..2 {
+        let h=8+19*s;let k=43+4*s
+        centre=add(centre,scale(mix(p[h-2],p[h-1],0.43),0.026))
+        centre=add(centre,scale(mix(p[h-1],p[h],0.43),0.016))
+        centre=add(centre,scale(mix(p[h],p[h+6],0.62),0.006))
+        let leg=scale(mix(p[k],p[k+1],0.42),0.66)
+        leg=add(leg,scale(mix(p[k+1],p[k+2],0.43),0.27))
+        leg=add(leg,scale(mix(p[k+2],p[k+3],0.50),0.07))
+        centre=add(centre,scale(leg,0.1795))
+    }
+    centre
+}
+fn aj_study(c:AjClip,e:AjEdit)->AjStudy fails {std.Malformed} {
+    let count=aj_ticks(e)
+    aj_require(count>=9,7300)?
+    let a=AjStudy {}
+    let levels:Vec<f32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let p=aj_sample(c,e,i)
+        let w=aj_world(p)
+        let feet=aj_feet(w)
+        levels.push(lo(lo(feet[0].y,feet[1].y),lo(feet[3].y,feet[4].y)))
+        a.soles.push(feet)
+        a.centres.push(aj_mass(w))
+        for j in 9u64..43 {
+            if j>=24 && j<28 {continue}
+            let angle=lo(1.0,absf(p.q[j].w)).acos()*(360.0/PI)
+            aj_high(mut a.fingers,angle,i,j)
+        }
+        a.worlds.push(move w)
+    }
+    levels.sort_unstable_by({l,r=>
+        if l<r {std.Ordering.Less} else if l>r {std.Ordering.Greater} else {std.Ordering.Equal}
+    })
+    let (j,k,u)=aj_bracket(count,0.05)
+    a.floor=mixf(levels[j],levels[k],u)
+    aj_solestudy(mut a);aj_jointstudy(mut a);aj_dynamics(mut a)
+    move a
+}
+fn aj_result(mut b:std.bytes.Bytes,key:str,p:AjPeak,unit_name:str,limit:f32,names:[str]) {
+    let v=p.value;let tick=p.tick;let name=names[p.joint]
+    let watch=if v>=limit {"true"} else {"false"}
+    b.push_str("\"$key\":{\"value\":$v,\"unit\":\"$unit_name\",\"limit\":$limit,\"tick\":$tick,\"joint\":\"$name\",\"watch\":$watch}")
+}
+fn aj_report(a:AjStudy,objects:u64)->str fails {std.Malformed} {
+    let names=std.text.split_whitespace(AJ_NAMES)
+    let b=std.bytes.Bytes.with_capacity(1600)
+    let floor=a.floor;let n=a.worlds.len();let plants=a.plants;let flights=a.flights;let stood=a.stood
+    b.push_str("{\"samples\":$n,\"fps\":60,\"props\":$objects,\"flat_floor_m\":$floor,\"plants\":$plants,\"flights\":$flights,\"standing_samples\":$stood,\"peaks\":{")
+    aj_result(mut b,"slide",a.slide,"m",0.01,names.view_of());b.push_str(",")
+    aj_result(mut b,"dip",a.dip,"m",0.01,names.view_of());b.push_str(",")
+    aj_result(mut b,"pop",a.pop,"m",0.01,names.view_of());b.push_str(",")
+    aj_result(mut b,"fingers",a.fingers,"deg",120.0,names.view_of());b.push_str(",")
+    aj_result(mut b,"follow",a.follow,"deg",14.0,names.view_of());b.push_str(",")
+    aj_result(mut b,"fall",a.fall,"g",1.3,names.view_of());b.push_str(",")
+    aj_result(mut b,"load",a.load,"body_weight",5.0,names.view_of());b.push_str(",")
+    aj_result(mut b,"grip",a.grip,"ratio",1.0,names.view_of());b.push_str(",")
+    aj_result(mut b,"balance",a.balance,"m",0.05,names.view_of())
+    b.push_str("}}\n")
+    std.bytes.Bytes.into_str(move b)?
+}
